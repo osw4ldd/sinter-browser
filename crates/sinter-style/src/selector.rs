@@ -50,8 +50,20 @@ pub enum Pseudo {
     /// `:has()`: some descendant (`false`) or child (`true`) matches.
     Has(Vec<Selector>, bool),
     Lang(String),
-    /// Valid but unsupported or dynamic (`:hover`, `:focus`…): never matches.
+    /// A user-interaction state (see [`sinter_dom::ElementState`]).
+    State(StatePseudo),
+    /// Valid but unsupported (`:visited`, unknown names…): never matches.
     Never,
+}
+
+/// Dynamic pseudo-classes that follow the user's pointer and focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatePseudo {
+    Hover,
+    Active,
+    Focus,
+    FocusWithin,
+    FocusVisible,
 }
 
 impl Pseudo {
@@ -73,6 +85,25 @@ impl Pseudo {
             Pseudo::Is(_, false) => 0,
             Pseudo::Nth { of: Some(l), .. } => (1 << 10) + max(l),
             _ => 1 << 10,
+        }
+    }
+}
+
+/// How a selector depends on the interaction state ([`Selector::state_dependency`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StateDependency {
+    pub subject_only: bool,
+}
+
+impl Pseudo {
+    /// (uses a state pseudo-class itself, uses one inside a nested selector list).
+    fn state_use(&self) -> (bool, bool) {
+        let nested = |l: &[Selector]| l.iter().any(|s| s.state_dependency().is_some());
+        match self {
+            Pseudo::State(_) => (true, false),
+            Pseudo::Not(l) | Pseudo::Is(l, _) | Pseudo::Has(l, _) => (false, nested(l)),
+            Pseudo::Nth { of: Some(l), .. } => (false, nested(l)),
+            _ => (false, false),
         }
     }
 }
@@ -132,6 +163,26 @@ impl Selector {
             specificity: ((a.min(1023) << 20) | (b.min(1023) << 10) | c.min(1023))
                 .saturating_add(extra),
         }
+    }
+
+    /// Whether matching depends on the interaction state, and whether that
+    /// dependency is confined to the subject compound (so a state change can
+    /// only affect the elements whose own state changed).
+    pub fn state_dependency(&self) -> Option<StateDependency> {
+        let mut found = false;
+        let mut subject_only = true;
+        for (i, c) in self.compounds.iter().enumerate() {
+            for p in &c.pseudos {
+                let (direct, nested) = p.state_use();
+                if direct || nested {
+                    found = true;
+                }
+                if nested || (direct && i > 0) {
+                    subject_only = false;
+                }
+            }
+        }
+        found.then_some(StateDependency { subject_only })
     }
 
     /// The pseudo-element this selector styles, if any.
@@ -321,6 +372,20 @@ fn matches_compound(doc: &Document, el: NodeId, c: &Compound) -> bool {
             }
             false
         }
+        Pseudo::State(s) => {
+            let st = doc.state();
+            match s {
+                StatePseudo::Hover => st.hover.is_some_and(|h| doc.is_inclusive_descendant(h, el)),
+                StatePseudo::Active => st
+                    .active
+                    .is_some_and(|a| doc.is_inclusive_descendant(a, el)),
+                StatePseudo::Focus => st.focus == Some(el),
+                StatePseudo::FocusVisible => st.focus == Some(el) && st.focus_visible,
+                StatePseudo::FocusWithin => {
+                    st.focus.is_some_and(|f| doc.is_inclusive_descendant(f, el))
+                }
+            }
+        }
         Pseudo::Never => false,
     })
 }
@@ -341,6 +406,58 @@ mod tests {
 
     fn sel(s: &str) -> super::Selector {
         parse_stylesheet(&format!("{s} {{}}"))[0].selectors[0].clone()
+    }
+
+    #[test]
+    fn interaction_state() {
+        let mut doc = Document::parse_html(
+            "<nav><ul><li><a href=/>x</a></li></ul></nav><form><input id=q></form>",
+        );
+        let (nav, li, a) = (
+            doc.find_element("nav").unwrap(),
+            doc.find_element("li").unwrap(),
+            doc.find_element("a").unwrap(),
+        );
+        let (form, q) = (
+            doc.find_element("form").unwrap(),
+            doc.element_by_id("q").unwrap(),
+        );
+        doc.set_state(sinter_dom::ElementState {
+            hover: Some(a),
+            active: None,
+            focus: Some(q),
+            focus_visible: true,
+        });
+        assert!(sel("a:hover").matches(&doc, a));
+        assert!(
+            sel("li:hover").matches(&doc, li),
+            "ancestors are hovered too"
+        );
+        assert!(!sel("form:hover").matches(&doc, form));
+        assert!(!sel("a:active").matches(&doc, a));
+        assert!(sel("input:focus").matches(&doc, q));
+        assert!(sel("input:focus-visible").matches(&doc, q));
+        assert!(!sel("form:focus").matches(&doc, form));
+        assert!(sel("form:focus-within").matches(&doc, form));
+        assert!(!sel("a:visited").matches(&doc, a));
+        assert_eq!(
+            sel("a:hover").state_dependency(),
+            Some(super::StateDependency { subject_only: true })
+        );
+        assert_eq!(
+            sel("nav:hover a").state_dependency(),
+            Some(super::StateDependency {
+                subject_only: false
+            })
+        );
+        assert_eq!(
+            sel("li:has(:focus)").state_dependency(),
+            Some(super::StateDependency {
+                subject_only: false
+            })
+        );
+        assert_eq!(sel("nav a").state_dependency(), None);
+        let _ = nav;
     }
 
     #[test]

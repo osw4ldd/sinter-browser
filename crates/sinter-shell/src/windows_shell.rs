@@ -562,6 +562,9 @@ struct App {
     form_focus: Option<sinter_render::NodeId>,
     /// The focused field was edited since it took focus (`change` on blur).
     form_dirty: bool,
+    /// Page element under the pointer (`:hover`) and being pressed (`:active`).
+    page_hover: Option<sinter_render::NodeId>,
+    page_pressed: Option<sinter_render::NodeId>,
     /// Scroll positions of `overflow: auto | scroll` boxes (active tab).
     element_scroll: HashMap<sinter_render::NodeId, f32>,
     /// Page text of the cached display list (`cache_gen` it was built for).
@@ -1038,6 +1041,8 @@ impl App {
     fn begin_load(&mut self, req: LoadRequest) {
         self.field_focused = false;
         self.form_focus = None;
+        self.page_hover = None;
+        self.page_pressed = None;
         self.element_scroll.clear();
         self.selection = None;
         self.find_mode = false;
@@ -1051,6 +1056,7 @@ impl App {
             .set(if url == browser::START_URL { "" } else { url });
         self.field_focused = true;
         self.form_focus = None;
+        self.update_interaction();
         self.invalidate();
     }
 
@@ -1148,6 +1154,7 @@ impl App {
     fn start_find(&mut self) {
         self.find_mode = true;
         self.form_focus = None;
+        self.update_interaction();
         self.field_focused = true;
         self.field.select_all();
         self.invalidate();
@@ -1232,6 +1239,9 @@ impl App {
 
     fn switched_tab(&mut self) {
         self.form_focus = None;
+        self.page_hover = None;
+        self.page_pressed = None;
+        self.update_interaction();
         self.element_scroll.clear();
         self.selection = None;
         self.find_mode = false;
@@ -1320,6 +1330,7 @@ impl App {
         self.blur_form_field(tab);
         self.form_focus = Some(field);
         self.form_dirty = false;
+        self.update_interaction();
         self.fire_page_event(tab, field, "focus", false);
     }
 
@@ -1329,6 +1340,7 @@ impl App {
             if std::mem::take(&mut self.form_dirty) {
                 self.fire_page_event(tab, field, "change", false);
             }
+            self.update_interaction();
             self.fire_page_event(tab, field, "blur", false);
             self.invalidate();
         }
@@ -1620,6 +1632,58 @@ impl App {
         }
     }
 
+    /// Pushes pointer and focus state to the active page (`:hover`, `:active`,
+    /// `:focus`); repaints only when a style rule's match changed.
+    fn update_interaction(&mut self) {
+        let tab = self.browser.active;
+        let focus = self.form_focus;
+        let (hover, active) = (self.page_hover, self.page_pressed);
+        let Some(page) = self.browser.tabs[tab].page.as_mut() else {
+            return;
+        };
+        // Text fields show focus however they got it; other elements only from the keyboard.
+        let focus_visible = focus.is_some_and(|f| {
+            let doc = page.document();
+            match doc.local_name(f) {
+                Some("textarea") => true,
+                Some("input") => !matches!(
+                    doc.attr(f, "type").map(str::to_ascii_lowercase).as_deref(),
+                    Some("checkbox" | "radio" | "submit" | "button" | "reset" | "image")
+                ),
+                _ => false,
+            }
+        });
+        let state = sinter_render::ElementState {
+            hover,
+            active,
+            focus,
+            focus_visible,
+        };
+        if page.set_interaction(state) {
+            self.cache = None;
+            self.invalidate();
+        }
+    }
+
+    /// Tracks the page element under the pointer for `:hover`.
+    fn hover_page(&mut self, chrome: &Chrome, x: f32, y: f32, inside: bool) {
+        let has_rules = self
+            .browser
+            .tab()
+            .page
+            .as_ref()
+            .is_some_and(sinter_render::Page::has_state_rules);
+        let el = if inside && has_rules {
+            self.element_at(chrome, x, y)
+        } else {
+            None
+        };
+        if el != self.page_hover {
+            self.page_hover = el;
+            self.update_interaction();
+        }
+    }
+
     /// Element under a window point in the content area, if any.
     fn element_at(&self, chrome: &Chrome, x: f32, y: f32) -> Option<sinter_render::NodeId> {
         let c = chrome.content;
@@ -1721,6 +1785,7 @@ impl App {
             self.hover_link = link;
             self.invalidate();
         }
+        self.hover_page(&chrome, x, y, hit == Hit::Content);
         if !self.tracking_mouse {
             let mut tme = TRACKMOUSEEVENT {
                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -3378,6 +3443,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     app.tracking_mouse = false;
                     app.hover = Hit::None;
                     app.hover_link = None;
+                    app.page_hover = None;
+                    app.page_pressed = None;
+                    app.update_interaction();
                     app.invalidate();
                 }
                 LRESULT(0)
@@ -3405,6 +3473,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     let chrome = app.chrome();
                     if chrome.hit(x, y) == Hit::Content {
                         app.begin_selection(&chrome, x, y);
+                        app.page_pressed = app.element_at(&chrome, x, y);
+                        app.update_interaction();
                     }
                     app.click(x, y);
                 }
@@ -3413,6 +3483,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             WM_LBUTTONUP => {
                 if let Some(app) = app_of(hwnd) {
                     app.end_selection();
+                    if app.page_pressed.take().is_some() {
+                        app.update_interaction();
+                    }
                 }
                 LRESULT(0)
             }
@@ -3606,6 +3679,8 @@ pub fn run(
             bitmaps: RefCell::new(HashMap::new()),
             viewport_h: 0.0,
             form_focus: None,
+            page_hover: None,
+            page_pressed: None,
             form_dirty: false,
             element_scroll: HashMap::new(),
             text_index: None,

@@ -61,6 +61,7 @@ with screenshots in [design/screenshots](design/screenshots).
 - Encrypted DNS only (DNS over HTTPS / TLS), HTTPS only (plain `http:` is upgraded).
 - HTTP/1.1 and HTTP/2 with connection reuse, Encrypted Client Hello, an HTTP cache (in
   memory) and cookies (persistent ones saved to disk).
+- `:hover`, `:active` and `:focus` styles.
 - Forms sent with GET or POST (URL-encoded, multipart without files, plain text), and
   `fetch`/XHR requests with bodies and custom headers.
 - Automatic fallback routes when a connection looks blocked (TLS ClientHello fragmentation,
@@ -105,7 +106,7 @@ Being honest about the gaps matters more than a long feature list:
   built with JavaScript Sinter cannot run yet, or need CORS, captchas or file uploads.
 - **Some search engines.** Google and Yandex result pages need more JavaScript than Sinter
   runs today, and some sites show bot checks; they are marked "may need JavaScript".
-- **CSS gaps.** `:hover`/`:focus` states, transforms, transitions and animations, shadows,
+- **CSS gaps.** Transforms, transitions and animations, shadows,
   filters, `opacity`, multiple backgrounds and more.
 - **Accessibility.** No screen reader (UI Automation) support yet.
 - **Extensions, sync, password manager, downloads manager:** not available.
@@ -122,7 +123,7 @@ Next, roughly in this order:
 
 1. **Network:** a disk cache, cookie controls in settings (clear, block third-party),
    the Public Suffix List.
-2. **Interactivity:** `:hover`/`:focus` with incremental restyling.
+2. **Interactivity:** incremental restyling, `outline`, keyboard focus for links and buttons.
 3. **Script compatibility:** ES modules, the browser APIs frameworks need most, CORS.
 4. **Memory benchmarks:** a published comparison with mainstream browsers on a fixed set of
    sites, tracked per release.

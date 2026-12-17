@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use sinter_dom::Document;
-pub use sinter_dom::NodeId;
+pub use sinter_dom::{ElementState, NodeId};
 pub use sinter_image::DecodedImage;
 use sinter_layout::{Anchor, BoxKind, ImageSizes, LayoutBox, LayoutEnv};
 pub use sinter_layout::{ApproxMeasurer, FontSpec, Rect, TextMeasurer};
@@ -1026,6 +1026,25 @@ impl Page {
         self.restyle();
     }
 
+    /// Whether any style rule follows `:hover`, `:focus`… (when not, the
+    /// embedder can skip tracking the pointer's element).
+    pub fn has_state_rules(&self) -> bool {
+        !self.styled.state_rules.is_empty()
+    }
+
+    /// Updates the pointer/focus state; restyles only when some rule's match
+    /// changes. Returns whether it did (callers should drop cached display lists).
+    pub fn set_interaction(&mut self, state: sinter_dom::ElementState) -> bool {
+        let old = self.doc.state();
+        let rules = std::mem::take(&mut self.styled.state_rules);
+        let changed = rules.affected(&mut self.doc, old, state);
+        self.styled.state_rules = rules;
+        if changed {
+            self.restyle();
+        }
+        changed
+    }
+
     fn restyle(&mut self) {
         let (w, h) = self.viewport;
         self.styled = sinter_style::resolve_with_sheets(&self.doc, w, h, &self.sheets);
@@ -1310,6 +1329,49 @@ mod tests {
             list.items
                 .iter()
                 .any(|i| matches!(i, DisplayItem::Text { text, .. } if text == "changed"))
+        );
+    }
+
+    #[test]
+    fn hover_restyles_only_when_a_rule_changes() {
+        let mut page = Page::new(
+            "<style>a:hover{color:rgb(255,0,0)}</style><p>go <a href=/n>next</a> <b>x</b></p>",
+        );
+        assert!(page.has_state_rules());
+        let a = page.document().find_element("a").unwrap();
+        let b = page.document().find_element("b").unwrap();
+        let color_of = |page: &Page, word: &str| {
+            page.layout(800.0, &ApproxMeasurer)
+                .items
+                .iter()
+                .find_map(|i| match i {
+                    DisplayItem::Text { text, color, .. } if text == word => Some(*color),
+                    _ => None,
+                })
+                .expect("text run")
+        };
+        let before = color_of(&page, "next");
+        let hover = |n| ElementState {
+            hover: Some(n),
+            ..ElementState::default()
+        };
+        assert!(page.set_interaction(hover(a)));
+        assert_ne!(color_of(&page, "next"), before);
+        assert!(!page.set_interaction(hover(a)), "same state");
+        assert!(page.set_interaction(hover(b)), "left the link");
+        assert_eq!(color_of(&page, "next"), before);
+        assert!(
+            !page.set_interaction(ElementState::default()),
+            "b has no rule"
+        );
+
+        let mut plain = Page::new("<p><a href=/n>next</a></p>");
+        assert!(
+            !plain.has_state_rules() || {
+                // The UA sheet may style states; hovering a link alone must not restyle.
+                let a = plain.document().find_element("a").unwrap();
+                !plain.set_interaction(hover(a))
+            }
         );
     }
 

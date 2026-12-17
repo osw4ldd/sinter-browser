@@ -9,7 +9,9 @@ use cssparser::{Parser, Token};
 
 use crate::media::MediaList;
 
-use crate::selector::{AttrOp, AttrSel, Combinator, Compound, Pseudo, PseudoElement, Selector};
+use crate::selector::{
+    AttrOp, AttrSel, Combinator, Compound, Pseudo, PseudoElement, Selector, StatePseudo,
+};
 
 /// A component value with tokens owned (so rules outlive the source text).
 #[derive(Debug, Clone, PartialEq)]
@@ -334,7 +336,12 @@ fn parse_selector(toks: &[PreludeTok]) -> Option<Selector> {
                         "enabled" => Pseudo::Disabled(false),
                         "required" => Pseudo::Required(true),
                         "optional" => Pseudo::Required(false),
-                        // Dynamic states (`:hover`, `:focus`, `:visited`…) never match yet.
+                        "hover" => Pseudo::State(StatePseudo::Hover),
+                        "active" => Pseudo::State(StatePseudo::Active),
+                        "focus" => Pseudo::State(StatePseudo::Focus),
+                        "focus-within" => Pseudo::State(StatePseudo::FocusWithin),
+                        "focus-visible" => Pseudo::State(StatePseudo::FocusVisible),
+                        // `:visited` never matches (privacy: history is not exposed).
                         _ => Pseudo::Never,
                     },
                     Some(PreludeTok::Function(name, args)) => functional_pseudo(name, args)?,

@@ -67,11 +67,27 @@ pub struct Node {
     pub children: Vec<NodeId>,
 }
 
+/// User-interaction state that dynamic pseudo-classes match against
+/// (`:hover`, `:active`, `:focus`…). Changing it does not bump
+/// [`Document::generation`]: the embedder decides whether to restyle.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ElementState {
+    /// Element under the pointer (it and its ancestors match `:hover`).
+    pub hover: Option<NodeId>,
+    /// Element being pressed (it and its ancestors match `:active`).
+    pub active: Option<NodeId>,
+    /// Focused element (`:focus`; its ancestors match `:focus-within`).
+    pub focus: Option<NodeId>,
+    /// The focus should be shown (`:focus-visible`): keyboard focus or a text field.
+    pub focus_visible: bool,
+}
+
 /// A parsed HTML document.
 #[derive(Debug, Clone, Default)]
 pub struct Document {
     nodes: Vec<Node>,
     generation: u64,
+    state: ElementState,
 }
 
 /// Elements without content or end tag (HTML §13.1.2).
@@ -327,6 +343,15 @@ impl Document {
     /// Counter bumped by every mutation.
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub fn state(&self) -> ElementState {
+        self.state
+    }
+
+    /// Replaces the interaction state (see [`ElementState`]).
+    pub fn set_state(&mut self, state: ElementState) {
+        self.state = state;
     }
 
     fn touch(&mut self) {

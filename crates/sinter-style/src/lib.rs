@@ -26,6 +26,7 @@ pub use boxes::{
     GridTemplate, Position, Track,
 };
 use css::{Declaration, Rule, Value};
+use selector::Selector;
 use sinter_dom::{Document, NodeId, NodeKind};
 pub use values::{Color, Length, Units};
 use values::{parse_color, parse_length, parse_px};
@@ -270,6 +271,92 @@ pub struct StyledDocument {
     pub backgrounds: Vec<background::Background>,
     /// `@font-face` rules of the author style sheets that apply.
     pub font_faces: Vec<fonts::FontFace>,
+    /// Selectors (UA and author) whose matching depends on the interaction
+    /// state; see [`StateRules::affected`].
+    pub state_rules: StateRules,
+}
+
+/// The selectors that follow `:hover`, `:focus`… Used to decide whether an
+/// interaction-state change needs a restyle.
+#[derive(Debug, Clone, Default)]
+pub struct StateRules {
+    selectors: Vec<Selector>,
+    /// Some selector depends on the state outside its subject compound
+    /// (`.menu:hover .item`, `:has(:focus)`): any element may be affected.
+    deep: bool,
+}
+
+impl StateRules {
+    fn collect<'a>(rules: impl Iterator<Item = &'a Rule>) -> Self {
+        let mut out = StateRules::default();
+        for rule in rules {
+            for sel in &rule.selectors {
+                if let Some(dep) = sel.state_dependency() {
+                    out.deep |= !dep.subject_only;
+                    out.selectors.push(sel.clone());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.selectors.is_empty()
+    }
+
+    /// Whether switching `doc` from interaction state `old` to `new` changes
+    /// which elements any state selector matches. Leaves `doc` in state `new`.
+    pub fn affected(
+        &self,
+        doc: &mut Document,
+        old: sinter_dom::ElementState,
+        new: sinter_dom::ElementState,
+    ) -> bool {
+        if old == new || self.selectors.is_empty() {
+            doc.set_state(new);
+            return false;
+        }
+        let candidates: Vec<NodeId> = if self.deep {
+            doc.elements().collect()
+        } else {
+            // Only elements whose own state flips can change: the ancestor
+            // chains of the old and new hover/active/focus targets.
+            let mut set = Vec::new();
+            for n in [
+                old.hover, new.hover, old.active, new.active, old.focus, new.focus,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let mut cur = Some(n);
+                while let Some(e) = cur {
+                    if !set.contains(&e) {
+                        set.push(e);
+                    }
+                    cur = doc.parent_element(e);
+                }
+            }
+            set
+        };
+        let check = |doc: &Document| -> Vec<bool> {
+            candidates
+                .iter()
+                .flat_map(|&e| {
+                    self.selectors.iter().map(move |s| {
+                        if let Some(which) = s.element() {
+                            s.matches_element(doc, e, which)
+                        } else {
+                            s.matches(doc, e)
+                        }
+                    })
+                })
+                .collect()
+        };
+        doc.set_state(old);
+        let before = check(doc);
+        doc.set_state(new);
+        before != check(doc)
+    }
 }
 
 fn ua_rules() -> &'static [Rule] {
@@ -747,6 +834,7 @@ pub fn resolve_with_sheets(
             .iter()
             .filter_map(|rule| rule.font_face.as_deref().cloned())
             .collect(),
+        state_rules: StateRules::collect(ua_rules().iter().chain(r.author.iter())),
     }
 }
 
@@ -1165,6 +1253,64 @@ fn apply_font_shorthand(s: &mut ComputedStyle, parent: &ComputedStyle, rem: &Uni
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_rules_decide_when_to_restyle() {
+        use sinter_dom::ElementState;
+        let html = "<style>a:hover{color:red}</style><p><a href=/>l</a> <b>x</b></p>";
+        let mut doc = Document::parse_html(html);
+        let rules = resolve(&doc).state_rules;
+        let (a, b) = (
+            doc.find_element("a").unwrap(),
+            doc.find_element("b").unwrap(),
+        );
+        let at = |h| ElementState {
+            hover: Some(h),
+            ..ElementState::default()
+        };
+        assert!(rules.affected(&mut doc, ElementState::default(), at(a)));
+        assert!(rules.affected(&mut doc, at(a), at(b)), "leaving the link");
+        assert!(!rules.affected(&mut doc, at(b), at(b)));
+        let p = doc.find_element("p").unwrap();
+        assert!(
+            !rules.affected(&mut doc, at(b), at(p)),
+            "no rule for b or p"
+        );
+        assert_eq!(doc.state(), at(p));
+        let styled = resolve(&doc);
+        assert_ne!(
+            find(&styled.root, &doc, "a").unwrap().style.color,
+            Color::Rgba {
+                r: 255,
+                g: 0,
+                b: 0,
+                a: 255
+            }
+        );
+        doc.set_state(at(a));
+        let styled = resolve(&doc);
+        assert_eq!(
+            find(&styled.root, &doc, "a").unwrap().style.color,
+            Color::Rgba {
+                r: 255,
+                g: 0,
+                b: 0,
+                a: 255
+            }
+        );
+
+        let mut deep = Document::parse_html("<style>p:hover b{color:red}</style><p><b>x</b> y</p>");
+        let rules = resolve(&deep).state_rules;
+        let (p, b) = (
+            deep.find_element("p").unwrap(),
+            deep.find_element("b").unwrap(),
+        );
+        assert!(rules.affected(&mut deep, ElementState::default(), at(p)));
+        assert!(
+            !rules.affected(&mut deep, at(p), at(b)),
+            "b is inside p: still hovered"
+        );
+    }
 
     fn find<'n>(n: &'n StyledNode, doc: &Document, tag: &str) -> Option<&'n StyledNode> {
         if doc.local_name(n.node) == Some(tag) {
