@@ -50,7 +50,7 @@ the reading web: articles, news, Wikipedia, documentation, forums and search.
 | Platform | Windows 10/11 x64 only (the engine crates are platform-neutral; other shells may follow) |
 | Releases | None yet; build from source |
 | Daily use | Not recommended yet |
-| Tests | 136 unit tests; `cargo clippy` and `cargo deny` clean |
+| Tests | 144 unit tests; `cargo clippy` and `cargo deny` clean |
 
 Progress is tracked milestone by milestone in [docs/architecture.md](docs/architecture.md),
 with screenshots in [design/screenshots](design/screenshots).
@@ -61,18 +61,14 @@ with screenshots in [design/screenshots](design/screenshots).
 - Encrypted DNS only (DNS over HTTPS / TLS), HTTPS only (plain `http:` is upgraded).
 - HTTP/1.1 and HTTP/2 with connection reuse, Encrypted Client Hello, an HTTP cache (in
   memory) and cookies (persistent ones saved to disk).
-- `:hover`, `:active` and `:focus` styles.
-- JavaScript on boa: classic scripts and ES modules (`import`/`export`), DOM, events, timers,
-  `fetch`/XHR, layout geometry, `matchMedia`.
-- Forms sent with GET or POST (URL-encoded, multipart without files, plain text), and
-  `fetch`/XHR requests with bodies and custom headers.
 - Automatic fallback routes when a connection looks blocked (TLS ClientHello fragmentation,
   optional user-configured SOCKS5/HTTP proxy), and a shield popover that shows how each page
   was reached.
 
 **Rendering**
 - HTML parsing with html5ever; CSS cascade with most selectors (`:is`, `:where`, `:has`,
-  `:not`, `:nth-*`, attribute selectors, `::before`/`::after`).
+  `:not`, `:nth-*`, attribute selectors, `::before`/`::after`), and `:hover`, `:active` and
+  `:focus` states.
 - Block and inline layout, floats, `position` (including `fixed` and `sticky`), flexbox and
   grid (via taffy), tables, `overflow` clipping and scroll containers, `z-index`.
 - Media queries, web fonts (`@font-face` with WOFF2/WOFF/TTF/OTF) and installed fonts,
@@ -80,14 +76,16 @@ with screenshots in [design/screenshots](design/screenshots).
 - Images: PNG, JPEG, GIF, WebP and SVG.
 
 **Scripting** (boa, a JavaScript engine written in Rust)
+- Classic scripts and ES modules (`import`/`export`).
 - DOM reading and mutation, events, timers, `requestAnimationFrame`, `localStorage`,
-  same-origin `fetch()` and `XMLHttpRequest`.
+  same-origin `fetch()` and `XMLHttpRequest` with request bodies and custom headers.
 - Layout geometry (`getBoundingClientRect`, `offset*`, scrolling APIs), `matchMedia`.
 
 **Browser**
 - Tabs, history, smooth scrolling, zoom remembered per site, find on page (Ctrl+F),
   text selection and copy.
-- Form controls: typing, checkboxes, radio buttons, selects, GET submission, with
+- Form controls: typing, checkboxes, radio buttons, selects, GET and POST submission
+  (URL-encoded, multipart without files, plain text), cookies kept across restarts, with
   `input`/`change`/`submit` events for scripts.
 - A customizable start page: favorites, privacy report, six built-in wallpapers (or a random
   one each time), and a choice of search engine (DuckDuckGo by default, plus Google, Bing,
