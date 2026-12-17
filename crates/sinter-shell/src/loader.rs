@@ -5,14 +5,15 @@
 //! the per-host circumvention memory live there).
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 
 use sinter_js::{FetchRequest, FetchResponse};
 use sinter_net::session::{Destination, Diagnostics};
 use sinter_net::{Config, NetError, Session, Url};
 use sinter_render::Page;
 
-use crate::browser::WELCOME_URL;
+use crate::browser::{Submission, WELCOME_URL};
 
 /// Built-in start page.
 const WELCOME: &str = include_str!("../pages/welcome.html");
@@ -24,6 +25,38 @@ const MAX_SCRIPTS: usize = 64;
 static SESSION: OnceLock<Session> = OnceLock::new();
 static USER_AGENT: OnceLock<String> = OnceLock::new();
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+/// Where persistent cookies are kept (window mode only; headless runs keep none).
+static COOKIE_FILE: OnceLock<PathBuf> = OnceLock::new();
+/// Serializes cookie file writes from load threads.
+static COOKIE_WRITE: Mutex<()> = Mutex::new(());
+
+/// Restores cookies from `path` and saves them there from now on.
+pub fn enable_cookie_file(path: PathBuf) {
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        session().import_cookies(&text);
+    }
+    let _ = COOKIE_FILE.set(path);
+}
+
+/// Writes persistent cookies if they changed (atomically: temp file, then rename).
+pub fn save_cookies() {
+    let Some(path) = COOKIE_FILE.get() else {
+        return;
+    };
+    let _guard = COOKIE_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(text) = session().export_cookies() else {
+        return;
+    };
+    let tmp = path.with_extension("tmp");
+    let result = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&tmp, text))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if let Err(e) = result {
+        eprintln!("[cookies] could not save {}: {e}", path.display());
+    }
+}
 
 /// Sets the network configuration. Must run before the first load; later calls are ignored.
 pub fn init(config: Config) {
@@ -274,23 +307,96 @@ fn fetch_bytes(url: &str, dest: Destination) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Performs a script `fetch()` (blocking). Only GET is supported for now.
-pub fn script_fetch(req: &FetchRequest) -> Result<FetchResponse, String> {
-    if req.method != "GET" {
-        return Err(format!("{} requests are not supported yet", req.method));
+/// Request headers scripts may not set (Fetch "forbidden request-header").
+fn forbidden_header(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    matches!(
+        n.as_str(),
+        "accept-charset"
+            | "accept-encoding"
+            | "access-control-request-headers"
+            | "access-control-request-method"
+            | "connection"
+            | "content-length"
+            | "cookie"
+            | "cookie2"
+            | "date"
+            | "dnt"
+            | "expect"
+            | "host"
+            | "keep-alive"
+            | "origin"
+            | "referer"
+            | "set-cookie"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "user-agent"
+            | "via"
+    ) || n.starts_with("proxy-")
+        || n.starts_with("sec-")
+}
+
+/// The network request for a script `fetch()`/XHR. Scripts only reach their
+/// own origin (checked in the realm), so `Origin` is the target's origin.
+fn script_request(req: &FetchRequest) -> Result<sinter_net::Request, String> {
+    let method = req.method.to_ascii_uppercase();
+    if !matches!(
+        method.as_str(),
+        "GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "PATCH" | "OPTIONS"
+    ) {
+        return Err(format!("{} requests are not allowed", req.method));
     }
-    runtime().block_on(async {
-        let resp = session()
-            .fetch(&req.url, Destination::Other)
-            .await
-            .map_err(|e| e.to_string())?;
+    let mut out = sinter_net::Request::get(&req.url, Destination::Other);
+    let mut has_type = false;
+    for (k, v) in &req.headers {
+        if forbidden_header(k) || k.chars().any(|c| c.is_control()) || v.contains(['\r', '\n']) {
+            continue;
+        }
+        has_type |= k.eq_ignore_ascii_case("content-type");
+        out.headers.push((k.to_ascii_lowercase(), v.clone()));
+    }
+    if !matches!(method.as_str(), "GET" | "HEAD") {
+        if let Some(body) = &req.body {
+            if !has_type {
+                out.headers.push((
+                    "content-type".to_owned(),
+                    "text/plain;charset=UTF-8".to_owned(),
+                ));
+            }
+            out.body = Some(body.clone().into_bytes());
+        } else {
+            out.body = Some(Vec::new());
+        }
+        if let Ok(u) = Url::parse(&req.url) {
+            out.headers
+                .push(("origin".to_owned(), u.origin().ascii_serialization()));
+        }
+    }
+    out.method = method;
+    Ok(out)
+}
+
+/// Performs a script `fetch()` or XHR (blocking).
+pub fn script_fetch(req: &FetchRequest) -> Result<FetchResponse, String> {
+    let request = script_request(req)?;
+    let result = runtime().block_on(async {
+        let resp = session().send(request).await.map_err(|e| e.to_string())?;
         Ok(FetchResponse {
             url: resp.url.to_string(),
             status: resp.status,
-            headers: resp.headers.clone(),
+            headers: resp
+                .headers
+                .iter()
+                .filter(|(k, _)| k != "set-cookie" && k != "set-cookie2")
+                .cloned()
+                .collect(),
             body: resp.text(),
         })
-    })
+    });
+    save_cookies();
+    result
 }
 
 /// Fetches the page's stylesheets concurrently and applies them.
@@ -312,8 +418,27 @@ async fn apply_stylesheets(page: &mut Page, location: &str) {
     }
 }
 
-/// Loads `url` (blocking).
-pub fn load(url: &str) -> Loaded {
+/// The request for a document load: GET, or the POST a form built.
+fn document_request(url: &str, post: Option<&Submission>) -> sinter_net::Request {
+    let mut req = sinter_net::Request::get(url, Destination::Document);
+    if let Some(sub) = post {
+        req.method = "POST".to_owned();
+        req.headers
+            .push(("content-type".to_owned(), sub.post.content_type.clone()));
+        req.headers.push(("origin".to_owned(), sub.origin.clone()));
+        req.body = Some(sub.post.body.clone());
+    }
+    req
+}
+
+/// Loads `url` (blocking), sending `post` when a form submitted it.
+pub fn load(url: &str, post: Option<&Submission>) -> Loaded {
+    let loaded = load_inner(url, post);
+    save_cookies();
+    loaded
+}
+
+fn load_inner(url: &str, post: Option<&Submission>) -> Loaded {
     if url == WELCOME_URL {
         return Loaded {
             location: url.to_owned(),
@@ -329,7 +454,7 @@ pub fn load(url: &str) -> Loaded {
                 Ok(html) => (url.to_owned(), html, None),
                 Err(e) => (url.to_owned(), error_page(url, &NetError::Url(e)), None),
             },
-            Ok("https" | "http") => match session().fetch(url, Destination::Document).await {
+            Ok("https" | "http") => match session().send(document_request(url, post)).await {
                 Ok(resp) => {
                     let text = resp.text();
                     // Plain text is shown as preformatted text, as browsers do.
@@ -358,7 +483,64 @@ pub fn load(url: &str) -> Loaded {
 
 #[cfg(test)]
 mod tests {
-    use super::decode_data_url;
+    use super::{FetchRequest, decode_data_url, document_request, script_request};
+    use crate::browser::Submission;
+    use sinter_render::forms::Post;
+
+    #[test]
+    fn script_requests_drop_forbidden_headers_and_set_origin() {
+        let req = FetchRequest {
+            id: 1,
+            url: "https://example.com/api/x".into(),
+            method: "post".into(),
+            body: Some("{}".into()),
+            headers: vec![
+                ("Cookie".into(), "a=b".into()),
+                ("Sec-Fetch-Mode".into(), "x".into()),
+                ("X-Token".into(), "t".into()),
+                ("X-Bad".into(), "a\r\nHost: evil".into()),
+            ],
+        };
+        let out = script_request(&req).expect("allowed");
+        assert_eq!(out.method, "POST");
+        assert_eq!(out.body.as_deref(), Some(&b"{}"[..]));
+        assert_eq!(
+            out.headers,
+            vec![
+                ("x-token".to_owned(), "t".to_owned()),
+                (
+                    "content-type".to_owned(),
+                    "text/plain;charset=UTF-8".to_owned()
+                ),
+                ("origin".to_owned(), "https://example.com".to_owned()),
+            ]
+        );
+        let trace = FetchRequest {
+            method: "TRACE".into(),
+            ..req
+        };
+        assert!(script_request(&trace).is_err());
+    }
+
+    #[test]
+    fn form_posts_become_post_requests() {
+        let sub = Submission {
+            post: Post {
+                url: "https://example.com/login".into(),
+                content_type: "application/x-www-form-urlencoded".into(),
+                body: b"u=a".to_vec(),
+            },
+            origin: "https://example.com".into(),
+        };
+        let req = document_request("https://example.com/login", Some(&sub));
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.body.as_deref(), Some(&b"u=a"[..]));
+        assert!(
+            req.headers
+                .contains(&("origin".into(), "https://example.com".into()))
+        );
+        assert_eq!(document_request("https://example.com/", None).method, "GET");
+    }
 
     #[test]
     fn data_urls() {

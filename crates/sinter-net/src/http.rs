@@ -46,28 +46,80 @@ fn err(e: impl StdError + Send + Sync + 'static) -> HttpError {
     HttpError(Box::new(e))
 }
 
-/// Sends `req` over `io` and reads the whole response.
-pub async fn send<S>(io: S, h2: bool, req: Request) -> Result<RawResponse, HttpError>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let io = TokioIo::new(io);
-    let resp = if h2 {
-        let (mut tx, conn) = http2::handshake(TokioExecutor::new(), io)
-            .await
-            .map_err(err)?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        tx.send_request(req).await.map_err(err)?
-    } else {
-        let (mut tx, conn) = http1::handshake(io).await.map_err(err)?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        tx.send_request(req).await.map_err(err)?
-    };
-    collect(resp).await
+/// An open HTTP connection that requests can be sent on.
+pub enum Sender {
+    H1(http1::SendRequest<Full<Bytes>>),
+    H2(http2::SendRequest<Full<Bytes>>),
+}
+
+impl std::fmt::Debug for Sender {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Sender::H1(_) => "Sender::H1",
+            Sender::H2(_) => "Sender::H2",
+        })
+    }
+}
+
+impl Sender {
+    /// Performs the HTTP handshake over `io` and drives the connection in the background.
+    pub async fn handshake<S>(io: S, h2: bool) -> Result<Sender, HttpError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let io = TokioIo::new(io);
+        Ok(if h2 {
+            let (tx, conn) = http2::handshake(TokioExecutor::new(), io)
+                .await
+                .map_err(err)?;
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            Sender::H2(tx)
+        } else {
+            let (tx, conn) = http1::handshake(io).await.map_err(err)?;
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            Sender::H1(tx)
+        })
+    }
+
+    pub fn is_h2(&self) -> bool {
+        matches!(self, Sender::H2(_))
+    }
+
+    /// The connection is still open. (An HTTP/1.1 sender is only pooled once its
+    /// response has been read; `send` waits until it is ready.)
+    pub fn is_usable(&self) -> bool {
+        match self {
+            Sender::H1(tx) => !tx.is_closed(),
+            Sender::H2(tx) => !tx.is_closed(),
+        }
+    }
+
+    /// A handle for one more concurrent request (HTTP/2 multiplexes; HTTP/1.1 does not).
+    pub fn share(&self) -> Option<Sender> {
+        match self {
+            Sender::H2(tx) => Some(Sender::H2(tx.clone())),
+            Sender::H1(_) => None,
+        }
+    }
+
+    /// Sends `req` and reads the whole response.
+    pub async fn send(&mut self, req: Request) -> Result<RawResponse, HttpError> {
+        let resp = match self {
+            Sender::H1(tx) => {
+                tx.ready().await.map_err(err)?;
+                tx.send_request(req).await.map_err(err)?
+            }
+            Sender::H2(tx) => {
+                tx.ready().await.map_err(err)?;
+                tx.send_request(req).await.map_err(err)?
+            }
+        };
+        collect(resp).await
+    }
 }
 
 /// Reads status, headers and the (size-limited) body of a response.

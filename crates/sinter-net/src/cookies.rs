@@ -1,10 +1,12 @@
-//! In-memory cookie jar (RFC 6265 storage and retrieval model).
+//! Cookie jar (RFC 6265 storage and retrieval model). Persistent cookies can
+//! be saved and restored as text ([`CookieJar::export`], [`CookieJar::import`]);
+//! session cookies (no expiry) live only in memory.
 //!
 //! Limits: no public-suffix list yet — a `Domain` attribute without a dot
 //! (`com`) is rejected, but registrable-domain checks like `co.uk` are not;
 //! `SameSite` is parsed but not enforced (every request is top-level for now).
 
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use url::Url;
 
@@ -22,10 +24,16 @@ pub struct Cookie {
 }
 
 const MAX_COOKIES: usize = 3000;
+/// Longest lifetime a cookie may ask for (RFC 6265bis §5.5: 400 days).
+const MAX_LIFETIME: Duration = Duration::from_secs(400 * 24 * 60 * 60);
+/// First line of the saved format.
+const EXPORT_HEADER: &str = "# Sinter cookies v1";
 
 #[derive(Debug, Default)]
 pub struct CookieJar {
     cookies: Vec<Cookie>,
+    /// Persistent cookies changed since the last [`CookieJar::export`].
+    changed: bool,
 }
 
 fn domain_match(host: &str, domain: &str) -> bool {
@@ -105,17 +113,22 @@ impl CookieJar {
         }
         if let Some(secs) = max_age {
             cookie.expires = Some(if secs <= 0 {
-                SystemTime::UNIX_EPOCH
+                UNIX_EPOCH
             } else {
-                now + std::time::Duration::from_secs(secs.unsigned_abs())
+                now + Duration::from_secs(secs.unsigned_abs()).min(MAX_LIFETIME)
             });
         }
+        let limit = now + MAX_LIFETIME;
+        cookie.expires = cookie.expires.map(|e| e.min(limit));
         if cookie.secure && url.scheme() != "https" {
             return;
         }
+        let before = self.cookies.len();
         self.cookies.retain(|c| {
             !(c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path)
         });
+        // Any replacement or deletion may touch a saved cookie.
+        self.changed |= self.cookies.len() != before || cookie.expires.is_some();
         if cookie.expires.is_some_and(|e| e <= now) {
             return; // deletion
         }
@@ -123,6 +136,91 @@ impl CookieJar {
             self.cookies.remove(0);
         }
         self.cookies.push(cookie);
+    }
+
+    /// Persistent cookies as text, or `None` when nothing changed since the
+    /// last export. One cookie per line, tab-separated:
+    /// `domain host_only path secure http_only expires(unix s) name value`.
+    pub fn export(&mut self, now: SystemTime) -> Option<String> {
+        if !std::mem::take(&mut self.changed) {
+            return None;
+        }
+        let mut out = String::from(EXPORT_HEADER);
+        out.push('\n');
+        for c in &self.cookies {
+            let Some(exp) = c.expires.filter(|e| *e > now) else {
+                continue;
+            };
+            let fields = [&c.domain, &c.path, &c.name, &c.value];
+            if fields.iter().any(|f| f.contains(['\t', '\n', '\r'])) {
+                continue;
+            }
+            let secs = exp.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            out.push_str(&format!(
+                "{}\t{}\t{}\t{}\t{}\t{secs}\t{}\t{}\n",
+                c.domain,
+                u8::from(c.host_only),
+                c.path,
+                u8::from(c.secure),
+                u8::from(c.http_only),
+                c.name,
+                c.value
+            ));
+        }
+        Some(out)
+    }
+
+    /// Restores cookies saved by [`CookieJar::export`]. Expired and malformed
+    /// lines are skipped; cookies already in the jar win over saved ones.
+    pub fn import(&mut self, text: &str, now: SystemTime) {
+        let mut lines = text.lines();
+        if lines.next() != Some(EXPORT_HEADER) {
+            return;
+        }
+        for line in lines {
+            let f: Vec<&str> = line.split('\t').collect();
+            let [
+                domain,
+                host_only,
+                path,
+                secure,
+                http_only,
+                expires,
+                name,
+                value,
+            ] = f[..]
+            else {
+                continue;
+            };
+            let Ok(secs) = expires.parse::<u64>() else {
+                continue;
+            };
+            let Some(exp) = UNIX_EPOCH.checked_add(Duration::from_secs(secs)) else {
+                continue;
+            };
+            if exp <= now
+                || name.is_empty()
+                || domain.is_empty()
+                || !path.starts_with('/')
+                || self.cookies.len() >= MAX_COOKIES
+                || self
+                    .cookies
+                    .iter()
+                    .any(|c| c.name == name && c.domain == domain && c.path == path)
+            {
+                continue;
+            }
+            self.cookies.push(Cookie {
+                name: name.to_owned(),
+                value: value.to_owned(),
+                domain: domain.to_ascii_lowercase(),
+                host_only: host_only == "1",
+                path: path.to_owned(),
+                expires: Some(exp.min(now + MAX_LIFETIME)),
+                secure: secure == "1",
+                http_only: http_only == "1",
+            });
+        }
     }
 
     /// The `Cookie` header value for a request to `url`, if any cookie applies.
@@ -202,6 +300,39 @@ mod tests {
         jar.store(&url("https://example.com/"), "a=1; Domain=evil.com", now);
         jar.store(&url("https://example.com/"), "b=1; Domain=com", now);
         assert!(jar.is_empty());
+    }
+
+    #[test]
+    fn export_and_import_round_trip() {
+        let now = SystemTime::now();
+        let mut jar = CookieJar::default();
+        let u = url("https://www.example.com/");
+        jar.store(&u, "sid=abc; Max-Age=3600; Secure; HttpOnly", now);
+        jar.store(&u, "pref=dark; Domain=example.com; Path=/; Max-Age=60", now);
+        jar.store(&u, "session=only", now);
+        jar.store(&u, "huge=1; Max-Age=9223372036854775807", now);
+        let text = jar.export(now).expect("changed");
+        assert_eq!(jar.export(now), None, "nothing new");
+        assert!(!text.contains("session=only") && !text.contains("\tsession\t"));
+
+        let mut restored = CookieJar::default();
+        restored.import(&text, now);
+        restored.import("garbage\nx\ty", now);
+        assert_eq!(restored.len(), 3);
+        assert_eq!(
+            restored.header_for(&u, now).as_deref(),
+            Some("sid=abc; pref=dark; huge=1")
+        );
+        let c = restored.cookies.iter().find(|c| c.name == "sid").unwrap();
+        assert!(c.secure && c.http_only && c.host_only);
+        let huge = restored.cookies.iter().find(|c| c.name == "huge").unwrap();
+        assert!(huge.expires.unwrap() <= now + MAX_LIFETIME);
+        assert_eq!(
+            restored
+                .header_for(&u, now + Duration::from_secs(61))
+                .as_deref(),
+            Some("sid=abc; huge=1")
+        );
     }
 
     #[test]

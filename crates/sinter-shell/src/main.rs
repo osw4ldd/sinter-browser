@@ -154,6 +154,9 @@ fn main() {
     }
     #[cfg(not(windows))]
     let _ = (shot, width);
+    if let Some(dir) = path.as_deref().and_then(std::path::Path::parent) {
+        loader::enable_cookie_file(dir.join("cookies.txt"));
+    }
     #[cfg(windows)]
     if let Err(err) = windows_shell::run(start, saved, path, note) {
         eprintln!("sinter: {err}");

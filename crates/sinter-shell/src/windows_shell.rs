@@ -742,7 +742,7 @@ impl App {
             return;
         }
         std::thread::spawn(move || {
-            let loaded = crate::loader::load(&req.url);
+            let loaded = crate::loader::load(&req.url, req.post.as_ref());
             post_boxed(
                 hwnd,
                 WM_APP_LOADED,
@@ -1031,6 +1031,11 @@ impl App {
             return;
         }
         let req = self.browser.navigate(url);
+        self.begin_load(req);
+    }
+
+    /// Starts a navigation of the active tab, dropping page-level UI state.
+    fn begin_load(&mut self, req: LoadRequest) {
         self.field_focused = false;
         self.form_focus = None;
         self.element_scroll.clear();
@@ -1336,9 +1341,14 @@ impl App {
         self.fire_page_event(tab, field, "input", false);
     }
 
-    /// Fires `submit` at `submitter`'s form and navigates to `to` unless a
-    /// listener cancels it.
-    fn submit_form(&mut self, tab: usize, submitter: sinter_render::NodeId, to: String) {
+    /// Fires `submit` at `submitter`'s form and then sends it (`to` is a
+    /// `Navigate` or `Post` activation) unless a listener cancels it.
+    fn submit_form(
+        &mut self,
+        tab: usize,
+        submitter: sinter_render::NodeId,
+        to: sinter_render::forms::Activation,
+    ) {
         let form = self.browser.tabs[tab]
             .page
             .as_ref()
@@ -1353,7 +1363,19 @@ impl App {
                 return;
             }
         }
-        self.navigate(to);
+        match to {
+            sinter_render::forms::Activation::Navigate(url) => self.navigate(url),
+            sinter_render::forms::Activation::Post(post) => {
+                let origin = sinter_net::Url::parse(self.browser.tabs[tab].url())
+                    .map(|u| u.origin().ascii_serialization())
+                    .unwrap_or_else(|_| "null".to_owned());
+                let req = self
+                    .browser
+                    .submit_tab(tab, browser::Submission { post, origin });
+                self.begin_load(req);
+            }
+            _ => {}
+        }
     }
 
     /// Runs a click's default action on form controls; `true` when handled.
@@ -1386,7 +1408,7 @@ impl App {
                 self.choose_option(tab, select);
                 true
             }
-            Activation::Navigate(to) => {
+            to @ (Activation::Navigate(_) | Activation::Post(_)) => {
                 self.submit_form(tab, target, to);
                 true
             }
@@ -1483,10 +1505,14 @@ impl App {
                 self.form_input(i, field);
             }
             k if k == VK_RETURN.0 => {
-                if let sinter_render::forms::Activation::Navigate(to) =
-                    sinter_render::forms::submit(page.document(), field, &url)
-                {
-                    self.submit_form(i, field, to);
+                let to = sinter_render::forms::submit(page.document(), field, &url);
+                match to {
+                    sinter_render::forms::Activation::Navigate(_)
+                    | sinter_render::forms::Activation::Post(_) => self.submit_form(i, field, to),
+                    sinter_render::forms::Activation::Unsupported(why) => {
+                        self.show_note(why.to_owned());
+                    }
+                    _ => {}
                 }
             }
             k if k == VK_ESCAPE.0 || k == VK_TAB.0 => self.blur_form_field(i),
@@ -2808,7 +2834,7 @@ pub fn screenshot(
                 scripts: Vec::new(),
             }
         }
-        _ => crate::loader::load(url),
+        _ => crate::loader::load(url, None),
     };
     let mut page = loaded.page;
     page.set_base_url(&loaded.location);
@@ -3514,6 +3540,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 LRESULT(0)
             }
             WM_DESTROY => {
+                crate::loader::save_cookies();
                 PostQuitMessage(0);
                 LRESULT(0)
             }

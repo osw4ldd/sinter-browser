@@ -211,6 +211,16 @@ impl Tab {
 pub struct LoadRequest {
     pub id: u64,
     pub url: String,
+    /// A form's POST body; `None` loads `url` with GET.
+    pub post: Option<Submission>,
+}
+
+/// A POST form submission and the origin of the page that sent it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Submission {
+    pub post: sinter_render::forms::Post,
+    /// Serialized origin of the submitting page (`Origin` header).
+    pub origin: String,
 }
 
 #[derive(Debug)]
@@ -268,6 +278,7 @@ impl Browser {
         LoadRequest {
             id,
             url: self.tabs[tab].url().to_owned(),
+            post: None,
         }
     }
 
@@ -324,6 +335,14 @@ impl Browser {
         t.history.push(Entry { url, scroll_y: 0.0 });
         t.index += 1;
         self.request(i)
+    }
+
+    /// Navigates tab `i` by sending a form's POST. The history entry keeps only
+    /// the URL: going back or reloading fetches it again with GET.
+    pub fn submit_tab(&mut self, i: usize, sub: Submission) -> LoadRequest {
+        let mut req = self.navigate_tab(i, sub.post.url.clone());
+        req.post = Some(sub);
+        req
     }
 
     pub fn go_back(&mut self) -> Option<LoadRequest> {
@@ -634,6 +653,7 @@ mod tests {
             ech_accepted: true,
             failed: vec![(Method::Ech, BlockKind::Reset)],
             cached: false,
+            reused: false,
         };
         let r = connection_report("https://a.test/", Some(&d));
         assert_eq!(r.headline, "Connected on a fallback route");

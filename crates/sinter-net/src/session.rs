@@ -165,6 +165,8 @@ pub struct Diagnostics {
     pub failed: Vec<(Method, BlockKind)>,
     /// Served from the HTTP cache (possibly after revalidation).
     pub cached: bool,
+    /// Sent on a connection kept from an earlier request.
+    pub reused: bool,
 }
 
 /// What a request is for; selects the `Accept` header.
@@ -190,6 +192,48 @@ impl Destination {
         }
     }
 }
+
+/// A request the browser sends ([`Session::send`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub url: String,
+    /// Upper-case method name (`GET`, `POST`, …).
+    pub method: String,
+    /// Extra headers. The session sets `host`, `user-agent`, `accept-encoding`,
+    /// `cookie` and `content-length` itself; callers must not pass those.
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+    pub dest: Destination,
+}
+
+impl Request {
+    pub fn get(url: &str, dest: Destination) -> Self {
+        Request {
+            url: url.to_owned(),
+            method: "GET".to_owned(),
+            headers: Vec::new(),
+            body: None,
+            dest,
+        }
+    }
+
+    fn is_get(&self) -> bool {
+        matches!(self.method.as_str(), "GET" | "HEAD")
+    }
+}
+
+/// An idle connection kept for reuse.
+#[derive(Debug)]
+struct Pooled {
+    sender: http::Sender,
+    diag: Diagnostics,
+    since: Instant,
+}
+
+/// Idle connections kept per host, and how long they stay idle.
+const POOL_PER_HOST: usize = 6;
+const POOL_HOSTS: usize = 128;
+const POOL_IDLE: Duration = Duration::from_secs(90);
 
 #[derive(Debug, Clone)]
 pub struct Response {
@@ -337,6 +381,8 @@ pub struct Session {
     cache: Mutex<HttpCache>,
     /// Method that last worked per host.
     memo: Mutex<HashMap<String, Method>>,
+    /// Idle connections by `host:port`.
+    pool: Mutex<HashMap<String, Vec<Pooled>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -368,6 +414,7 @@ impl Session {
             cookies: Mutex::new(CookieJar::default()),
             cache: Mutex::new(HttpCache::default()),
             memo: Mutex::new(HashMap::new()),
+            pool: Mutex::new(HashMap::new()),
         }
     }
 
@@ -375,11 +422,29 @@ impl Session {
         &self.config
     }
 
+    /// Persistent cookies to save, or `None` when they did not change since
+    /// the last call (see [`CookieJar::export`]).
+    pub fn export_cookies(&self) -> Option<String> {
+        lock(&self.cookies).export(SystemTime::now())
+    }
+
+    /// Restores cookies saved with [`Session::export_cookies`].
+    pub fn import_cookies(&self, text: &str) {
+        lock(&self.cookies).import(text, SystemTime::now());
+    }
+
     /// GET `url`, following redirects (HTTPS-only: `http:` is upgraded).
     pub async fn fetch(&self, url: &str, dest: Destination) -> Result<Response, NetError> {
-        let mut url = https_url(Url::parse(url).map_err(|e| NetError::Url(e.to_string()))?)?;
+        self.send(Request::get(url, dest)).await
+    }
+
+    /// Sends `req`, following redirects (HTTPS-only: `http:` is upgraded).
+    /// `303`, and `301`/`302` after a `POST`, continue as a `GET` without a body;
+    /// `307`/`308` repeat the method and body (Fetch §4.4).
+    pub async fn send(&self, mut req: Request) -> Result<Response, NetError> {
+        let mut url = https_url(Url::parse(&req.url).map_err(|e| NetError::Url(e.to_string()))?)?;
         for _ in 0..=MAX_REDIRECTS {
-            let resp = self.get(&url, dest).await?;
+            let resp = self.one(&url, &req).await?;
             if matches!(resp.status, 301 | 302 | 303 | 307 | 308)
                 && let Some(location) = resp.header("location")
             {
@@ -387,6 +452,16 @@ impl Session {
                     url.join(location)
                         .map_err(|e| NetError::Url(e.to_string()))?,
                 )?;
+                if resp.status == 303 || (matches!(resp.status, 301 | 302) && req.method == "POST")
+                {
+                    if req.method != "HEAD" {
+                        req.method = "GET".to_owned();
+                    }
+                    req.body = None;
+                    req.headers.retain(|(k, _)| {
+                        !k.eq_ignore_ascii_case("content-type") && !k.eq_ignore_ascii_case("origin")
+                    });
+                }
                 continue;
             }
             return Ok(resp);
@@ -394,12 +469,18 @@ impl Session {
         Err(NetError::TooManyRedirects)
     }
 
-    async fn get(&self, url: &Url, dest: Destination) -> Result<Response, NetError> {
+    async fn one(&self, url: &Url, req: &Request) -> Result<Response, NetError> {
         let mut key = url.clone();
         key.set_fragment(None);
         let key = key.to_string();
-        let mut conditional = Vec::new();
-        match lock(&self.cache).lookup(&key, Instant::now()) {
+        let cacheable = req.method == "GET";
+        let mut conditional = req.headers.clone();
+        let lookup = if cacheable {
+            lock(&self.cache).lookup(&key, Instant::now())
+        } else {
+            cache::Lookup::Miss
+        };
+        match lookup {
             cache::Lookup::Fresh(e) => {
                 return Ok(Response {
                     url: url.clone(),
@@ -425,8 +506,15 @@ impl Session {
             }
             cache::Lookup::Miss => {}
         }
-
-        let mut resp = self.exchange(url, dest, &conditional).await?;
+        let revalidating = conditional.len() > req.headers.len();
+        let out = Outgoing {
+            method: &req.method,
+            body: req.body.as_deref(),
+            headers: &conditional,
+            dest: req.dest,
+            reuse: req.is_get(),
+        };
+        let mut resp = self.exchange(url, &out).await?;
         {
             let mut jar = lock(&self.cookies);
             let now = SystemTime::now();
@@ -435,7 +523,7 @@ impl Session {
             }
         }
         if resp.status == 304
-            && !conditional.is_empty()
+            && revalidating
             && let Some(e) = lock(&self.cache).revalidated(&key, &resp.headers, Instant::now())
         {
             resp.status = e.status;
@@ -445,8 +533,92 @@ impl Session {
             return Ok(resp);
         }
         resp.body = decode_body(&mut resp.headers, std::mem::take(&mut resp.body))?;
-        lock(&self.cache).store(&key, resp.status, &resp.headers, &resp.body, Instant::now());
+        if cacheable {
+            lock(&self.cache).store(&key, resp.status, &resp.headers, &resp.body, Instant::now());
+        }
         Ok(resp)
+    }
+
+    /// An idle connection to `key` that can take a request now. HTTP/2
+    /// connections stay in the pool (they multiplex); HTTP/1.1 ones are taken out.
+    fn pooled(&self, key: &str) -> Option<(http::Sender, Diagnostics)> {
+        let mut pool = lock(&self.pool);
+        let list = pool.get_mut(key)?;
+        let now = Instant::now();
+        list.retain(|p| p.sender.is_usable() && now.duration_since(p.since) < POOL_IDLE);
+        let found = list
+            .iter()
+            .position(|p| p.sender.is_h2())
+            .or_else(|| (!list.is_empty()).then_some(list.len() - 1));
+        let out = found.map(|i| {
+            if let Some(shared) = list[i].sender.share() {
+                (shared, list[i].diag.clone())
+            } else {
+                let p = list.remove(i);
+                (p.sender, p.diag)
+            }
+        });
+        if list.is_empty() {
+            pool.remove(key);
+        }
+        out
+    }
+
+    /// Keeps a connection for reuse (HTTP/2: once; HTTP/1.1: after each response).
+    fn keep(&self, key: &str, sender: http::Sender, diag: &Diagnostics) {
+        if !sender.is_usable() {
+            return;
+        }
+        let mut pool = lock(&self.pool);
+        if !pool.contains_key(key) && pool.len() >= POOL_HOSTS {
+            let now = Instant::now();
+            pool.retain(|_, l| {
+                l.retain(|p| p.sender.is_usable() && now.duration_since(p.since) < POOL_IDLE);
+                !l.is_empty()
+            });
+            if pool.len() >= POOL_HOSTS {
+                return;
+            }
+        }
+        let list = pool.entry(key.to_owned()).or_default();
+        if sender.is_h2() && list.iter().any(|p| p.sender.is_h2()) {
+            return;
+        }
+        if list.len() < POOL_PER_HOST {
+            list.push(Pooled {
+                sender,
+                diag: Diagnostics {
+                    failed: Vec::new(),
+                    cached: false,
+                    ..diag.clone()
+                },
+                since: Instant::now(),
+            });
+        }
+    }
+
+    /// Sends on a pooled connection; `None` when there is none or it failed
+    /// (the caller then opens a new one).
+    async fn send_pooled(&self, url: &Url, key: &str, out: &Outgoing<'_>) -> Option<Response> {
+        let (mut sender, diag) = self.pooled(key)?;
+        let req = self.request(url, sender.is_h2(), out).ok()?;
+        let raw = timeout(RESPONSE_TIMEOUT, sender.send(req))
+            .await
+            .ok()?
+            .ok()?;
+        if !sender.is_h2() {
+            self.keep(key, sender, &diag);
+        }
+        Some(Response {
+            url: url.clone(),
+            status: raw.status,
+            headers: raw.headers,
+            body: raw.body,
+            diag: Diagnostics {
+                reused: true,
+                ..diag
+            },
+        })
     }
 
     /// The ladder for `host`, with the method that last worked moved to the front.
@@ -478,16 +650,19 @@ impl Session {
         plan
     }
 
-    async fn exchange(
-        &self,
-        url: &Url,
-        dest: Destination,
-        extra: &[(String, String)],
-    ) -> Result<Response, NetError> {
+    async fn exchange(&self, url: &Url, out: &Outgoing<'_>) -> Result<Response, NetError> {
         let host = url
             .host_str()
             .ok_or_else(|| NetError::Url("missing host".into()))?
             .to_owned();
+        let key = format!("{host}:{}", url.port_or_known_default().unwrap_or(443));
+        // Only idempotent requests reuse connections: a stale connection can fail
+        // after the server got the request, and a POST must not be sent twice.
+        if out.reuse
+            && let Some(resp) = self.send_pooled(url, &key, out).await
+        {
+            return Ok(resp);
+        }
         let lookup = self.resolver.lookup(&host).await;
         let plan = self.plan(&host, lookup.as_ref().ok());
         let lookup = match lookup {
@@ -504,12 +679,17 @@ impl Session {
                 continue;
             }
             match self
-                .attempt(url, &host, method, lookup.as_ref(), dest, extra)
+                .attempt(url, &host, &key, method, lookup.as_ref(), out)
                 .await
             {
                 Ok(mut resp) => {
                     resp.diag.failed = failed;
                     resp.diag.dns = lookup.as_ref().map(|l| l.via);
+                    if let Some(p) = lock(&self.pool).get_mut(&key) {
+                        for c in p.iter_mut() {
+                            c.diag.dns = resp.diag.dns;
+                        }
+                    }
                     lock(&self.memo).insert(host, method);
                     return Ok(resp);
                 }
@@ -534,13 +714,7 @@ impl Session {
         })
     }
 
-    fn request(
-        &self,
-        url: &Url,
-        h2: bool,
-        dest: Destination,
-        extra: &[(String, String)],
-    ) -> Result<http::Request, NetError> {
+    fn request(&self, url: &Url, h2: bool, out: &Outgoing<'_>) -> Result<http::Request, NetError> {
         let mut target = url.clone();
         target.set_fragment(None);
         let uri = if h2 {
@@ -552,7 +726,9 @@ impl Session {
                 target.query().map(|q| format!("?{q}")).unwrap_or_default()
             )
         };
-        let mut b = hyper::Request::get(uri);
+        let method = hyper::Method::from_bytes(out.method.as_bytes())
+            .map_err(|e| NetError::Http(e.to_string()))?;
+        let mut b = hyper::Request::builder().method(method).uri(uri);
         if !h2 {
             let host = url.host_str().unwrap_or_default();
             let host = match url.port() {
@@ -563,16 +739,22 @@ impl Session {
         }
         b = b
             .header("user-agent", &self.config.user_agent)
-            .header("accept", dest.accept())
+            .header(
+                "accept",
+                cache::header(out.headers, "accept").unwrap_or(out.dest.accept()),
+            )
             .header("accept-language", &self.config.accept_language)
             .header("accept-encoding", "gzip, deflate, br");
         if let Some(c) = lock(&self.cookies).header_for(url, SystemTime::now()) {
             b = b.header("cookie", c);
         }
-        for (k, v) in extra {
-            b = b.header(k.as_str(), v.as_str());
+        for (k, v) in out.headers {
+            if !k.eq_ignore_ascii_case("accept") {
+                b = b.header(k.as_str(), v.as_str());
+            }
         }
-        b.body(Full::new(Bytes::new()))
+        let body = out.body.map_or_else(Bytes::new, Bytes::copy_from_slice);
+        b.body(Full::new(body))
             .map_err(|e| NetError::Http(e.to_string()))
     }
 
@@ -580,10 +762,10 @@ impl Session {
         &self,
         url: &Url,
         host: &str,
+        key: &str,
         method: Method,
         lookup: Option<&Lookup>,
-        dest: Destination,
-        extra: &[(String, String)],
+        out: &Outgoing<'_>,
     ) -> Result<Response, AttemptError> {
         let port = url.port_or_known_default().unwrap_or(443);
         let (tcp, remote) = match (method, lookup) {
@@ -658,10 +840,13 @@ impl Session {
         });
         let ech_accepted = conn.ech_status() == EchStatus::Accepted;
         let h2 = alpn.as_deref() == Some("h2");
-        let req = self
-            .request(url, h2, dest, extra)
-            .map_err(AttemptError::Fatal)?;
-        let raw = match timeout(RESPONSE_TIMEOUT, http::send(tls, h2, req)).await {
+        let req = self.request(url, h2, out).map_err(AttemptError::Fatal)?;
+        let exchange = async move {
+            let mut sender = http::Sender::handshake(tls, h2).await?;
+            let raw = sender.send(req).await?;
+            Ok::<_, http::HttpError>((sender, raw))
+        };
+        let (sender, raw) = match timeout(RESPONSE_TIMEOUT, exchange).await {
             Err(_) => {
                 return Err(AttemptError::Blocked {
                     kind: BlockKind::Timeout,
@@ -683,21 +868,34 @@ impl Session {
             }
             Ok(Ok(r)) => r,
         };
+        let diag = Diagnostics {
+            method: Some(method),
+            remote,
+            tls_version,
+            alpn,
+            ech_accepted,
+            ..Diagnostics::default()
+        };
+        self.keep(key, sender, &diag);
         Ok(Response {
             url: url.clone(),
             status: raw.status,
             headers: raw.headers,
             body: raw.body,
-            diag: Diagnostics {
-                method: Some(method),
-                remote,
-                tls_version,
-                alpn,
-                ech_accepted,
-                ..Diagnostics::default()
-            },
+            diag,
         })
     }
+}
+
+/// The parts of a [`Request`] one exchange needs.
+#[derive(Debug)]
+struct Outgoing<'a> {
+    method: &'a str,
+    body: Option<&'a [u8]>,
+    headers: &'a [(String, String)],
+    dest: Destination,
+    /// May use a pooled connection (idempotent requests only).
+    reuse: bool,
 }
 
 #[cfg(test)]

@@ -22,7 +22,7 @@ pub mod session;
 pub mod tls;
 pub mod transport;
 
-pub use session::{Config, Diagnostics, Method, Response, Session};
+pub use session::{Config, Destination, Diagnostics, Method, Request, Response, Session};
 pub use url::Url;
 
 /// Errors produced by the network layer.

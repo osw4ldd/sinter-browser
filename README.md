@@ -59,7 +59,10 @@ with screenshots in [design/screenshots](design/screenshots).
 
 **Network**
 - Encrypted DNS only (DNS over HTTPS / TLS), HTTPS only (plain `http:` is upgraded).
-- HTTP/1.1 and HTTP/2, Encrypted Client Hello, cookies and an HTTP cache (in memory).
+- HTTP/1.1 and HTTP/2 with connection reuse, Encrypted Client Hello, an HTTP cache (in
+  memory) and cookies (persistent ones saved to disk).
+- Forms sent with GET or POST (URL-encoded, multipart without files, plain text), and
+  `fetch`/XHR requests with bodies and custom headers.
 - Automatic fallback routes when a connection looks blocked (TLS ClientHello fragmentation,
   optional user-configured SOCKS5/HTTP proxy), and a shield popover that shows how each page
   was reached.
@@ -98,8 +101,8 @@ Being honest about the gaps matters more than a long feature list:
   large JavaScript frameworks usually fail or show an empty page.
 - **Speed of heavy scripts.** boa is an interpreter without a JIT; script-heavy pages are slow.
 - **Video and audio** are not supported. Protected streaming (DRM) is not planned.
-- **POST forms and logins.** Forms are submitted with GET only; cookies and cache are not
-  saved to disk yet, so you are signed out when Sinter closes.
+- **Logins on modern sites.** POST forms and saved cookies work, but many sign-in pages are
+  built with JavaScript Sinter cannot run yet, or need CORS, captchas or file uploads.
 - **Some search engines.** Google and Yandex result pages need more JavaScript than Sinter
   runs today, and some sites show bot checks; they are marked "may need JavaScript".
 - **CSS gaps.** `:hover`/`:focus` states, transforms, transitions and animations, shadows,
@@ -117,8 +120,8 @@ new start page (M5–M5g).
 
 Next, roughly in this order:
 
-1. **Network:** connection reuse, cookies and cache saved to disk, request bodies (POST forms,
-   `fetch`/XHR POST), so that logins work.
+1. **Network:** a disk cache, cookie controls in settings (clear, block third-party),
+   the Public Suffix List.
 2. **Interactivity:** `:hover`/`:focus` with incremental restyling.
 3. **Script compatibility:** ES modules, the browser APIs frameworks need most, CORS.
 4. **Memory benchmarks:** a published comparison with mainstream browsers on a fixed set of

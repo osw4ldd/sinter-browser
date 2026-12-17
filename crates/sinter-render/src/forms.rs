@@ -3,12 +3,21 @@
 //! re-lays out the page; the DOM attributes (`value`, `checked`, `selected`)
 //! hold the state so styles such as `:checked` follow.
 //!
-//! Limits: only GET submission (POST needs request bodies in the loader),
+//! Limits: file inputs are not sent (multipart forms go without them),
 //! text is edited at its end (no caret movement or selection), and
 //! `<textarea>` edits replace its text content.
 
 use sinter_dom::{Document, NodeId};
 use sinter_style::forms::{input_type, option_label};
+
+/// A POST form submission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Post {
+    pub url: String,
+    /// `Content-Type` of `body` (with the multipart boundary).
+    pub content_type: String,
+    pub body: Vec<u8>,
+}
 
 /// What a click on an element asks the shell to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +32,8 @@ pub enum Activation {
     Choose(NodeId),
     /// Navigate to this URL (GET submission).
     Navigate(String),
+    /// Send this POST request and show its response.
+    Post(Post),
     /// The form cannot be submitted (reason for the user).
     Unsupported(&'static str),
 }
@@ -201,23 +212,40 @@ pub fn choose(doc: &mut Document, select: NodeId, option: NodeId) {
     doc.set_attr(option, "selected", "");
 }
 
+/// The submitter's override (`formaction`, …) or else the form's attribute.
+fn form_attr<'a>(
+    doc: &'a Document,
+    form: NodeId,
+    submitter: NodeId,
+    name: &str,
+) -> Option<&'a str> {
+    let is_button = matches!(doc.local_name(submitter), Some("button"))
+        || matches!(input_type(doc, submitter).as_str(), "submit" | "image");
+    is_button
+        .then(|| doc.attr(submitter, &format!("form{name}")))
+        .flatten()
+        .or_else(|| doc.attr(form, name))
+}
+
 /// Submits the form of `submitter` (a field or button). Enter in a field
 /// submits too (HTML "implicit submission").
 pub fn submit(doc: &Document, submitter: NodeId, page_url: &str) -> Activation {
     let Some(form) = form_of(doc, submitter) else {
         return Activation::None;
     };
-    let method = doc
-        .attr(form, "method")
+    let method = form_attr(doc, form, submitter, "method")
         .unwrap_or("get")
+        .trim()
         .to_ascii_lowercase();
-    if method != "get" {
-        return Activation::Unsupported("Sending this form (POST) is not supported yet");
+    if method == "dialog" {
+        return Activation::Unsupported("Dialog forms are not supported yet");
     }
     let Ok(base) = url::Url::parse(page_url) else {
         return Activation::None;
     };
-    let action = doc.attr(form, "action").map(str::trim).unwrap_or("");
+    let action = form_attr(doc, form, submitter, "action")
+        .map(str::trim)
+        .unwrap_or("");
     let Ok(mut target) = (if action.is_empty() {
         Ok(base.clone())
     } else {
@@ -228,13 +256,83 @@ pub fn submit(doc: &Document, submitter: NodeId, page_url: &str) -> Activation {
     if !matches!(target.scheme(), "http" | "https" | "file") {
         return Activation::Unsupported("This form sends to an unsupported address");
     }
-    let mut query = url::form_urlencoded::Serializer::new(String::new());
-    for (name, value) in form_data(doc, form, submitter) {
-        query.append_pair(&name, &value);
-    }
-    target.set_query(Some(&query.finish()));
     target.set_fragment(None);
-    Activation::Navigate(target.to_string())
+    let data = form_data(doc, form, submitter);
+    if method != "post" {
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        for (name, value) in &data {
+            query.append_pair(name, value);
+        }
+        target.set_query(Some(&query.finish()));
+        return Activation::Navigate(target.to_string());
+    }
+    if target.scheme() == "file" {
+        return Activation::Unsupported("Forms cannot be sent to a local file");
+    }
+    let enctype = form_attr(doc, form, submitter, "enctype")
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let (content_type, body) = match enctype.as_str() {
+        "multipart/form-data" => multipart(&data),
+        "text/plain" => {
+            let mut body = String::new();
+            for (name, value) in &data {
+                body.push_str(&format!("{name}={value}\r\n"));
+            }
+            ("text/plain;charset=UTF-8".to_owned(), body.into_bytes())
+        }
+        _ => {
+            let mut enc = url::form_urlencoded::Serializer::new(String::new());
+            for (name, value) in &data {
+                enc.append_pair(name, value);
+            }
+            (
+                "application/x-www-form-urlencoded".to_owned(),
+                enc.finish().into_bytes(),
+            )
+        }
+    };
+    Activation::Post(Post {
+        url: target.to_string(),
+        content_type,
+        body,
+    })
+}
+
+/// `multipart/form-data` (RFC 7578) for text entries.
+fn multipart(data: &[(String, String)]) -> (String, Vec<u8>) {
+    // The boundary must not occur in the data; derive one from it and grow it if needed.
+    let mut seed: u64 = 0xcbf2_9ce4_8422_2325;
+    for (k, v) in data {
+        for b in k.bytes().chain(v.bytes()) {
+            seed = (seed ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    let mut boundary = format!("----SinterFormBoundary{seed:016x}");
+    while data
+        .iter()
+        .any(|(k, v)| k.contains(&boundary) || v.contains(&boundary))
+    {
+        boundary.push('x');
+    }
+    let esc = |s: &str| {
+        s.replace('"', "%22")
+            .replace('\r', "%0D")
+            .replace('\n', "%0A")
+    };
+    let mut body = String::new();
+    for (name, value) in data {
+        body.push_str(&format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n{value}\r\n",
+            esc(name)
+        ));
+    }
+    body.push_str(&format!("--{boundary}--\r\n"));
+    (
+        format!("multipart/form-data; boundary={boundary}"),
+        body.into_bytes(),
+    )
 }
 
 /// The form data set (HTML §4.10.21.4, simplified) in tree order.
@@ -320,7 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn labels_activate_their_control_and_post_is_refused() {
+    fn labels_activate_their_control_and_post_is_built() {
         let mut doc = Document::parse_html(
             "<form method=post><label id=l><input type=checkbox id=c> Remember</label>\
              <button id=s>Send</button></form>",
@@ -333,9 +431,41 @@ mod tests {
         ));
         assert!(doc.attr(c, "checked").is_some());
         let s = doc.element_by_id("s").expect("button");
-        assert!(matches!(
+        assert_eq!(
             activate(&mut doc, s, PAGE),
-            Activation::Unsupported(_)
-        ));
+            Activation::Post(Post {
+                url: "https://example.com/dir/page.html".into(),
+                content_type: "application/x-www-form-urlencoded".into(),
+                body: Vec::new(),
+            })
+        );
+    }
+
+    #[test]
+    fn post_encodings_and_submitter_overrides() {
+        let mut doc = Document::parse_html(
+            "<form method=post action=/login enctype=multipart/form-data>\
+             <input name=user value='a b'><input type=password name=pw value='x&y'>\
+             <button id=go name=go value=1>Go</button>\
+             <button id=alt formmethod=get formaction=/find>Find</button></form>",
+        );
+        let go = doc.element_by_id("go").expect("go");
+        let Activation::Post(p) = activate(&mut doc, go, PAGE) else {
+            panic!("expected a POST");
+        };
+        assert_eq!(p.url, "https://example.com/login");
+        let boundary = p
+            .content_type
+            .strip_prefix("multipart/form-data; boundary=")
+            .expect("boundary");
+        let body = String::from_utf8(p.body).expect("utf-8");
+        assert!(body.contains("name=\"user\"\r\n\r\na b\r\n"));
+        assert!(body.contains("name=\"pw\"\r\n\r\nx&y\r\n"));
+        assert!(body.ends_with(&format!("--{boundary}--\r\n")));
+        let alt = doc.element_by_id("alt").expect("alt");
+        assert_eq!(
+            activate(&mut doc, alt, PAGE),
+            Activation::Navigate("https://example.com/find?user=a+b&pw=x%26y".into())
+        );
     }
 }
