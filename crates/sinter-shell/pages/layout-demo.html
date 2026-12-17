@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<title>Layout demo (M4)</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.5 system-ui, sans-serif; }
+  header { display: flex; align-items: center; gap: 16px; padding: 12px 24px; background: #2563eb; color: white; }
+  header .logo { width: 32px; height: 32px; }
+  header nav { display: flex; gap: 12px; margin-left: auto; }
+  header nav a { color: white; }
+  main { max-width: 960px; margin: 0 auto; padding: 24px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 16px; }
+  .card { position: relative; border: 1px solid #9994; border-radius: 8px; padding: 16px; }
+  .card img { display: block; max-width: 100%; }
+  .badge { position: absolute; top: 8px; right: 8px; background: #f59e0b; color: black; padding: 0 8px; font-size: 12px; }
+  .float { float: right; width: 240px; margin: 0 0 8px 16px; }
+  .pill { display: inline-block; padding: 2px 10px; border: 1px solid #2563eb; margin: 2px; }
+  .row { display: flex; justify-content: space-between; align-items: center; margin-top: 24px; }
+  .row > div { flex: 1; text-align: center; padding: 12px; background: #9992; margin: 0 4px; }
+  footer { clear: both; margin-top: 24px; padding: 16px 24px; background: #9992; }
+</style>
+</head>
+<body>
+<header>
+  <img class="logo" src="m4-dot.png" alt="">
+  <strong>Layout demo</strong>
+  <nav><a href="#">Flexbox</a><a href="#">Grid</a><a href="#">Floats</a></nav>
+</header>
+<main>
+  <h1>Milestone 4: layout and images</h1>
+  <img class="float" src="m4-gradient.png" alt="gradient">
+  <p>This paragraph wraps around a right float. The header above is a flex row with a
+  centered logo and a pushed-right navigation. Below is a responsive grid using
+  <code>repeat(auto-fill, minmax(200px, 1fr))</code>; each card has an absolutely
+  positioned badge in its corner. Inline-block pills sit on the line:
+  <span class="pill">flex</span><span class="pill">grid</span><span class="pill">float</span>
+  <span class="pill">position</span><span class="pill">img</span></p>
+  <p>Resize the window: the grid changes its column count, the float keeps its width and the
+  text reflows beside it.</p>
+  <div class="grid">
+    <div class="card"><span class="badge">new</span><img src="m4-gradient.png" alt=""><p>Card one</p></div>
+    <div class="card"><span class="badge">hot</span><p>Card two has no image and only text that wraps inside the card.</p></div>
+    <div class="card"><img src="m4-dot.png" alt="" width="48"><p>Card three</p></div>
+    <div class="card"><p>Card four</p></div>
+  </div>
+  <div class="row"><div>flex: 1</div><div>flex: 1</div><div>flex: 1</div></div>
+</main>
+<footer>Footer clears the float.</footer>
+</body>
+</html>

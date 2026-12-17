@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="900" viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice">
+<defs>
+<linearGradient id="a" x1="20%" y1="0%" x2="80%" y2="100%"><stop offset="0%" stop-color="#FAF9EA"/><stop offset="45%" stop-color="#ECF5E3"/><stop offset="100%" stop-color="#D2E9D7"/></linearGradient>
+<radialGradient id="b" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#FFF7C4" stop-opacity="0.72"/><stop offset="45%" stop-color="#FAF1B6" stop-opacity="0.3"/><stop offset="100%" stop-color="#E9F3D8" stop-opacity="0"/></radialGradient>
+<radialGradient id="c" cx="42%" cy="38%" r="60%"><stop offset="0%" stop-color="#FFFDF2"/><stop offset="60%" stop-color="#FCF0B2"/><stop offset="100%" stop-color="#F5DF92"/></radialGradient>
+<linearGradient id="d" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#C3E1CB"/><stop offset="60%" stop-color="#A8D1B7"/><stop offset="100%" stop-color="#94C2A8"/></linearGradient>
+<radialGradient id="e" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#FFF8CF" stop-opacity="0.45"/><stop offset="100%" stop-color="#D6ECD9" stop-opacity="0"/></radialGradient>
+<linearGradient id="f" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#B2D9BC"/><stop offset="55%" stop-color="#90C3A2"/><stop offset="100%" stop-color="#78B090"/></linearGradient>
+<linearGradient id="g" x1="100%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#9AC9A8"/><stop offset="55%" stop-color="#79AE8E"/><stop offset="100%" stop-color="#62997B"/></linearGradient>
+<linearGradient id="h" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#7FB494"/><stop offset="55%" stop-color="#61977B"/><stop offset="100%" stop-color="#4C8067"/></linearGradient>
+<linearGradient id="i" x1="100%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#6BA183"/><stop offset="100%" stop-color="#4A7B63"/></linearGradient>
+</defs>
+<rect width="1440" height="900" fill="url(#a)"/>
+<circle cx="970" cy="255" r="350" fill="url(#b)"/>
+<circle cx="970" cy="255" r="88" fill="url(#c)"/>
+<path d="M0 445 C230 395 450 430 700 495 C940 558 1190 485 1440 460 L1440 900 L0 900 Z" fill="url(#d)"/>
+<ellipse cx="950" cy="510" rx="420" ry="130" fill="url(#e)"/>
+<path d="M0 535 C220 475 450 480 695 570 C940 660 1180 655 1440 590 L1440 900 L0 900 Z" fill="url(#f)"/>
+<path d="M0 680 C290 695 570 675 870 595 C1120 528 1290 540 1440 585 L1440 900 L0 900 Z" fill="url(#g)"/>
+<path d="M0 695 C240 655 480 685 755 775 C1000 855 1230 850 1440 805 L1440 900 L0 900 Z" fill="url(#h)"/>
+<path d="M560 900 C820 840 1120 765 1440 770 L1440 900 Z" fill="url(#i)"/>
+</svg>

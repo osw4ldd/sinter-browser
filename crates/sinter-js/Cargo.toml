@@ -1,0 +1,17 @@
+[package]
+name = "sinter-js"
+description = "JavaScript realm and DOM bindings for sinter (JavaScriptCore + WebCore bindings counterpart), backed by boa_engine."
+version.workspace = true
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+sinter-dom.workspace = true
+sinter-style.workspace = true
+boa_engine = { version = "0.22", default-features = false }
+url = "2"
+
+[lints]
+workspace = true

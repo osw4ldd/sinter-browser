@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<title>Settings</title>
+<style>
+html, body, main, section, h1, h2, p, div, span, a {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background-color: Canvas;
+  color: CanvasText;
+  font-family: system-ui;
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.page {
+  max-width: 640px;
+  margin: 0 auto;
+  padding: 48px 24px 40px 24px;
+}
+
+h1 {
+  margin: 0 0 24px 0;
+  font-size: 24px;
+  font-weight: 600;
+  line-height: 32px;
+  color: CanvasText;
+}
+
+.group {
+  margin-bottom: 24px;
+  background-color: ButtonFace;
+  border: 1px solid ButtonBorder;
+  border-radius: 8px;
+}
+
+.group h2 {
+  margin: 0;
+  padding: 16px 24px;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 16px;
+  color: GrayText;
+}
+
+.row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 24px;
+  padding: 16px 24px;
+  border-top: 1px solid ButtonBorder;
+}
+
+.label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.title {
+  display: block;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 20px;
+  color: CanvasText;
+}
+
+.hint {
+  display: block;
+  font-size: 13px;
+  line-height: 18px;
+  color: GrayText;
+}
+
+.control {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  background-color: Canvas;
+  border: 1px solid ButtonBorder;
+  border-radius: 8px;
+}
+
+.seg {
+  display: inline-block;
+  padding: 4px 16px;
+  border-radius: 4px;
+  background-color: transparent;
+  color: CanvasText;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 16px;
+  text-align: center;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.segmented .on {
+  background-color: AccentColor;
+  color: AccentColorText;
+  font-weight: 600;
+}
+
+.action {
+  display: inline-block;
+  padding: 8px 0;
+  color: LinkText;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 16px;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.note {
+  margin: 0;
+  font-size: 13px;
+  line-height: 20px;
+  color: GrayText;
+}
+</style>
+</head>
+<body>
+  <main class="page">
+    <h1>Settings</h1>
+    {{SECTIONS}}
+    <p class="note">{{NOTE}}</p>
+  </main>
+</body>
+</html>

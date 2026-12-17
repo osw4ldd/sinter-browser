@@ -1,0 +1,369 @@
+//! JavaScript for sinter (JavaScriptCore + WebCore bindings counterpart).
+//!
+//! A [`Realm`] is one page's global environment: a `boa_engine` context with DOM,
+//! event, timer, location, storage and fetch bindings. Engine types never leave this
+//! crate, so the backend can be replaced without touching embedders (ARCHITECT
+//! decision, 2026-12-16; see `docs/architecture.md`).
+//!
+//! Like WebKit, scripts run on the embedder's main thread. The realm does not own
+//! the DOM: each entry point borrows the page's [`Document`] for its duration.
+//! Network work (`fetch`) and navigation are requests the embedder drains and
+//! performs, then reports back.
+#![forbid(unsafe_code)]
+
+mod dom;
+mod events;
+mod geometry;
+mod host;
+mod media;
+mod window;
+mod xhr;
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Instant;
+
+use boa_engine::{Context, JsString, JsSymbol, JsValue, Source};
+use sinter_dom::{Document, NodeId};
+
+use crate::events::Target;
+use crate::host::{Host, HostRef, Protos, host, report};
+
+/// Settings for a new realm.
+#[derive(Debug, Clone)]
+pub struct RealmOptions {
+    /// Document URL (base for relative URLs, `location`, same-origin checks).
+    pub url: String,
+    pub user_agent: String,
+    /// Viewport in CSS px (`innerWidth`/`innerHeight`).
+    pub viewport: (f32, f32),
+}
+
+/// A `fetch()` the embedder should perform and report with [`Realm::finish_fetch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchRequest {
+    pub id: u32,
+    pub url: String,
+    pub method: String,
+    pub body: Option<String>,
+    pub headers: Vec<(String, String)>,
+}
+
+/// Result of a [`FetchRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchResponse {
+    pub url: String,
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+/// Element border boxes in document CSS px (`[x, y, width, height]`), from layout.
+pub type Geometry = HashMap<NodeId, [f32; 4]>;
+
+/// Script loop-iteration cap: stops runaway `while (true)` loops from freezing the UI.
+const LOOP_LIMIT: u64 = 10_000_000;
+/// Timers run per [`Realm::run_timers`] call before yielding back to the embedder.
+const TIMER_BUDGET: usize = 200;
+
+/// One page's JavaScript environment.
+pub struct Realm {
+    ctx: Context,
+    host: Rc<RefCell<Host>>,
+}
+
+impl std::fmt::Debug for Realm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Realm")
+            .field("host", &self.host.borrow())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Realm {
+    pub fn new(options: RealmOptions) -> Self {
+        let location = url::Url::parse(&options.url)
+            .unwrap_or_else(|_| url::Url::parse("about:blank").expect("valid URL"));
+        let host = Rc::new(RefCell::new(Host {
+            doc: Document::default(),
+            node_key: JsSymbol::new(Some(JsString::from("node"))).expect("symbol"),
+            data_key: JsSymbol::new(Some(JsString::from("data"))).expect("symbol"),
+            stop_key: JsSymbol::new(Some(JsString::from("stop"))).expect("symbol"),
+            wrappers: HashMap::new(),
+            protos: None,
+            listeners: Vec::new(),
+            handlers: HashMap::new(),
+            attr_handlers: HashMap::new(),
+            timers: BTreeMap::new(),
+            next_timer: 0,
+            location,
+            location_object: None,
+            user_agent: options.user_agent,
+            viewport: options.viewport,
+            started: Instant::now(),
+            navigation: None,
+            ready_state: "loading",
+            local_storage: Vec::new(),
+            session_storage: Vec::new(),
+            fetches: Vec::new(),
+            pending_fetches: HashMap::new(),
+            next_fetch: 0,
+            console: Vec::new(),
+            boxes: Arc::default(),
+            scroll: (0.0, 0.0),
+            page_size: options.viewport,
+            scroll_request: None,
+            media_watches: Vec::new(),
+        }));
+        let mut ctx = Context::default();
+        ctx.runtime_limits_mut()
+            .set_loop_iteration_limit(LOOP_LIMIT);
+        ctx.insert_data(HostRef(host.clone()));
+        let node = dom::node_proto(&mut ctx);
+        let protos = Protos {
+            document: dom::document_proto(&mut ctx, &node),
+            node,
+            style: dom::style_proto(&mut ctx),
+            token_list: dom::token_list_proto(&mut ctx),
+            event: events::event_proto(&mut ctx),
+            response: window::response_proto(&mut ctx),
+            headers: window::headers_proto(&mut ctx),
+        };
+        host.borrow_mut().protos = Some(protos);
+        window::install(&mut ctx);
+        Realm { ctx, host }
+    }
+
+    /// Runs `f` with `doc` lent to the realm, then drains the microtask queue.
+    fn enter<R>(&mut self, doc: &mut Document, f: impl FnOnce(&mut Context) -> R) -> R {
+        std::mem::swap(doc, &mut self.host.borrow_mut().doc);
+        let r = f(&mut self.ctx);
+        if let Err(e) = self.ctx.run_jobs() {
+            report(&self.ctx, &e);
+        }
+        std::mem::swap(doc, &mut self.host.borrow_mut().doc);
+        r
+    }
+
+    /// Runs a classic script; exceptions go to the console.
+    pub fn run_script(&mut self, doc: &mut Document, source: &str) {
+        self.enter(doc, |ctx| {
+            if let Err(e) = ctx.eval(Source::from_bytes(source.as_bytes())) {
+                report(ctx, &e);
+            }
+        });
+    }
+
+    /// Evaluates `source` and returns the result as display text (tests, devtools).
+    pub fn eval(&mut self, doc: &mut Document, source: &str) -> Result<String, String> {
+        self.enter(doc, |ctx| {
+            ctx.eval(Source::from_bytes(source.as_bytes()))
+                .map(|v| match v.as_string() {
+                    Some(s) => s.to_std_string_escaped(),
+                    None => v.display().to_string(),
+                })
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    /// Parsing finished: `DOMContentLoaded`, then `load` (all subresources are
+    /// fetched before scripts run, so both fire together).
+    pub fn document_loaded(&mut self, doc: &mut Document) {
+        self.enter(doc, |ctx| {
+            host(ctx).borrow_mut().ready_state = "interactive";
+            let ev = events::make_event(ctx, "DOMContentLoaded", true, false, true);
+            let _ = events::dispatch(ctx, Target::Node(NodeId::ROOT), &ev);
+            host(ctx).borrow_mut().ready_state = "complete";
+            let ev = events::make_event(ctx, "load", false, false, true);
+            let _ = events::dispatch(ctx, Target::Window, &ev);
+        });
+    }
+
+    /// A user click on `target`. Returns `false` if a listener called `preventDefault()`.
+    pub fn click(&mut self, doc: &mut Document, target: NodeId) -> bool {
+        self.enter(doc, |ctx| dispatch_click(ctx, target))
+    }
+
+    /// Earliest pending timer.
+    pub fn next_timer(&self) -> Option<Instant> {
+        self.host.borrow().timers.values().map(|t| t.due).min()
+    }
+
+    /// Fires timers due at `now` (bounded per call).
+    pub fn run_timers(&mut self, doc: &mut Document, now: Instant) {
+        self.enter(doc, |ctx| {
+            for _ in 0..TIMER_BUDGET {
+                let next = {
+                    let h = host(ctx);
+                    let mut h = h.borrow_mut();
+                    let Some((&id, _)) = h
+                        .timers
+                        .iter()
+                        .filter(|(_, t)| t.due <= now)
+                        .min_by_key(|(id, t)| (t.due, **id))
+                    else {
+                        break;
+                    };
+                    let t = h.timers.remove(&id).expect("present");
+                    let fired = (t.callback.clone(), t.args.clone());
+                    if let Some(every) = t.every {
+                        h.timers.insert(
+                            id,
+                            host::Timer {
+                                due: now + every,
+                                ..t
+                            },
+                        );
+                    }
+                    fired
+                };
+                window::fire_timer(ctx, &next.0, &next.1);
+                if let Err(e) = ctx.run_jobs() {
+                    report(ctx, &e);
+                }
+            }
+        });
+    }
+
+    /// Navigation requested by script (`location.href = …`, link `click()`).
+    pub fn take_navigation(&mut self) -> Option<String> {
+        self.host.borrow_mut().navigation.take()
+    }
+
+    /// `fetch()` calls waiting for the embedder.
+    pub fn take_fetches(&mut self) -> Vec<FetchRequest> {
+        std::mem::take(&mut self.host.borrow_mut().fetches)
+    }
+
+    /// Settles fetch `id`: resolves its promise or completes its `XMLHttpRequest`.
+    pub fn finish_fetch(
+        &mut self,
+        doc: &mut Document,
+        id: u32,
+        result: Result<FetchResponse, String>,
+    ) {
+        let Some(pending) = self.host.borrow_mut().pending_fetches.remove(&id) else {
+            return;
+        };
+        self.enter(doc, |ctx| {
+            let outcome = match (pending, result) {
+                (host::Pending::Xhr(x), result) => {
+                    xhr::finish(ctx, &x, result);
+                    Ok(JsValue::undefined())
+                }
+                (host::Pending::Promise(resolve, _), Ok(r)) => window::make_response(ctx, &r)
+                    .and_then(|resp| resolve.call(&JsValue::undefined(), &[resp.into()], ctx)),
+                (host::Pending::Promise(_, reject), Err(msg)) => {
+                    host::type_error(&format!("fetch failed: {msg}"))
+                        .into_opaque(ctx)
+                        .and_then(|e| reject.call(&JsValue::undefined(), &[e], ctx))
+                }
+            };
+            if let Err(e) = outcome {
+                report(ctx, &e);
+            }
+        });
+    }
+
+    /// Console lines logged since the last call.
+    pub fn take_console(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.host.borrow_mut().console)
+    }
+
+    /// Viewport in CSS px, as scripts see it.
+    pub fn viewport(&self) -> (f32, f32) {
+        self.host.borrow().viewport
+    }
+
+    /// The viewport changed: updates `innerWidth`/`innerHeight`, re-evaluates
+    /// watched media queries (`change` events) and fires `resize`.
+    pub fn set_viewport(&mut self, doc: &mut Document, width: f32, height: f32) {
+        {
+            let mut h = self.host.borrow_mut();
+            if h.viewport == (width, height) {
+                return;
+            }
+            h.viewport = (width, height);
+        }
+        self.enter(doc, |ctx| {
+            media::viewport_changed(ctx);
+            let ev = events::make_event(ctx, "resize", false, false, true);
+            if let Err(e) = events::dispatch(ctx, Target::Window, &ev) {
+                report(ctx, &e);
+            }
+        });
+    }
+
+    /// Hands scripts the embedder's latest layout: element boxes, the document
+    /// scroll offset and the scrollable size (all document CSS px). Boxes are a
+    /// snapshot: DOM changes made since are not reflected until the next layout.
+    pub fn set_layout(&mut self, boxes: Arc<Geometry>, scroll: (f32, f32), page_size: (f32, f32)) {
+        let mut h = self.host.borrow_mut();
+        h.boxes = boxes;
+        h.scroll = scroll;
+        h.page_size = page_size;
+    }
+
+    /// Document scroll offset requested by `scrollTo()`/`scrollBy()`/`scrollTop = …`.
+    pub fn take_scroll(&mut self) -> Option<(f32, f32)> {
+        self.host.borrow_mut().scroll_request.take()
+    }
+
+    /// Fires a trusted event of type `ty` at `target` (form `input`, `change`,
+    /// `submit`, `focus`, `blur`, …). `focus`/`blur` do not bubble, others do.
+    /// Returns `false` if a listener called `preventDefault()`.
+    pub fn fire(&mut self, doc: &mut Document, target: NodeId, ty: &str, cancelable: bool) -> bool {
+        let bubbles = !matches!(ty, "focus" | "blur" | "load" | "error");
+        self.enter(doc, |ctx| {
+            let ev = events::make_event(ctx, ty, bubbles, cancelable, true);
+            match events::dispatch(ctx, Target::Node(target), &ev) {
+                Ok(v) => v,
+                Err(e) => {
+                    report(ctx, &e);
+                    true
+                }
+            }
+        })
+    }
+}
+
+/// Dispatches a trusted click and performs the link activation default action.
+pub(crate) fn dispatch_click(ctx: &mut Context, target: NodeId) -> bool {
+    let ev = events::make_event(ctx, "click", true, true, true);
+    match events::dispatch(ctx, Target::Node(target), &ev) {
+        Ok(v) => v,
+        Err(e) => {
+            report(ctx, &e);
+            true
+        }
+    }
+}
+
+/// `element.click()`: like a user click, plus following the enclosing link.
+pub(crate) fn click(ctx: &mut Context, target: NodeId) {
+    if dispatch_click(ctx, target) {
+        let href = host::with_doc(ctx, |d| {
+            let mut cur = Some(target);
+            while let Some(c) = cur {
+                if d.local_name(c) == Some("a")
+                    && let Some(h) = d.attr(c, "href")
+                {
+                    return Some(h.to_owned());
+                }
+                cur = d.parent_element(c);
+            }
+            None
+        });
+        if let Some(h) = href
+            && let Some(u) = host::resolve_url(ctx, &h)
+            && u.scheme() != "javascript"
+        {
+            host(ctx).borrow_mut().navigation = Some(u.to_string());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,58 @@
+<!doctype html>
+<html>
+<head>
+<meta name="color-scheme" content="light dark">
+<title>About Sinter</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0 }
+  main { max-width: 640px; margin: 0 auto; padding: 32px 24px }
+  h1 { font-size: 2.25rem; margin: 0 0 8px }
+  .lead { font-size: 1.125rem; color: gray; margin-top: 0 }
+  .card { border: 1px solid rgba(128, 128, 128, .35); background: rgba(128, 128, 128, .08); padding: 4px 20px; margin: 24px 0 }
+  .card h2 { font-size: 1.125rem; margin: 12px 0 8px }
+  pre { background: rgba(128, 128, 128, .12); padding: 12px 16px; font-size: 14px }
+  code { background: rgba(128, 128, 128, .16); padding: 1px 4px; font-size: .9em }
+  .badge { background: rgba(10, 132, 255, .18); border: 1px solid rgba(10, 132, 255, .5); padding: 0 6px; font-size: .8em }
+  footer { font-size: .85em; color: gray; text-align: center; margin-top: 40px }
+</style>
+</head>
+<body>
+<main>
+  <h1>About Sinter</h1>
+  <p class="lead">An independent web browser engine written in Rust.</p>
+
+  <div class="card">
+    <h2>Milestone 1: static documents</h2>
+    <p>This page is laid out by the engine: <b>author CSS</b> with selectors and the
+    cascade, <i>inline formatting</i> with line breaking, margin collapsing, backgrounds
+    and borders. Resize the window to watch the text <a href="https://example.com/">reflow</a>.</p>
+    <ul>
+      <li>CSS Syntax Level 3 tokenizer (cssparser)</li>
+      <li>Selectors: type, class, id, attribute, <code>:first-child</code>, all four combinators</li>
+      <li>Block and inline formatting contexts</li>
+    </ul>
+  </div>
+
+  <div class="card">
+    <h2>Milestone 2: a private, resilient connection</h2>
+    <p>DNS goes over HTTPS or TLS, never in plain text. When a site publishes an ECH key the
+    server name is encrypted; when a connection fails Sinter retries with a
+    <b>fragmented ClientHello</b>, then through the proxy you configured, and remembers what worked.
+    Click the <b>shield</b> in the address field to see how this page arrived.</p>
+    <p>Try <a href="https://crypto.cloudflare.com/cdn-cgi/trace">crypto.cloudflare.com</a> (ECH) or
+    <a href="https://en.wikipedia.org/wiki/Encrypted_Client_Hello">Wikipedia</a>.</p>
+  </div>
+
+  <div class="card">
+    <h2>Open a page</h2>
+    <pre>sinter https://example.com/
+sinter C:\path\to\page.html
+sinter --proxy socks5://127.0.0.1:9050 --fragment always</pre>
+    <p>Ctrl+D adds a page to the <a href="sinter://start">start page</a>; Ctrl+, opens
+    <a href="sinter://settings">Settings</a>; Ctrl+plus and Ctrl+minus zoom.</p>
+  </div>
+
+  <footer>Sinter M4 &middot; MIT OR Apache-2.0 &middot; not affiliated with Apple Inc.</footer>
+</main>
+</body>
+</html>

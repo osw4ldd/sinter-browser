@@ -1,0 +1,15 @@
+[package]
+name = "sinter-style"
+description = "Style resolution (computed values) for the sinter engine (WebCore/style)."
+version.workspace = true
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+sinter-dom.workspace = true
+cssparser = "0.38"
+
+[lints]
+workspace = true

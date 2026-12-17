@@ -1,0 +1,1303 @@
+//! `Node`/`Element`/`Document` bindings (WebCore `JSNode`, `JSElement`, `JSDocument`).
+//!
+//! One prototype serves every node kind; the document wrapper gets a second
+//! prototype layered on top. Collections are returned as static arrays.
+
+use boa_engine::object::builtins::JsArray;
+use boa_engine::{Context, JsArgs, JsObject, JsResult, JsString, JsValue, NativeFunction};
+use sinter_dom::{Document, NodeId, NodeKind};
+use sinter_style::css::parse_selectors;
+use sinter_style::selector::Selector;
+
+use crate::events;
+use crate::host::{
+    arg_string, arg_string_or_empty, define_accessor, define_fn, define_hidden, define_value, host,
+    js_str, node_of, object_with_proto, protos, resolve_url, syntax_error, this_node, to_string,
+    type_error, with_doc, with_doc_mut, wrap, wrap_opt,
+};
+
+type Get = fn(&mut Context, NodeId) -> JsResult<JsValue>;
+type Set = fn(&mut Context, NodeId, &JsValue) -> JsResult<()>;
+type Method = fn(&mut Context, NodeId, &[JsValue]) -> JsResult<JsValue>;
+
+/// Local name used for `DocumentFragment` stand-ins (never attached themselves).
+const FRAGMENT: &str = "#document-fragment";
+
+fn prop(ctx: &mut Context, obj: &JsObject, name: &str, get: Get, set: Option<Set>) {
+    let g = NativeFunction::from_copy_closure(move |this, _, ctx| {
+        let id = this_node(ctx, this)?;
+        get(ctx, id)
+    });
+    let s = set.map(|set| {
+        NativeFunction::from_copy_closure(move |this, args, ctx| {
+            let id = this_node(ctx, this)?;
+            set(ctx, id, args.get_or_undefined(0))?;
+            Ok(JsValue::undefined())
+        })
+    });
+    define_accessor(ctx, obj, name, g, s);
+}
+
+fn method(ctx: &mut Context, obj: &JsObject, name: &str, len: usize, m: Method) {
+    let f = NativeFunction::from_copy_closure(move |this, args, ctx| {
+        let id = this_node(ctx, this)?;
+        m(ctx, id, args)
+    });
+    define_fn(ctx, obj, name, len, f);
+}
+
+fn array(ctx: &mut Context, ids: Vec<NodeId>) -> JsValue {
+    let values: Vec<JsValue> = ids.into_iter().map(|id| wrap(ctx, id)).collect();
+    JsArray::from_iter(values, ctx).into()
+}
+
+fn arg_node(ctx: &mut Context, args: &[JsValue], i: usize) -> JsResult<NodeId> {
+    node_of(ctx, args.get_or_undefined(i)).ok_or_else(|| type_error("parameter is not a Node"))
+}
+
+fn opt_arg_node(ctx: &mut Context, args: &[JsValue], i: usize) -> Option<NodeId> {
+    node_of(ctx, args.get_or_undefined(i))
+}
+
+/// Node or string argument (`append`, `before`…): strings become text nodes.
+fn node_or_text(ctx: &mut Context, v: &JsValue) -> JsResult<NodeId> {
+    if let Some(id) = node_of(ctx, v) {
+        return Ok(id);
+    }
+    let s = to_string(v, ctx)?;
+    Ok(with_doc_mut(ctx, |d| d.create_text(&s)))
+}
+
+fn is_fragment(d: &Document, id: NodeId) -> bool {
+    d.local_name(id) == Some(FRAGMENT)
+}
+
+/// Inserts (fragments insert their children instead).
+fn insert(
+    ctx: &mut Context,
+    parent: NodeId,
+    child: NodeId,
+    before: Option<NodeId>,
+) -> JsResult<()> {
+    with_doc_mut(ctx, |d| {
+        let nodes = if is_fragment(d, child) {
+            d.node(child).children.clone()
+        } else {
+            vec![child]
+        };
+        for n in nodes {
+            d.insert_before(parent, n, before).map_err(|e| match e {
+                sinter_dom::MutationError::Hierarchy => "HierarchyRequestError",
+                sinter_dom::MutationError::NotFound => "NotFoundError",
+            })?;
+        }
+        Ok(())
+    })
+    .map_err(type_error)
+}
+
+fn query(sel: &str) -> JsResult<Vec<Selector>> {
+    parse_selectors(sel).ok_or_else(|| syntax_error(&format!("'{sel}' is not a valid selector")))
+}
+
+fn matches_any(d: &Document, id: NodeId, sels: &[Selector]) -> bool {
+    sels.iter().any(|s| s.matches(d, id))
+}
+
+fn node_name(d: &Document, id: NodeId) -> String {
+    match &d.node(id).kind {
+        NodeKind::Element { local_name, .. } => local_name.to_ascii_uppercase(),
+        NodeKind::Text(_) => "#text".into(),
+        NodeKind::Comment(_) => "#comment".into(),
+        NodeKind::Document => "#document".into(),
+        NodeKind::Doctype { name } => name.clone(),
+    }
+}
+
+fn has_class(d: &Document, id: NodeId, class: &str) -> bool {
+    d.attr(id, "class")
+        .is_some_and(|c| c.split_ascii_whitespace().any(|x| x == class))
+}
+
+fn children_elements(d: &Document, id: NodeId) -> Vec<NodeId> {
+    d.node(id)
+        .children
+        .iter()
+        .copied()
+        .filter(|&c| d.is_element(c))
+        .collect()
+}
+
+fn attr_prop(ctx: &mut Context, id: NodeId, name: &str) -> JsValue {
+    with_doc(ctx, |d| d.attr(id, name).map(str::to_owned))
+        .map_or_else(|| js_str(""), |v| js_str(&v))
+}
+
+/// URL-valued attribute (`href`, `src`), resolved against the document URL.
+fn url_prop(ctx: &mut Context, id: NodeId, name: &str) -> JsValue {
+    let raw = with_doc(ctx, |d| d.attr(id, name).map(str::to_owned));
+    match raw {
+        Some(r) => js_str(resolve_url(ctx, &r).map_or(r, |u| u.to_string()).as_str()),
+        None => js_str(""),
+    }
+}
+
+fn bool_attr_set(ctx: &mut Context, id: NodeId, name: &str, v: &JsValue) {
+    let on = v.to_boolean();
+    with_doc_mut(ctx, |d| {
+        if on {
+            d.set_attr(id, name, "");
+        } else {
+            d.remove_attr(id, name);
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// style and classList helper objects
+// ---------------------------------------------------------------------------
+
+/// Common CSS properties exposed as camelCase accessors on `element.style`.
+const STYLE_PROPS: &[&str] = &[
+    "display",
+    "color",
+    "background",
+    "backgroundColor",
+    "width",
+    "height",
+    "maxWidth",
+    "minWidth",
+    "maxHeight",
+    "minHeight",
+    "margin",
+    "marginTop",
+    "marginRight",
+    "marginBottom",
+    "marginLeft",
+    "padding",
+    "paddingTop",
+    "paddingRight",
+    "paddingBottom",
+    "paddingLeft",
+    "border",
+    "borderTop",
+    "borderRight",
+    "borderBottom",
+    "borderLeft",
+    "borderColor",
+    "borderWidth",
+    "borderStyle",
+    "borderRadius",
+    "font",
+    "fontSize",
+    "fontWeight",
+    "fontFamily",
+    "fontStyle",
+    "lineHeight",
+    "textAlign",
+    "textDecoration",
+    "textTransform",
+    "whiteSpace",
+    "visibility",
+    "opacity",
+    "cursor",
+    "position",
+    "top",
+    "right",
+    "bottom",
+    "left",
+    "zIndex",
+    "overflow",
+    "transform",
+    "transition",
+    "float",
+    "verticalAlign",
+    "listStyleType",
+    "boxSizing",
+    "flex",
+    "flexDirection",
+    "justifyContent",
+    "alignItems",
+    "gap",
+    "colorScheme",
+];
+
+fn kebab(camel: &str) -> String {
+    let mut out = String::new();
+    for c in camel.chars() {
+        if c.is_ascii_uppercase() {
+            out.push('-');
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn style_decls(d: &Document, id: NodeId) -> Vec<(String, String)> {
+    d.attr(id, "style")
+        .unwrap_or("")
+        .split(';')
+        .filter_map(|decl| {
+            let (k, v) = decl.split_once(':')?;
+            let k = k.trim().to_ascii_lowercase();
+            (!k.is_empty()).then(|| (k, v.trim().to_owned()))
+        })
+        .collect()
+}
+
+fn write_style(d: &mut Document, id: NodeId, decls: &[(String, String)]) {
+    if decls.is_empty() {
+        d.remove_attr(id, "style");
+    } else {
+        let s: Vec<String> = decls.iter().map(|(k, v)| format!("{k}: {v};")).collect();
+        d.set_attr(id, "style", &s.join(" "));
+    }
+}
+
+fn set_style_prop(ctx: &mut Context, id: NodeId, name: &str, value: &str) {
+    with_doc_mut(ctx, |d| {
+        let mut decls = style_decls(d, id);
+        decls.retain(|(k, _)| k != name);
+        if !value.trim().is_empty() {
+            decls.push((name.to_owned(), value.trim().to_owned()));
+        }
+        write_style(d, id, &decls);
+    });
+}
+
+fn get_style_prop(ctx: &mut Context, id: NodeId, name: &str) -> JsValue {
+    let v = with_doc(ctx, |d| {
+        style_decls(d, id)
+            .into_iter()
+            .rev()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v)
+    });
+    js_str(v.as_deref().unwrap_or(""))
+}
+
+pub(crate) fn style_proto(ctx: &mut Context) -> JsObject {
+    let proto = JsObject::with_object_proto(ctx.intrinsics());
+    for &name in STYLE_PROPS {
+        let get = NativeFunction::from_copy_closure(move |this, _, ctx| {
+            let id = this_node(ctx, this)?;
+            Ok(get_style_prop(ctx, id, &kebab(name)))
+        });
+        let set = NativeFunction::from_copy_closure(move |this, args, ctx| {
+            let id = this_node(ctx, this)?;
+            let v = arg_string_or_empty(args, 0, ctx)?;
+            set_style_prop(ctx, id, &kebab(name), &v);
+            Ok(JsValue::undefined())
+        });
+        define_accessor(ctx, &proto, name, get, Some(set));
+    }
+    prop(
+        ctx,
+        &proto,
+        "cssText",
+        |ctx, id| Ok(attr_prop(ctx, id, "style")),
+        Some(|ctx, id, v| {
+            let s = if v.is_null_or_undefined() {
+                String::new()
+            } else {
+                to_string(v, ctx)?
+            };
+            with_doc_mut(ctx, |d| d.set_attr(id, "style", &s));
+            Ok(())
+        }),
+    );
+    method(ctx, &proto, "setProperty", 2, |ctx, id, args| {
+        let name = arg_string(args, 0, ctx)?.to_ascii_lowercase();
+        let v = arg_string_or_empty(args, 1, ctx)?;
+        set_style_prop(ctx, id, &name, &v);
+        Ok(JsValue::undefined())
+    });
+    method(ctx, &proto, "getPropertyValue", 1, |ctx, id, args| {
+        let name = arg_string(args, 0, ctx)?.to_ascii_lowercase();
+        Ok(get_style_prop(ctx, id, &name))
+    });
+    method(ctx, &proto, "removeProperty", 1, |ctx, id, args| {
+        let name = arg_string(args, 0, ctx)?.to_ascii_lowercase();
+        let old = get_style_prop(ctx, id, &name);
+        set_style_prop(ctx, id, &name, "");
+        Ok(old)
+    });
+    proto
+}
+
+fn classes(d: &Document, id: NodeId) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for c in d.attr(id, "class").unwrap_or("").split_ascii_whitespace() {
+        if !out.iter().any(|x| x == c) {
+            out.push(c.to_owned());
+        }
+    }
+    out
+}
+
+fn set_classes(ctx: &mut Context, id: NodeId, list: &[String]) {
+    with_doc_mut(ctx, |d| d.set_attr(id, "class", &list.join(" ")));
+}
+
+fn token_args(ctx: &mut Context, args: &[JsValue]) -> JsResult<Vec<String>> {
+    let mut out = Vec::new();
+    for a in args {
+        let t = to_string(a, ctx)?;
+        if t.is_empty() || t.contains(char::is_whitespace) {
+            return Err(syntax_error(
+                "InvalidCharacterError: token contains whitespace",
+            ));
+        }
+        out.push(t);
+    }
+    Ok(out)
+}
+
+pub(crate) fn token_list_proto(ctx: &mut Context) -> JsObject {
+    let proto = JsObject::with_object_proto(ctx.intrinsics());
+    method(ctx, &proto, "add", 1, |ctx, id, args| {
+        let mut list = with_doc(ctx, |d| classes(d, id));
+        for t in token_args(ctx, args)? {
+            if !list.contains(&t) {
+                list.push(t);
+            }
+        }
+        set_classes(ctx, id, &list);
+        Ok(JsValue::undefined())
+    });
+    method(ctx, &proto, "remove", 1, |ctx, id, args| {
+        let mut list = with_doc(ctx, |d| classes(d, id));
+        let rm = token_args(ctx, args)?;
+        list.retain(|c| !rm.contains(c));
+        set_classes(ctx, id, &list);
+        Ok(JsValue::undefined())
+    });
+    method(ctx, &proto, "toggle", 1, |ctx, id, args| {
+        let t = token_args(ctx, &args[..args.len().min(1)])?;
+        let t = t.into_iter().next().unwrap_or_default();
+        let mut list = with_doc(ctx, |d| classes(d, id));
+        let has = list.contains(&t);
+        let want = match args.get(1) {
+            Some(f) if !f.is_undefined() => f.to_boolean(),
+            _ => !has,
+        };
+        if want && !has {
+            list.push(t);
+        } else if !want && has {
+            list.retain(|c| *c != t);
+        }
+        set_classes(ctx, id, &list);
+        Ok(want.into())
+    });
+    method(ctx, &proto, "contains", 1, |ctx, id, args| {
+        let t = arg_string(args, 0, ctx)?;
+        Ok(with_doc(ctx, |d| has_class(d, id, &t)).into())
+    });
+    method(ctx, &proto, "replace", 2, |ctx, id, args| {
+        let (old, new) = (arg_string(args, 0, ctx)?, arg_string(args, 1, ctx)?);
+        let mut list = with_doc(ctx, |d| classes(d, id));
+        let Some(pos) = list.iter().position(|c| *c == old) else {
+            return Ok(false.into());
+        };
+        list[pos] = new;
+        set_classes(ctx, id, &list);
+        Ok(true.into())
+    });
+    method(ctx, &proto, "item", 1, |ctx, id, args| {
+        let i = args.get_or_undefined(0).to_u32(ctx)? as usize;
+        let list = with_doc(ctx, |d| classes(d, id));
+        Ok(list.get(i).map_or(JsValue::null(), |c| js_str(c)))
+    });
+    method(ctx, &proto, "toString", 0, |ctx, id, _| {
+        Ok(with_doc(ctx, |d| js_str(&classes(d, id).join(" "))))
+    });
+    prop(
+        ctx,
+        &proto,
+        "length",
+        |ctx, id| Ok((with_doc(ctx, |d| classes(d, id).len()) as u32).into()),
+        None,
+    );
+    prop(
+        ctx,
+        &proto,
+        "value",
+        |ctx, id| Ok(attr_prop(ctx, id, "class")),
+        Some(|ctx, id, v| {
+            let s = to_string(v, ctx)?;
+            with_doc_mut(ctx, |d| d.set_attr(id, "class", &s));
+            Ok(())
+        }),
+    );
+    proto
+}
+
+/// An object of `proto` bound to node `id` (style declaration, class list).
+fn bound(ctx: &mut Context, proto: &JsObject, id: NodeId) -> JsValue {
+    let obj = object_with_proto(ctx, proto);
+    let key = host(ctx).borrow().node_key.clone();
+    define_hidden(ctx, &obj, key, JsValue::from(id.raw()));
+    obj.into()
+}
+
+// ---------------------------------------------------------------------------
+// Node.prototype
+// ---------------------------------------------------------------------------
+
+pub(crate) fn node_proto(ctx: &mut Context) -> JsObject {
+    let p = JsObject::with_object_proto(ctx.intrinsics());
+
+    // Constants.
+    for (name, v) in [
+        ("ELEMENT_NODE", 1),
+        ("TEXT_NODE", 3),
+        ("COMMENT_NODE", 8),
+        ("DOCUMENT_NODE", 9),
+        ("DOCUMENT_TYPE_NODE", 10),
+        ("DOCUMENT_FRAGMENT_NODE", 11),
+    ] {
+        define_value(ctx, &p, name, v.into());
+    }
+
+    prop(
+        ctx,
+        &p,
+        "nodeType",
+        |ctx, id| {
+            Ok(with_doc(ctx, |d| match &d.node(id).kind {
+                NodeKind::Element { .. } if is_fragment(d, id) => 11,
+                NodeKind::Element { .. } => 1,
+                NodeKind::Text(_) => 3,
+                NodeKind::Comment(_) => 8,
+                NodeKind::Document => 9,
+                NodeKind::Doctype { .. } => 10,
+            })
+            .into())
+        },
+        None,
+    );
+    prop(
+        ctx,
+        &p,
+        "nodeName",
+        |ctx, id| Ok(js_str(&with_doc(ctx, |d| node_name(d, id)))),
+        None,
+    );
+    prop(
+        ctx,
+        &p,
+        "tagName",
+        |ctx, id| {
+            Ok(
+                with_doc(ctx, |d| d.is_element(id).then(|| node_name(d, id)))
+                    .map_or(JsValue::null(), |n| js_str(&n)),
+            )
+        },
+        None,
+    );
+    prop(
+        ctx,
+        &p,
+        "localName",
+        |ctx, id| {
+            Ok(with_doc(ctx, |d| d.local_name(id).map(str::to_owned))
+                .map_or(JsValue::null(), |n| js_str(&n)))
+        },
+        None,
+    );
+    prop(
+        ctx,
+        &p,
+        "id",
+        |ctx, id| Ok(attr_prop(ctx, id, "id")),
+        Some(|ctx, id, v| {
+            let s = to_string(v, ctx)?;
+            with_doc_mut(ctx, |d| d.set_attr(id, "id", &s));
+            Ok(())
+        }),
+    );
+    prop(
+        ctx,
+        &p,
+        "className",
+        |ctx, id| Ok(attr_prop(ctx, id, "class")),
+        Some(|ctx, id, v| {
+            let s = to_string(v, ctx)?;
+            with_doc_mut(ctx, |d| d.set_attr(id, "class", &s));
+            Ok(())
+        }),
+    );
+    prop(
+        ctx,
+        &p,
+        "parentNode",
+        |ctx, id| {
+            let pnode = with_doc(ctx, |d| d.node(id).parent);
+            Ok(wrap_opt(ctx, pnode))
+        },
+        None,
+    );
+    prop(
+        ctx,
+        &p,
+        "parentElement",
+        |ctx, id| {
+            let pnode = with_doc(ctx, |d| d.parent_element(id));
+            Ok(wrap_opt(ctx, pnode))
+        },
+        None,
+    );
+    prop(
+        ctx,
+        &p,
+        "childNodes",
+        |ctx, id| {
+            let ids = with_doc(ctx, |d| d.node(id).children.clone());
+            Ok(array(ctx, ids))
+        },
+        None,
+    );
+    prop(
+        ctx,
+        &p,
+        "children",
+        |ctx, id| {
+            let ids = with_doc(ctx, |d| children_elements(d, id));
+            Ok(array(ctx, ids))
+        },
+        None,
+    );
+    prop(
+        ctx,
+        &p,
+        "childElementCount",
+        |ctx, id| Ok((with_doc(ctx, |d| children_elements(d, id).len()) as u32).into()),
+        None,
+    );
+    prop(
+        ctx,
+        &p,
+        "firstChild",
+        |ctx, id| {
+            let n = with_doc(ctx, |d| d.node(id).children.first().copied());
+            Ok(wrap_opt(ctx, n))
+        },
+        None,
+    );
+    prop(
+        ctx,
+        &p,
+        "lastChild",
+        |ctx, id| {
+            let n = with_doc(ctx, |d| d.node(id).children.last().copied());
+            Ok(wrap_opt(ctx, n))
+        },
+        None,
+    );
+    prop(
+        ctx,
+        &p,
+        "firstElementChild",
+        |ctx, id| {
+            let n = with_doc(ctx, |d| children_elements(d, id).first().copied());
+            Ok(wrap_opt(ctx, n))
+        },
+        None,
+    );
+    prop(
+        ctx,
+        &p,
+        "lastElementChild",
+        |ctx, id| {
+            let n = with_doc(ctx, |d| children_elements(d, id).last().copied());
+            Ok(wrap_opt(ctx, n))
+        },
+        None,
+    );
+    prop(
+        ctx,
+        &p,
+        "nextSibling",
+        |ctx, id| {
+            let n = with_doc(ctx, |d| d.next_sibling(id));
+            Ok(wrap_opt(ctx, n))
+        },
+        None,
+    );
+    prop(
+        ctx,
+        &p,
+        "previousSibling",
+        |ctx, id| {
+            let n = with_doc(ctx, |d| d.previous_sibling(id));
+            Ok(wrap_opt(ctx, n))
+        },
+        None,
+    );
+    prop(
+        ctx,
+        &p,
+        "nextElementSibling",
+        |ctx, id| {
+            let n = with_doc(ctx, |d| d.following_element_siblings(id).next());
+            Ok(wrap_opt(ctx, n))
+        },
+        None,
+    );
+    prop(
+        ctx,
+        &p,
+        "previousElementSibling",
+        |ctx, id| {
+            let n = with_doc(ctx, |d| d.preceding_element_siblings(id).next());
+            Ok(wrap_opt(ctx, n))
+        },
+        None,
+    );
+    prop(
+        ctx,
+        &p,
+        "isConnected",
+        |ctx, id| Ok(with_doc(ctx, |d| d.is_connected(id)).into()),
+        None,
+    );
+    prop(
+        ctx,
+        &p,
+        "ownerDocument",
+        |ctx, id| {
+            Ok(if id == NodeId::ROOT {
+                JsValue::null()
+            } else {
+                wrap(ctx, NodeId::ROOT)
+            })
+        },
+        None,
+    );
+
+    let text_get: Get = |ctx, id| {
+        Ok(with_doc(ctx, |d| match &d.node(id).kind {
+            NodeKind::Document | NodeKind::Doctype { .. } => None,
+            _ => Some(d.text_content(id)),
+        })
+        .map_or(JsValue::null(), |t| js_str(&t)))
+    };
+    let text_set: Set = |ctx, id, v| {
+        let s = if v.is_null_or_undefined() {
+            String::new()
+        } else {
+            to_string(v, ctx)?
+        };
+        with_doc_mut(ctx, |d| d.set_text_content(id, &s));
+        Ok(())
+    };
+    prop(ctx, &p, "textContent", text_get, Some(text_set));
+    prop(ctx, &p, "innerText", text_get, Some(text_set));
+    let data_get: Get = |ctx, id| {
+        Ok(with_doc(ctx, |d| match &d.node(id).kind {
+            NodeKind::Text(t) | NodeKind::Comment(t) => Some(t.clone()),
+            _ => None,
+        })
+        .map_or(JsValue::null(), |t| js_str(&t)))
+    };
+    let data_set: Set = |ctx, id, v| {
+        let s = to_string(v, ctx)?;
+        with_doc_mut(ctx, |d| {
+            if matches!(d.node(id).kind, NodeKind::Text(_) | NodeKind::Comment(_)) {
+                d.set_text_content(id, &s);
+            }
+        });
+        Ok(())
+    };
+    prop(ctx, &p, "nodeValue", data_get, Some(data_set));
+    prop(ctx, &p, "data", data_get, Some(data_set));
+    prop(
+        ctx,
+        &p,
+        "innerHTML",
+        |ctx, id| Ok(js_str(&with_doc(ctx, |d| d.inner_html(id)))),
+        Some(|ctx, id, v| {
+            let s = if v.is_null_or_undefined() {
+                String::new()
+            } else {
+                to_string(v, ctx)?
+            };
+            with_doc_mut(ctx, |d| d.set_inner_html(id, &s));
+            Ok(())
+        }),
+    );
+    prop(
+        ctx,
+        &p,
+        "outerHTML",
+        |ctx, id| Ok(js_str(&with_doc(ctx, |d| d.outer_html(id)))),
+        None,
+    );
+    prop(
+        ctx,
+        &p,
+        "style",
+        |ctx, id| {
+            let proto = protos(ctx).style;
+            Ok(bound(ctx, &proto, id))
+        },
+        None,
+    );
+    prop(
+        ctx,
+        &p,
+        "classList",
+        |ctx, id| {
+            let proto = protos(ctx).token_list;
+            Ok(bound(ctx, &proto, id))
+        },
+        None,
+    );
+    prop(
+        ctx,
+        &p,
+        "hidden",
+        |ctx, id| Ok(with_doc(ctx, |d| d.attr(id, "hidden").is_some()).into()),
+        Some(|ctx, id, v| {
+            bool_attr_set(ctx, id, "hidden", v);
+            Ok(())
+        }),
+    );
+    prop(
+        ctx,
+        &p,
+        "disabled",
+        |ctx, id| Ok(with_doc(ctx, |d| d.attr(id, "disabled").is_some()).into()),
+        Some(|ctx, id, v| {
+            bool_attr_set(ctx, id, "disabled", v);
+            Ok(())
+        }),
+    );
+    prop(
+        ctx,
+        &p,
+        "checked",
+        |ctx, id| Ok(with_doc(ctx, |d| d.attr(id, "checked").is_some()).into()),
+        Some(|ctx, id, v| {
+            bool_attr_set(ctx, id, "checked", v);
+            Ok(())
+        }),
+    );
+    prop(
+        ctx,
+        &p,
+        "href",
+        |ctx, id| Ok(url_prop(ctx, id, "href")),
+        Some(|ctx, id, v| {
+            let s = to_string(v, ctx)?;
+            with_doc_mut(ctx, |d| d.set_attr(id, "href", &s));
+            Ok(())
+        }),
+    );
+    prop(
+        ctx,
+        &p,
+        "src",
+        |ctx, id| Ok(url_prop(ctx, id, "src")),
+        Some(|ctx, id, v| {
+            let s = to_string(v, ctx)?;
+            with_doc_mut(ctx, |d| d.set_attr(id, "src", &s));
+            Ok(())
+        }),
+    );
+    prop(
+        ctx,
+        &p,
+        "value",
+        |ctx, id| {
+            let v = with_doc(ctx, |d| match d.local_name(id) {
+                Some("textarea") => d.text_content(id),
+                _ => d.attr(id, "value").unwrap_or("").to_owned(),
+            });
+            Ok(js_str(&v))
+        },
+        Some(|ctx, id, v| {
+            let s = if v.is_null_or_undefined() {
+                String::new()
+            } else {
+                to_string(v, ctx)?
+            };
+            with_doc_mut(ctx, |d| match d.local_name(id) {
+                Some("textarea") => d.set_text_content(id, &s),
+                _ => d.set_attr(id, "value", &s),
+            });
+            Ok(())
+        }),
+    );
+
+    // Attributes.
+    method(ctx, &p, "getAttribute", 1, |ctx, id, args| {
+        let name = arg_string(args, 0, ctx)?.to_ascii_lowercase();
+        Ok(with_doc(ctx, |d| d.attr(id, &name).map(str::to_owned))
+            .map_or(JsValue::null(), |v| js_str(&v)))
+    });
+    method(ctx, &p, "setAttribute", 2, |ctx, id, args| {
+        let (name, v) = (arg_string(args, 0, ctx)?, arg_string(args, 1, ctx)?);
+        with_doc_mut(ctx, |d| d.set_attr(id, &name, &v));
+        Ok(JsValue::undefined())
+    });
+    method(ctx, &p, "removeAttribute", 1, |ctx, id, args| {
+        let name = arg_string(args, 0, ctx)?;
+        with_doc_mut(ctx, |d| d.remove_attr(id, &name));
+        Ok(JsValue::undefined())
+    });
+    method(ctx, &p, "hasAttribute", 1, |ctx, id, args| {
+        let name = arg_string(args, 0, ctx)?.to_ascii_lowercase();
+        Ok(with_doc(ctx, |d| d.attr(id, &name).is_some()).into())
+    });
+    method(ctx, &p, "toggleAttribute", 1, |ctx, id, args| {
+        let name = arg_string(args, 0, ctx)?.to_ascii_lowercase();
+        let has = with_doc(ctx, |d| d.attr(id, &name).is_some());
+        let want = match args.get(1) {
+            Some(f) if !f.is_undefined() => f.to_boolean(),
+            _ => !has,
+        };
+        bool_attr_set(ctx, id, &name, &want.into());
+        Ok(want.into())
+    });
+
+    // Tree mutation.
+    method(ctx, &p, "appendChild", 1, |ctx, id, args| {
+        let child = arg_node(ctx, args, 0)?;
+        insert(ctx, id, child, None)?;
+        Ok(args.get_or_undefined(0).clone())
+    });
+    method(ctx, &p, "insertBefore", 2, |ctx, id, args| {
+        let child = arg_node(ctx, args, 0)?;
+        let before = opt_arg_node(ctx, args, 1);
+        insert(ctx, id, child, before)?;
+        Ok(args.get_or_undefined(0).clone())
+    });
+    method(ctx, &p, "removeChild", 1, |ctx, id, args| {
+        let child = arg_node(ctx, args, 0)?;
+        if with_doc(ctx, |d| d.node(child).parent) != Some(id) {
+            return Err(type_error("NotFoundError: not a child of this node"));
+        }
+        with_doc_mut(ctx, |d| d.detach(child));
+        Ok(args.get_or_undefined(0).clone())
+    });
+    method(ctx, &p, "replaceChild", 2, |ctx, id, args| {
+        let new = arg_node(ctx, args, 0)?;
+        let old = arg_node(ctx, args, 1)?;
+        if with_doc(ctx, |d| d.node(old).parent) != Some(id) {
+            return Err(type_error("NotFoundError: not a child of this node"));
+        }
+        insert(ctx, id, new, Some(old))?;
+        with_doc_mut(ctx, |d| d.detach(old));
+        Ok(args.get_or_undefined(1).clone())
+    });
+    method(ctx, &p, "remove", 0, |ctx, id, _| {
+        with_doc_mut(ctx, |d| d.detach(id));
+        Ok(JsValue::undefined())
+    });
+    method(ctx, &p, "append", 1, |ctx, id, args| {
+        for a in args {
+            let n = node_or_text(ctx, a)?;
+            insert(ctx, id, n, None)?;
+        }
+        Ok(JsValue::undefined())
+    });
+    method(ctx, &p, "prepend", 1, |ctx, id, args| {
+        for a in args.iter().rev() {
+            let n = node_or_text(ctx, a)?;
+            let first = with_doc(ctx, |d| d.node(id).children.first().copied());
+            insert(ctx, id, n, first)?;
+        }
+        Ok(JsValue::undefined())
+    });
+    method(ctx, &p, "before", 1, |ctx, id, args| {
+        let Some(parent) = with_doc(ctx, |d| d.node(id).parent) else {
+            return Ok(JsValue::undefined());
+        };
+        for a in args {
+            let n = node_or_text(ctx, a)?;
+            insert(ctx, parent, n, Some(id))?;
+        }
+        Ok(JsValue::undefined())
+    });
+    method(ctx, &p, "after", 1, |ctx, id, args| {
+        let Some(parent) = with_doc(ctx, |d| d.node(id).parent) else {
+            return Ok(JsValue::undefined());
+        };
+        for a in args.iter().rev() {
+            let n = node_or_text(ctx, a)?;
+            let next = with_doc(ctx, |d| d.next_sibling(id));
+            insert(ctx, parent, n, next)?;
+        }
+        Ok(JsValue::undefined())
+    });
+    method(ctx, &p, "replaceWith", 1, |ctx, id, args| {
+        let Some(parent) = with_doc(ctx, |d| d.node(id).parent) else {
+            return Ok(JsValue::undefined());
+        };
+        for a in args {
+            let n = node_or_text(ctx, a)?;
+            insert(ctx, parent, n, Some(id))?;
+        }
+        with_doc_mut(ctx, |d| d.detach(id));
+        Ok(JsValue::undefined())
+    });
+    method(ctx, &p, "insertAdjacentHTML", 2, |ctx, id, args| {
+        let pos = arg_string(args, 0, ctx)?.to_ascii_lowercase();
+        let html = arg_string(args, 1, ctx)?;
+        let (parent, before) = with_doc(ctx, |d| match pos.as_str() {
+            "beforebegin" => (d.node(id).parent, Some(id)),
+            "afterbegin" => (Some(id), d.node(id).children.first().copied()),
+            "beforeend" => (Some(id), None),
+            "afterend" => (d.node(id).parent, d.next_sibling(id)),
+            _ => (None, None),
+        });
+        let Some(parent) = parent else {
+            return Err(syntax_error("insertAdjacentHTML: invalid position"));
+        };
+        with_doc_mut(ctx, |d| {
+            let tmp = d.create_element("div");
+            d.set_inner_html(tmp, &html);
+            for c in d.node(tmp).children.clone() {
+                let _ = d.insert_before(parent, c, before);
+            }
+        });
+        Ok(JsValue::undefined())
+    });
+    method(ctx, &p, "cloneNode", 0, |ctx, id, args| {
+        let deep = args.get_or_undefined(0).to_boolean();
+        let c = with_doc_mut(ctx, |d| d.clone_node(id, deep));
+        Ok(wrap(ctx, c))
+    });
+    method(ctx, &p, "contains", 1, |ctx, id, args| {
+        let Some(other) = opt_arg_node(ctx, args, 0) else {
+            return Ok(false.into());
+        };
+        Ok(with_doc(ctx, |d| d.is_inclusive_descendant(other, id)).into())
+    });
+    method(ctx, &p, "hasChildNodes", 0, |ctx, id, _| {
+        Ok(with_doc(ctx, |d| !d.node(id).children.is_empty()).into())
+    });
+
+    // Queries.
+    method(ctx, &p, "querySelector", 1, |ctx, id, args| {
+        let sel = arg_string(args, 0, ctx)?;
+        let sels = query(&sel)?;
+        let n = with_doc(ctx, |d| {
+            d.descendant_elements(id)
+                .find(|&e| matches_any(d, e, &sels))
+        });
+        Ok(wrap_opt(ctx, n))
+    });
+    method(ctx, &p, "querySelectorAll", 1, |ctx, id, args| {
+        let sel = arg_string(args, 0, ctx)?;
+        let sels = query(&sel)?;
+        let ids = with_doc(ctx, |d| {
+            d.descendant_elements(id)
+                .filter(|&e| matches_any(d, e, &sels))
+                .collect()
+        });
+        Ok(array(ctx, ids))
+    });
+    method(ctx, &p, "getElementsByTagName", 1, |ctx, id, args| {
+        let tag = arg_string(args, 0, ctx)?.to_ascii_lowercase();
+        let ids = with_doc(ctx, |d| {
+            d.descendant_elements(id)
+                .filter(|&e| tag == "*" || d.local_name(e) == Some(tag.as_str()))
+                .collect()
+        });
+        Ok(array(ctx, ids))
+    });
+    method(ctx, &p, "getElementsByClassName", 1, |ctx, id, args| {
+        let names = arg_string(args, 0, ctx)?;
+        let ids = with_doc(ctx, |d| {
+            d.descendant_elements(id)
+                .filter(|&e| {
+                    let mut any = false;
+                    names.split_ascii_whitespace().all(|n| {
+                        any = true;
+                        has_class(d, e, n)
+                    }) && any
+                })
+                .collect()
+        });
+        Ok(array(ctx, ids))
+    });
+    method(ctx, &p, "matches", 1, |ctx, id, args| {
+        let sel = arg_string(args, 0, ctx)?;
+        let sels = query(&sel)?;
+        Ok(with_doc(ctx, |d| d.is_element(id) && matches_any(d, id, &sels)).into())
+    });
+    method(ctx, &p, "closest", 1, |ctx, id, args| {
+        let sel = arg_string(args, 0, ctx)?;
+        let sels = query(&sel)?;
+        let n = with_doc(ctx, |d| {
+            let mut cur = Some(id).filter(|&c| d.is_element(c));
+            while let Some(c) = cur {
+                if matches_any(d, c, &sels) {
+                    return Some(c);
+                }
+                cur = d.parent_element(c);
+            }
+            None
+        });
+        Ok(wrap_opt(ctx, n))
+    });
+
+    // Events and interaction.
+    define_fn(
+        ctx,
+        &p,
+        "addEventListener",
+        2,
+        NativeFunction::from_fn_ptr(events::add_event_listener),
+    );
+    define_fn(
+        ctx,
+        &p,
+        "removeEventListener",
+        2,
+        NativeFunction::from_fn_ptr(events::remove_event_listener),
+    );
+    define_fn(
+        ctx,
+        &p,
+        "dispatchEvent",
+        1,
+        NativeFunction::from_fn_ptr(events::dispatch_event_fn),
+    );
+    events::define_handler_props(ctx, &p);
+    method(ctx, &p, "click", 0, |ctx, id, _| {
+        crate::click(ctx, id);
+        Ok(JsValue::undefined())
+    });
+    method(ctx, &p, "focus", 0, |_, _, _| Ok(JsValue::undefined()));
+    method(ctx, &p, "blur", 0, |_, _, _| Ok(JsValue::undefined()));
+    crate::geometry::install_element(ctx, &p);
+    p
+}
+
+// ---------------------------------------------------------------------------
+// Document
+// ---------------------------------------------------------------------------
+
+fn head_or_body(d: &Document, tag: &str) -> Option<NodeId> {
+    d.find_element(tag)
+}
+
+pub(crate) fn document_proto(ctx: &mut Context, node_proto: &JsObject) -> JsObject {
+    let p = object_with_proto(ctx, node_proto);
+    prop(
+        ctx,
+        &p,
+        "documentElement",
+        |ctx, _| {
+            let n = with_doc(ctx, |d| children_elements(d, NodeId::ROOT).first().copied());
+            Ok(wrap_opt(ctx, n))
+        },
+        None,
+    );
+    prop(
+        ctx,
+        &p,
+        "head",
+        |ctx, _| {
+            let n = with_doc(ctx, |d| head_or_body(d, "head"));
+            Ok(wrap_opt(ctx, n))
+        },
+        None,
+    );
+    prop(
+        ctx,
+        &p,
+        "body",
+        |ctx, _| {
+            let n = with_doc(ctx, |d| head_or_body(d, "body"));
+            Ok(wrap_opt(ctx, n))
+        },
+        None,
+    );
+    prop(
+        ctx,
+        &p,
+        "activeElement",
+        |ctx, _| {
+            let n = with_doc(ctx, |d| head_or_body(d, "body"));
+            Ok(wrap_opt(ctx, n))
+        },
+        None,
+    );
+    prop(
+        ctx,
+        &p,
+        "title",
+        |ctx, _| {
+            let t = with_doc(ctx, |d| {
+                d.find_element("title").map(|t| {
+                    d.text_content(t)
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+            });
+            Ok(js_str(t.as_deref().unwrap_or("")))
+        },
+        Some(|ctx, _, v| {
+            let s = to_string(v, ctx)?;
+            with_doc_mut(ctx, |d| {
+                let t = match d.find_element("title") {
+                    Some(t) => t,
+                    None => {
+                        let t = d.create_element("title");
+                        if let Some(head) = d.find_element("head") {
+                            let _ = d.append_child(head, t);
+                        }
+                        t
+                    }
+                };
+                d.set_text_content(t, &s);
+            });
+            Ok(())
+        }),
+    );
+    prop(
+        ctx,
+        &p,
+        "readyState",
+        |ctx, _| Ok(js_str(host(ctx).borrow().ready_state)),
+        None,
+    );
+    prop(
+        ctx,
+        &p,
+        "URL",
+        |ctx, _| Ok(js_str(host(ctx).borrow().location.as_str())),
+        None,
+    );
+    prop(
+        ctx,
+        &p,
+        "documentURI",
+        |ctx, _| Ok(js_str(host(ctx).borrow().location.as_str())),
+        None,
+    );
+    prop(ctx, &p, "referrer", |_, _| Ok(js_str("")), None);
+    prop(ctx, &p, "characterSet", |_, _| Ok(js_str("UTF-8")), None);
+    prop(ctx, &p, "compatMode", |_, _| Ok(js_str("CSS1Compat")), None);
+    prop(
+        ctx,
+        &p,
+        "visibilityState",
+        |_, _| Ok(js_str("visible")),
+        None,
+    );
+    prop(ctx, &p, "hidden", |_, _| Ok(false.into()), None);
+    // Cookies are not exposed to scripts yet (the jar lives in the network session).
+    prop(
+        ctx,
+        &p,
+        "cookie",
+        |_, _| Ok(js_str("")),
+        Some(|_, _, _| Ok(())),
+    );
+    prop(
+        ctx,
+        &p,
+        "defaultView",
+        |ctx, _| Ok(ctx.global_object().into()),
+        None,
+    );
+    prop(
+        ctx,
+        &p,
+        "location",
+        |ctx, _| ctx.global_object().get(JsString::from("location"), ctx),
+        Some(|ctx, _, v| {
+            ctx.global_object()
+                .set(JsString::from("location"), v.clone(), false, ctx)?;
+            Ok(())
+        }),
+    );
+    method(ctx, &p, "createElement", 1, |ctx, _, args| {
+        let name = arg_string(args, 0, ctx)?;
+        if name.is_empty() || name.contains(|c: char| c.is_whitespace() || c == '<' || c == '>') {
+            return Err(syntax_error("InvalidCharacterError: invalid element name"));
+        }
+        let id = with_doc_mut(ctx, |d| d.create_element(&name));
+        Ok(wrap(ctx, id))
+    });
+    method(ctx, &p, "createTextNode", 1, |ctx, _, args| {
+        let s = arg_string(args, 0, ctx)?;
+        let id = with_doc_mut(ctx, |d| d.create_text(&s));
+        Ok(wrap(ctx, id))
+    });
+    method(ctx, &p, "createComment", 1, |ctx, _, args| {
+        let s = arg_string(args, 0, ctx)?;
+        let id = with_doc_mut(ctx, |d| d.create_comment(&s));
+        Ok(wrap(ctx, id))
+    });
+    method(ctx, &p, "createDocumentFragment", 0, |ctx, _, _| {
+        let id = with_doc_mut(ctx, |d| d.create_element(FRAGMENT));
+        Ok(wrap(ctx, id))
+    });
+    method(ctx, &p, "createEvent", 1, |ctx, _, _| {
+        Ok(events::make_event(ctx, "", false, false, false).into())
+    });
+    method(ctx, &p, "getElementById", 1, |ctx, _, args| {
+        let v = arg_string(args, 0, ctx)?;
+        let n = with_doc(ctx, |d| d.element_by_id(&v));
+        Ok(wrap_opt(ctx, n))
+    });
+    method(ctx, &p, "hasFocus", 0, |_, _, _| Ok(true.into()));
+    method(ctx, &p, "write", 1, |ctx, _, _| {
+        crate::host::log(ctx, "document.write() is not supported".to_owned());
+        Ok(JsValue::undefined())
+    });
+    p
+}
+
+/// `Node`, `Element`, `HTMLElement`… constructors so `instanceof` checks work.
+pub(crate) fn install_interface_objects(ctx: &mut Context) {
+    let pr = protos(ctx);
+    let realm = ctx.realm().clone();
+    for name in [
+        "Node",
+        "Element",
+        "HTMLElement",
+        "Text",
+        "Comment",
+        "CharacterData",
+        "DocumentFragment",
+        "HTMLDivElement",
+        "HTMLAnchorElement",
+        "HTMLInputElement",
+        "HTMLButtonElement",
+        "HTMLFormElement",
+        "HTMLImageElement",
+        "HTMLScriptElement",
+        "Document",
+        "HTMLDocument",
+    ] {
+        let f = boa_engine::object::FunctionObjectBuilder::new(
+            &realm,
+            NativeFunction::from_fn_ptr(|_, _, _| Err(type_error("Illegal constructor"))),
+        )
+        .name(JsString::from(name))
+        .constructor(true)
+        .build();
+        let proto = if name.contains("Document") && name != "DocumentFragment" {
+            pr.document.clone()
+        } else {
+            pr.node.clone()
+        };
+        let _ = f.set(JsString::from("prototype"), proto, false, ctx);
+        let _ = ctx.register_global_property(
+            JsString::from(name),
+            f,
+            boa_engine::property::Attribute::WRITABLE
+                | boa_engine::property::Attribute::CONFIGURABLE,
+        );
+    }
+}

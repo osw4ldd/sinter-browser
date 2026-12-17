@@ -1,0 +1,102 @@
+/*
+ * Sinter user-agent stylesheet.
+ *
+ * Written for Sinter from the suggested default rendering in the WHATWG HTML
+ * Living Standard, section 15 "Rendering" (https://html.spec.whatwg.org/multipage/rendering.html),
+ * which is available under CC BY 4.0. Only the properties the style engine
+ * understands are listed; logical properties are written as their
+ * horizontal-tb, left-to-right physical equivalents.
+ */
+
+/* 15.3.1 Hidden elements */
+area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp,
+script, style, template, title, noscript, [hidden] { display: none }
+
+/* 15.3.3 Flow content */
+html, body { display: block }
+address, blockquote, center, dialog, div, figure, figcaption, footer, form, header,
+hr, legend, listing, main, p, plaintext, pre, search, xmp { display: block }
+blockquote, figure, listing, p, plaintext, pre, xmp { margin-top: 1em; margin-bottom: 1em }
+blockquote, figure { margin-left: 40px; margin-right: 40px }
+address { font-style: italic }
+center { text-align: center }
+listing, plaintext, pre, xmp { font-family: monospace; white-space: pre }
+
+/* 15.3.4 Phrasing content */
+cite, dfn, em, i, var { font-style: italic }
+b, strong { font-weight: bolder }
+code, kbd, samp, tt { font-family: monospace }
+big { font-size: larger }
+small { font-size: smaller }
+u, ins { text-decoration: underline }
+a:any-link { color: LinkText; text-decoration: underline }
+
+/* 15.3.6 Sections and headings */
+article, aside, h1, h2, h3, h4, h5, h6, hgroup, nav, section { display: block }
+h1 { margin-top: 0.67em; margin-bottom: 0.67em; font-size: 2em; font-weight: bold }
+h2 { margin-top: 0.83em; margin-bottom: 0.83em; font-size: 1.5em; font-weight: bold }
+h3 { margin-top: 1em; margin-bottom: 1em; font-size: 1.17em; font-weight: bold }
+h4 { margin-top: 1.33em; margin-bottom: 1.33em; font-size: 1em; font-weight: bold }
+h5 { margin-top: 1.67em; margin-bottom: 1.67em; font-size: 0.83em; font-weight: bold }
+h6 { margin-top: 2.33em; margin-bottom: 2.33em; font-size: 0.67em; font-weight: bold }
+
+/* 15.3.7 Lists */
+dir, dd, dl, dt, menu, ol, ul { display: block }
+li { display: list-item }
+ol { list-style-type: decimal }
+dir, menu, ul { list-style-type: disc }
+dir dir, dir menu, dir ul, menu dir, menu menu, menu ul, ol dir, ol menu, ol ul,
+ul dir, ul menu, ul ul { list-style-type: circle }
+dir, dl, menu, ol, ul { margin-top: 1em; margin-bottom: 1em }
+dir dir, dir dl, dir menu, dir ol, dir ul,
+dl dir, dl dl, dl menu, dl ol, dl ul,
+menu dir, menu dl, menu menu, menu ol, menu ul,
+ol dir, ol dl, ol menu, ol ol, ol ul,
+ul dir, ul dl, ul menu, ul ol, ul ul { margin-top: 0; margin-bottom: 0 }
+dd { margin-left: 40px }
+dir, menu, ol, ul { padding-left: 40px }
+
+/* 15.3.8 Tables (laid out on the grid engine, see table.rs) */
+table { display: table; border-spacing: 2px }
+caption { display: table-caption; text-align: center }
+colgroup { display: table-column-group }
+col { display: table-column }
+thead { display: table-header-group }
+tbody { display: table-row-group }
+tfoot { display: table-footer-group }
+tr { display: table-row }
+td, th { display: table-cell; padding: 1px }
+th { font-weight: bold; text-align: center }
+
+/* 15.3.10 Form controls (appearance: Sinter's own, built from system colors;
+   control text comes from the element, see forms.rs) */
+fieldset, details, summary, option, optgroup { display: block }
+fieldset { margin: 0 2px; padding: 0.35em 0.75em 0.625em; border: 2px groove ButtonBorder }
+input, select, textarea, button {
+  display: inline-block; font-size: 13.333px; font-family: sans-serif; font-weight: normal;
+  line-height: normal; color: FieldText; text-align: left; white-space: nowrap;
+  overflow: hidden; vertical-align: baseline; border-radius: 4px
+}
+input, textarea { background-color: Field; border: 1px solid ButtonBorder; padding: 2px 4px }
+input { width: 150px }
+textarea { width: 200px; height: 2.6em; white-space: pre }
+input[type=hidden] { display: none }
+button, select, input[type=submit], input[type=button], input[type=reset] {
+  width: auto; background-color: ButtonFace; color: ButtonText;
+  border: 1px solid ButtonBorder; padding: 2px 8px; text-align: center
+}
+input[type=checkbox], input[type=radio] {
+  width: 13px; height: 13px; padding: 0; margin: 3px 3px 3px 4px;
+  font-size: 10px; line-height: 13px; text-align: center; background-color: Field
+}
+input[type=radio] { border-radius: 50% }
+input[type=checkbox]:checked, input[type=radio]:checked {
+  background-color: AccentColor; border-color: AccentColor; color: AccentColorText
+}
+input:disabled, select:disabled, textarea:disabled, button:disabled { color: GrayText }
+
+/* 15.3.12 The hr element */
+hr { margin-top: 0.5em; margin-bottom: 0.5em; border-top: 1px solid gray }
+
+/* 15.3.1 The page */
+body { margin: 8px }

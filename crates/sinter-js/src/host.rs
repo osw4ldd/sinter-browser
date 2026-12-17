@@ -1,0 +1,322 @@
+//! Per-realm host state and the helpers every binding uses.
+//!
+//! The state lives in an `Rc<RefCell<Host>>` stored in the boa `Context`'s host
+//! data, so native functions can be plain function pointers (no GC-traced captures).
+//! Borrows are always short: never hold one across a call back into JavaScript.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use boa_engine::object::FunctionObjectBuilder;
+use boa_engine::object::builtins::JsFunction;
+use boa_engine::property::PropertyDescriptor;
+use boa_engine::{
+    Context, JsArgs, JsError, JsNativeError, JsObject, JsResult, JsString, JsSymbol, JsValue,
+    NativeFunction,
+};
+use sinter_dom::{Document, NodeId};
+use url::Url;
+
+use crate::events::Listener;
+use crate::{FetchRequest, Geometry};
+
+/// Prototypes created once per realm.
+#[derive(Debug, Clone)]
+pub(crate) struct Protos {
+    pub node: JsObject,
+    pub document: JsObject,
+    pub style: JsObject,
+    pub token_list: JsObject,
+    pub event: JsObject,
+    pub response: JsObject,
+    pub headers: JsObject,
+}
+
+#[derive(Debug)]
+pub(crate) struct Timer {
+    pub due: Instant,
+    pub every: Option<Duration>,
+    pub callback: JsValue,
+    pub args: Vec<JsValue>,
+}
+
+pub(crate) struct Host {
+    /// The page's DOM, swapped in for the duration of each entry into the realm.
+    pub doc: Document,
+    /// Hidden property holding a wrapper's node id (or other internal data).
+    pub node_key: JsSymbol,
+    pub data_key: JsSymbol,
+    pub stop_key: JsSymbol,
+    pub wrappers: HashMap<NodeId, JsObject>,
+    pub protos: Option<Protos>,
+    pub listeners: Vec<Listener>,
+    /// `onclick = fn` style handlers, keyed by target and event type.
+    pub handlers: HashMap<(crate::events::Target, String), JsValue>,
+    /// Compiled `onclick="…"` attributes: (source, function).
+    pub attr_handlers: HashMap<(NodeId, String), (String, JsValue)>,
+    pub timers: BTreeMap<u32, Timer>,
+    pub next_timer: u32,
+    pub location: Url,
+    pub location_object: Option<JsObject>,
+    pub user_agent: String,
+    pub viewport: (f32, f32),
+    pub started: Instant,
+    pub navigation: Option<String>,
+    pub ready_state: &'static str,
+    pub local_storage: Vec<(String, String)>,
+    pub session_storage: Vec<(String, String)>,
+    pub fetches: Vec<FetchRequest>,
+    pub pending_fetches: HashMap<u32, Pending>,
+    pub next_fetch: u32,
+    pub console: Vec<String>,
+    /// Border boxes from the embedder's last layout, in document px.
+    pub boxes: Arc<Geometry>,
+    /// Document scroll offset (x, y) and scrollable size (width, height).
+    pub scroll: (f32, f32),
+    pub page_size: (f32, f32),
+    /// `scrollTo()` asked for this document offset.
+    pub scroll_request: Option<(f32, f32)>,
+    /// `matchMedia()` lists with `change` listeners.
+    pub media_watches: Vec<crate::media::Watch>,
+}
+
+/// Who waits for a request the embedder performs.
+#[derive(Debug)]
+pub(crate) enum Pending {
+    /// A `fetch()` promise's resolve and reject functions.
+    Promise(JsFunction, JsFunction),
+    /// An `XMLHttpRequest` object.
+    Xhr(JsObject),
+}
+
+impl std::fmt::Debug for Host {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Host")
+            .field("location", &self.location.as_str())
+            .field("listeners", &self.listeners.len())
+            .field("timers", &self.timers.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Host data entry in the boa context.
+#[derive(Debug, Clone)]
+pub(crate) struct HostRef(pub Rc<RefCell<Host>>);
+
+pub(crate) fn host(ctx: &Context) -> Rc<RefCell<Host>> {
+    ctx.get_data::<HostRef>()
+        .expect("realm host data")
+        .0
+        .clone()
+}
+
+pub(crate) fn protos(ctx: &Context) -> Protos {
+    host(ctx)
+        .borrow()
+        .protos
+        .clone()
+        .expect("protos initialized")
+}
+
+pub(crate) fn with_doc<R>(ctx: &Context, f: impl FnOnce(&Document) -> R) -> R {
+    let h = host(ctx);
+    let h = h.borrow();
+    f(&h.doc)
+}
+
+pub(crate) fn with_doc_mut<R>(ctx: &Context, f: impl FnOnce(&mut Document) -> R) -> R {
+    let h = host(ctx);
+    let mut h = h.borrow_mut();
+    f(&mut h.doc)
+}
+
+pub(crate) fn log(ctx: &Context, line: String) {
+    eprintln!("[js] {line}");
+    host(ctx).borrow_mut().console.push(line);
+}
+
+/// Reports an exception that escaped a script, listener or timer.
+pub(crate) fn report(ctx: &Context, err: &JsError) {
+    log(ctx, format!("Uncaught {err}"));
+}
+
+pub(crate) fn js_str(s: &str) -> JsValue {
+    JsValue::from(JsString::from(s))
+}
+
+pub(crate) fn to_string(v: &JsValue, ctx: &mut Context) -> JsResult<String> {
+    Ok(v.to_string(ctx)?.to_std_string_escaped())
+}
+
+pub(crate) fn arg_string(args: &[JsValue], i: usize, ctx: &mut Context) -> JsResult<String> {
+    to_string(args.get_or_undefined(i), ctx)
+}
+
+/// `null`/`undefined` become `""` (DOM `[LegacyNullToEmptyString]`).
+pub(crate) fn arg_string_or_empty(
+    args: &[JsValue],
+    i: usize,
+    ctx: &mut Context,
+) -> JsResult<String> {
+    let v = args.get_or_undefined(i);
+    if v.is_null_or_undefined() {
+        Ok(String::new())
+    } else {
+        to_string(v, ctx)
+    }
+}
+
+pub(crate) fn type_error(msg: &str) -> JsError {
+    JsNativeError::typ().with_message(msg.to_owned()).into()
+}
+
+pub(crate) fn syntax_error(msg: &str) -> JsError {
+    JsNativeError::syntax().with_message(msg.to_owned()).into()
+}
+
+/// Defines a non-enumerable method.
+pub(crate) fn define_fn(
+    ctx: &mut Context,
+    obj: &JsObject,
+    name: &str,
+    length: usize,
+    f: NativeFunction,
+) {
+    let realm = ctx.realm().clone();
+    let func = FunctionObjectBuilder::new(&realm, f)
+        .name(JsString::from(name))
+        .length(length)
+        .build();
+    obj.define_property_or_throw(
+        JsString::from(name),
+        PropertyDescriptor::builder()
+            .value(func)
+            .writable(true)
+            .enumerable(false)
+            .configurable(true),
+        ctx,
+    )
+    .expect("define method on fresh object");
+}
+
+/// Defines an accessor property (read-only when `set` is `None`).
+pub(crate) fn define_accessor(
+    ctx: &mut Context,
+    obj: &JsObject,
+    name: &str,
+    get: NativeFunction,
+    set: Option<NativeFunction>,
+) {
+    let realm = ctx.realm().clone();
+    let g = FunctionObjectBuilder::new(&realm, get)
+        .name(JsString::from(format!("get {name}").as_str()))
+        .build();
+    let s: JsValue = match set {
+        Some(set) => FunctionObjectBuilder::new(&realm, set)
+            .name(JsString::from(format!("set {name}").as_str()))
+            .length(1)
+            .build()
+            .into(),
+        None => JsValue::undefined(),
+    };
+    obj.define_property_or_throw(
+        JsString::from(name),
+        PropertyDescriptor::builder()
+            .get(g)
+            .set(s)
+            .enumerable(true)
+            .configurable(true),
+        ctx,
+    )
+    .expect("define accessor on fresh object");
+}
+
+/// Defines a plain data property.
+pub(crate) fn define_value(ctx: &mut Context, obj: &JsObject, name: &str, value: JsValue) {
+    obj.define_property_or_throw(
+        JsString::from(name),
+        PropertyDescriptor::builder()
+            .value(value)
+            .writable(true)
+            .enumerable(true)
+            .configurable(true),
+        ctx,
+    )
+    .expect("define value on fresh object");
+}
+
+/// Defines a hidden, read-only property under an internal symbol.
+pub(crate) fn define_hidden(ctx: &mut Context, obj: &JsObject, key: JsSymbol, value: JsValue) {
+    obj.define_property_or_throw(
+        key,
+        PropertyDescriptor::builder()
+            .value(value)
+            .writable(false)
+            .enumerable(false)
+            .configurable(false),
+        ctx,
+    )
+    .expect("define hidden on fresh object");
+}
+
+/// Plain object with the given prototype.
+pub(crate) fn object_with_proto(ctx: &mut Context, proto: &JsObject) -> JsObject {
+    let obj = JsObject::with_object_proto(ctx.intrinsics());
+    obj.set_prototype(Some(proto.clone()));
+    obj
+}
+
+/// JS wrapper for a node; the same object is returned for the same node.
+pub(crate) fn wrap(ctx: &mut Context, id: NodeId) -> JsValue {
+    let h = host(ctx);
+    if let Some(o) = h.borrow().wrappers.get(&id) {
+        return o.clone().into();
+    }
+    let (proto, key) = {
+        let h = h.borrow();
+        let p = h.protos.as_ref().expect("protos initialized");
+        let proto = if id == NodeId::ROOT {
+            p.document.clone()
+        } else {
+            p.node.clone()
+        };
+        (proto, h.node_key.clone())
+    };
+    let obj = object_with_proto(ctx, &proto);
+    define_hidden(ctx, &obj, key, JsValue::from(id.raw()));
+    h.borrow_mut().wrappers.insert(id, obj.clone());
+    obj.into()
+}
+
+pub(crate) fn wrap_opt(ctx: &mut Context, id: Option<NodeId>) -> JsValue {
+    id.map_or(JsValue::null(), |id| wrap(ctx, id))
+}
+
+/// Node behind a wrapper (or a style/classList object bound to one).
+pub(crate) fn node_of(ctx: &mut Context, v: &JsValue) -> Option<NodeId> {
+    let obj = v.as_object()?;
+    let key = host(ctx).borrow().node_key.clone();
+    let raw = obj.get(key, ctx).ok()?.as_number()?;
+    with_doc(ctx, |d| d.node_id(raw as u32))
+}
+
+pub(crate) fn this_node(ctx: &mut Context, this: &JsValue) -> JsResult<NodeId> {
+    node_of(ctx, this).ok_or_else(|| type_error("Illegal invocation"))
+}
+
+/// Calls a callable value, reporting (not propagating) exceptions.
+pub(crate) fn call_reporting(ctx: &mut Context, f: &JsValue, this: &JsValue, args: &[JsValue]) {
+    if let Some(func) = f.as_callable()
+        && let Err(e) = func.call(this, args, ctx)
+    {
+        report(ctx, &e);
+    }
+}
+
+/// Resolves `href` against the document URL.
+pub(crate) fn resolve_url(ctx: &Context, href: &str) -> Option<Url> {
+    host(ctx).borrow().location.join(href.trim()).ok()
+}

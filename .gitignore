@@ -1,0 +1,5 @@
+target/
+*.pdb
+*.png.tmp
+.vscode/
+.idea/

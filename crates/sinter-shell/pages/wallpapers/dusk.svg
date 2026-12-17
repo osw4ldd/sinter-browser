@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="900" viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice">
+<defs>
+<linearGradient id="a" x1="30%" y1="0%" x2="70%" y2="100%"><stop offset="0%" stop-color="#0F1228"/><stop offset="38%" stop-color="#1D1F45"/><stop offset="74%" stop-color="#352757"/><stop offset="100%" stop-color="#4C336A"/></linearGradient>
+<radialGradient id="b" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#DCD9F7" stop-opacity="0.28"/><stop offset="40%" stop-color="#9C8DD0" stop-opacity="0.12"/><stop offset="100%" stop-color="#352757" stop-opacity="0"/></radialGradient>
+<radialGradient id="c" cx="38%" cy="35%" r="65%"><stop offset="0%" stop-color="#F7F6FC"/><stop offset="55%" stop-color="#E1DEF2"/><stop offset="100%" stop-color="#BFBBE0"/></radialGradient>
+<radialGradient id="d" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#744E8E" stop-opacity="0.34"/><stop offset="100%" stop-color="#2C204A" stop-opacity="0"/></radialGradient>
+<linearGradient id="e" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#503A73"/><stop offset="55%" stop-color="#3A295C"/><stop offset="100%" stop-color="#2B1F4A"/></linearGradient>
+<linearGradient id="f" x1="100%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#422E63"/><stop offset="55%" stop-color="#2D1F4E"/><stop offset="100%" stop-color="#1F173E"/></linearGradient>
+<linearGradient id="g" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#312454"/><stop offset="55%" stop-color="#201840"/><stop offset="100%" stop-color="#151030"/></linearGradient>
+<linearGradient id="h" x1="100%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#241A42"/><stop offset="60%" stop-color="#16102F"/><stop offset="100%" stop-color="#0F0B22"/></linearGradient>
+<linearGradient id="i" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#191233"/><stop offset="100%" stop-color="#0C091C"/></linearGradient>
+</defs>
+<rect width="1440" height="900" fill="url(#a)"/>
+<ellipse cx="820" cy="540" rx="640" ry="260" fill="url(#d)"/>
+<circle cx="430" cy="245" r="300" fill="url(#b)"/>
+<circle cx="430" cy="245" r="125" fill="url(#b)" fill-opacity="0.65"/>
+<circle cx="430" cy="245" r="62" fill="url(#c)"/>
+<path d="M0 490 C250 445 480 480 740 525 C1000 570 1210 475 1440 465 L1440 900 L0 900 Z" fill="url(#e)"/>
+<path d="M0 590 C270 610 550 580 860 525 C1110 480 1290 505 1440 555 L1440 900 L0 900 Z" fill="url(#f)"/>
+<path d="M0 635 C230 585 460 595 720 670 C970 742 1210 725 1440 665 L1440 900 L0 900 Z" fill="url(#g)"/>
+<path d="M0 770 C310 785 600 755 910 695 C1150 648 1310 665 1440 705 L1440 900 L0 900 Z" fill="url(#h)"/>
+<path d="M0 765 C250 735 500 775 790 845 C1010 898 1240 885 1440 850 L1440 900 L0 900 Z" fill="url(#i)"/>
+</svg>

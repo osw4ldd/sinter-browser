@@ -1,0 +1,21 @@
+[package]
+name = "sinter-render"
+description = "Display list generation for the sinter engine (WebCore/platform/graphics, paint)."
+version.workspace = true
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+sinter-dom.workspace = true
+sinter-style.workspace = true
+sinter-layout.workspace = true
+sinter-image.workspace = true
+url = "2"
+# Web fonts: WOFF2 (Brotli + table transforms) and WOFF 1 (zlib) to sfnt.
+woff2 = { package = "woff2-patched", version = "0.4" }
+flate2 = "1"
+
+[lints]
+workspace = true

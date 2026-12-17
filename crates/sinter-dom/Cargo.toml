@@ -1,0 +1,15 @@
+[package]
+name = "sinter-dom"
+description = "Arena-backed DOM tree and HTML parsing for the sinter engine (WebCore/dom + WebCore/html/parser)."
+version.workspace = true
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+html5ever.workspace = true
+markup5ever_rcdom.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,51 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/osw4ldd/sinter-browser"
+
+[workspace.dependencies]
+taffy = { version = "0.17", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout", "content_size"] }
+sinter-net = { path = "crates/sinter-net" }
+sinter-dom = { path = "crates/sinter-dom" }
+sinter-style = { path = "crates/sinter-style" }
+sinter-layout = { path = "crates/sinter-layout" }
+sinter-render = { path = "crates/sinter-render" }
+sinter-js = { path = "crates/sinter-js" }
+sinter-image = { path = "crates/sinter-image" }
+
+html5ever = "0.40"
+markup5ever_rcdom = "0.40.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "charset"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+thiserror = "2"
+
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+all = { level = "warn", priority = -1 }
+
+[profile.dev]
+# Full debug info for boa_engine and friends made PDBs huge (GBs under target/);
+# line tables keep backtraces readable at a fraction of the size.
+debug = "line-tables-only"
+# Incremental caches grew by gigabytes per session and filled the disk;
+# full rebuilds of the workspace crates are fast enough without them.
+incremental = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

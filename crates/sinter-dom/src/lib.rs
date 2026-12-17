@@ -1,0 +1,631 @@
+//! Arena-backed DOM for sinter.
+//!
+//! WebKit counterpart: `Source/WebCore/dom` (Node, Element, Text, Document) and
+//! `Source/WebCore/html/parser` (HTMLDocumentParser, HTMLTreeBuilder).
+//!
+//! Nodes live in a single `Vec` and refer to each other by [`NodeId`], which keeps
+//! the tree cache-friendly, avoids `Rc<RefCell<_>>` graphs and makes the tree
+//! trivially `Send` for parallel style resolution later on.
+//!
+//! Parsing is delegated to `html5ever` (spec-compliant HTML5 tokenizer + tree
+//! builder). The current milestone converts html5ever's reference DOM into the
+//! arena; a direct `TreeSink` implementation is tracked as an optimization.
+//!
+//! Scripts mutate the tree through the methods below. Removed nodes stay in the
+//! arena (detached, `parent == None`) so ids held by script wrappers remain valid;
+//! every mutation bumps [`Document::generation`] so callers know to restyle.
+#![forbid(unsafe_code)]
+
+use html5ever::tendril::TendrilSink;
+use markup5ever_rcdom::{Handle, NodeData as RcNodeData, RcDom};
+
+/// Index of a node inside a [`Document`] arena.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NodeId(u32);
+
+impl NodeId {
+    /// The document root is always the first node.
+    pub const ROOT: NodeId = NodeId(0);
+
+    fn index(self) -> usize {
+        self.0 as usize
+    }
+
+    /// Raw index, for embedders that store ids outside Rust (script wrappers).
+    pub fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+/// An attribute on an element (namespace is dropped for now).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attribute {
+    pub name: String,
+    pub value: String,
+}
+
+/// Node payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodeKind {
+    Document,
+    Doctype {
+        name: String,
+    },
+    Element {
+        local_name: String,
+        attrs: Vec<Attribute>,
+    },
+    Text(String),
+    Comment(String),
+}
+
+/// A DOM node.
+#[derive(Debug, Clone)]
+pub struct Node {
+    pub kind: NodeKind,
+    pub parent: Option<NodeId>,
+    pub children: Vec<NodeId>,
+}
+
+/// A parsed HTML document.
+#[derive(Debug, Clone, Default)]
+pub struct Document {
+    nodes: Vec<Node>,
+    generation: u64,
+}
+
+/// Elements without content or end tag (HTML §13.1.2).
+const VOID: &[&str] = &[
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track",
+    "wbr",
+];
+
+/// Elements whose text children are serialized without escaping.
+const RAW_TEXT: &[&str] = &[
+    "style",
+    "script",
+    "xmp",
+    "iframe",
+    "noembed",
+    "noframes",
+    "plaintext",
+];
+
+/// Error for a tree mutation that would make the tree invalid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MutationError {
+    /// The node would become its own ancestor, or the parent cannot have children.
+    Hierarchy,
+    /// The reference node is not a child of the parent.
+    NotFound,
+}
+
+impl Document {
+    /// Parses an HTML string using the HTML5 parsing algorithm.
+    pub fn parse_html(source: &str) -> Self {
+        let rc = html5ever::parse_document(RcDom::default(), Default::default()).one(source);
+        let mut doc = Document::default();
+        doc.import(&rc.document, None);
+        doc
+    }
+
+    fn push(&mut self, kind: NodeKind) -> NodeId {
+        let id = NodeId(u32::try_from(self.nodes.len()).expect("DOM exceeds u32::MAX nodes"));
+        self.nodes.push(Node {
+            kind,
+            parent: None,
+            children: Vec::new(),
+        });
+        id
+    }
+
+    fn import(&mut self, handle: &Handle, parent: Option<NodeId>) {
+        let kind = match &handle.data {
+            RcNodeData::Document => NodeKind::Document,
+            RcNodeData::Doctype { name, .. } => NodeKind::Doctype {
+                name: name.to_string(),
+            },
+            RcNodeData::Text { contents } => NodeKind::Text(contents.borrow().to_string()),
+            RcNodeData::Comment { contents } => NodeKind::Comment(contents.to_string()),
+            RcNodeData::Element { name, attrs, .. } => NodeKind::Element {
+                local_name: name.local.to_string(),
+                attrs: attrs
+                    .borrow()
+                    .iter()
+                    .map(|a| Attribute {
+                        name: a.name.local.to_string(),
+                        value: a.value.to_string(),
+                    })
+                    .collect(),
+            },
+            RcNodeData::ProcessingInstruction { .. } => return,
+        };
+        let id = self.push(kind);
+        if let Some(p) = parent {
+            self.nodes[id.index()].parent = Some(p);
+            self.nodes[p.index()].children.push(id);
+        }
+        for child in handle.children.borrow().iter() {
+            self.import(child, Some(id));
+        }
+    }
+
+    /// Id for a raw index produced by [`NodeId::raw`], if it names a node of this document.
+    pub fn node_id(&self, raw: u32) -> Option<NodeId> {
+        ((raw as usize) < self.nodes.len()).then_some(NodeId(raw))
+    }
+
+    /// Returns the node with the given id.
+    pub fn node(&self, id: NodeId) -> &Node {
+        &self.nodes[id.index()]
+    }
+
+    /// Number of nodes in the arena.
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Whether the document has no nodes (never true for a parsed document).
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// Local name of an element node, `None` for other kinds.
+    pub fn local_name(&self, id: NodeId) -> Option<&str> {
+        match &self.node(id).kind {
+            NodeKind::Element { local_name, .. } => Some(local_name),
+            _ => None,
+        }
+    }
+
+    /// Concatenated text of all descendant text nodes.
+    pub fn text_content(&self, id: NodeId) -> String {
+        let mut out = String::new();
+        self.collect_text(id, &mut out);
+        out
+    }
+
+    fn collect_text(&self, id: NodeId, out: &mut String) {
+        match &self.node(id).kind {
+            NodeKind::Text(t) => out.push_str(t),
+            _ => self
+                .node(id)
+                .children
+                .iter()
+                .for_each(|&c| self.collect_text(c, out)),
+        }
+    }
+
+    /// Value of attribute `name` on element `id`.
+    pub fn attr(&self, id: NodeId, name: &str) -> Option<&str> {
+        match &self.node(id).kind {
+            NodeKind::Element { attrs, .. } => attrs
+                .iter()
+                .find(|a| a.name == name)
+                .map(|a| a.value.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Whether `id` is an element.
+    pub fn is_element(&self, id: NodeId) -> bool {
+        matches!(self.node(id).kind, NodeKind::Element { .. })
+    }
+
+    /// Parent, if it is an element (the document node is excluded).
+    pub fn parent_element(&self, id: NodeId) -> Option<NodeId> {
+        self.node(id).parent.filter(|&p| self.is_element(p))
+    }
+
+    /// Element siblings before `id`, nearest first.
+    pub fn preceding_element_siblings(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        let siblings: &[NodeId] = match self.node(id).parent {
+            Some(p) => &self.node(p).children,
+            None => &[],
+        };
+        let pos = siblings.iter().position(|&s| s == id).unwrap_or(0);
+        siblings[..pos]
+            .iter()
+            .rev()
+            .copied()
+            .filter(|&s| self.is_element(s))
+    }
+
+    /// Element siblings after `id`, nearest first.
+    pub fn following_element_siblings(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        let siblings: &[NodeId] = match self.node(id).parent {
+            Some(p) => &self.node(p).children,
+            None => &[],
+        };
+        let pos = siblings
+            .iter()
+            .position(|&s| s == id)
+            .map_or(siblings.len(), |p| p + 1);
+        siblings[pos..]
+            .iter()
+            .copied()
+            .filter(|&s| self.is_element(s))
+    }
+
+    /// All element ids in document (tree) order.
+    pub fn elements(&self) -> impl Iterator<Item = NodeId> + '_ {
+        let mut stack = vec![NodeId::ROOT];
+        std::iter::from_fn(move || {
+            while let Some(id) = stack.pop() {
+                stack.extend(self.node(id).children.iter().rev());
+                if self.is_element(id) {
+                    return Some(id);
+                }
+            }
+            None
+        })
+    }
+
+    /// First connected element with `local_name`, in tree order.
+    pub fn find_element(&self, local_name: &str) -> Option<NodeId> {
+        self.elements()
+            .find(|&id| self.local_name(id) == Some(local_name))
+    }
+
+    /// Elements under `root` (excluded) in tree order.
+    pub fn descendant_elements(&self, root: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        let mut stack: Vec<NodeId> = self.node(root).children.iter().rev().copied().collect();
+        std::iter::from_fn(move || {
+            while let Some(id) = stack.pop() {
+                stack.extend(self.node(id).children.iter().rev());
+                if self.is_element(id) {
+                    return Some(id);
+                }
+            }
+            None
+        })
+    }
+
+    /// Whether `id` is `ancestor` or one of its descendants.
+    pub fn is_inclusive_descendant(&self, mut id: NodeId, ancestor: NodeId) -> bool {
+        loop {
+            if id == ancestor {
+                return true;
+            }
+            match self.node(id).parent {
+                Some(p) => id = p,
+                None => return false,
+            }
+        }
+    }
+
+    /// Whether the node is in the document tree (not detached).
+    pub fn is_connected(&self, id: NodeId) -> bool {
+        self.is_inclusive_descendant(id, NodeId::ROOT)
+    }
+
+    /// Sibling after `id`.
+    pub fn next_sibling(&self, id: NodeId) -> Option<NodeId> {
+        let p = self.node(id).parent?;
+        let sib = &self.node(p).children;
+        let i = sib.iter().position(|&s| s == id)?;
+        sib.get(i + 1).copied()
+    }
+
+    /// Sibling before `id`.
+    pub fn previous_sibling(&self, id: NodeId) -> Option<NodeId> {
+        let p = self.node(id).parent?;
+        let sib = &self.node(p).children;
+        let i = sib.iter().position(|&s| s == id)?;
+        i.checked_sub(1).map(|i| sib[i])
+    }
+
+    /// Element with `id` attribute equal to `value`, first in tree order.
+    pub fn element_by_id(&self, value: &str) -> Option<NodeId> {
+        self.elements().find(|&e| self.attr(e, "id") == Some(value))
+    }
+
+    // -----------------------------------------------------------------------
+    // Mutation
+    // -----------------------------------------------------------------------
+
+    /// Counter bumped by every mutation.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn touch(&mut self) {
+        self.generation += 1;
+    }
+
+    /// New detached element (`local_name` is lowercased, as in HTML documents).
+    pub fn create_element(&mut self, local_name: &str) -> NodeId {
+        self.push(NodeKind::Element {
+            local_name: local_name.to_ascii_lowercase(),
+            attrs: Vec::new(),
+        })
+    }
+
+    /// New detached text node.
+    pub fn create_text(&mut self, data: &str) -> NodeId {
+        self.push(NodeKind::Text(data.to_owned()))
+    }
+
+    /// New detached comment node.
+    pub fn create_comment(&mut self, data: &str) -> NodeId {
+        self.push(NodeKind::Comment(data.to_owned()))
+    }
+
+    /// Removes `id` from its parent (no-op when detached).
+    pub fn detach(&mut self, id: NodeId) {
+        if let Some(p) = self.nodes[id.index()].parent.take() {
+            self.nodes[p.index()].children.retain(|&c| c != id);
+            self.touch();
+        }
+    }
+
+    /// Inserts `child` into `parent` before `reference` (append when `None`),
+    /// moving it from its old position (DOM §4.2.3 pre-insertion validity, simplified).
+    pub fn insert_before(
+        &mut self,
+        parent: NodeId,
+        child: NodeId,
+        reference: Option<NodeId>,
+    ) -> Result<(), MutationError> {
+        if !matches!(
+            self.node(parent).kind,
+            NodeKind::Element { .. } | NodeKind::Document
+        ) || self.is_inclusive_descendant(parent, child)
+        {
+            return Err(MutationError::Hierarchy);
+        }
+        if let Some(r) = reference
+            && self.node(r).parent != Some(parent)
+        {
+            return Err(MutationError::NotFound);
+        }
+        if reference == Some(child) {
+            return Ok(());
+        }
+        self.detach(child);
+        let siblings = &mut self.nodes[parent.index()].children;
+        let at = reference
+            .and_then(|r| siblings.iter().position(|&s| s == r))
+            .unwrap_or(siblings.len());
+        siblings.insert(at, child);
+        self.nodes[child.index()].parent = Some(parent);
+        self.touch();
+        Ok(())
+    }
+
+    /// Appends `child` as the last child of `parent`.
+    pub fn append_child(&mut self, parent: NodeId, child: NodeId) -> Result<(), MutationError> {
+        self.insert_before(parent, child, None)
+    }
+
+    /// Sets (or adds) an attribute; names are lowercased.
+    pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
+        let name = name.to_ascii_lowercase();
+        if let NodeKind::Element { attrs, .. } = &mut self.nodes[id.index()].kind {
+            match attrs.iter_mut().find(|a| a.name == name) {
+                Some(a) if a.value == value => return,
+                Some(a) => a.value = value.to_owned(),
+                None => attrs.push(Attribute {
+                    name,
+                    value: value.to_owned(),
+                }),
+            }
+            self.touch();
+        }
+    }
+
+    /// Removes an attribute if present.
+    pub fn remove_attr(&mut self, id: NodeId, name: &str) {
+        let name = name.to_ascii_lowercase();
+        if let NodeKind::Element { attrs, .. } = &mut self.nodes[id.index()].kind {
+            let before = attrs.len();
+            attrs.retain(|a| a.name != name);
+            if attrs.len() != before {
+                self.touch();
+            }
+        }
+    }
+
+    /// `textContent` setter: text/comment data, or replaces all children with one text node.
+    pub fn set_text_content(&mut self, id: NodeId, text: &str) {
+        match &mut self.nodes[id.index()].kind {
+            NodeKind::Text(t) | NodeKind::Comment(t) => {
+                *t = text.to_owned();
+                self.touch();
+            }
+            NodeKind::Element { .. } | NodeKind::Document => {
+                self.remove_children(id);
+                if !text.is_empty() {
+                    let t = self.create_text(text);
+                    let _ = self.append_child(id, t);
+                }
+                self.touch();
+            }
+            NodeKind::Doctype { .. } => {}
+        }
+    }
+
+    fn remove_children(&mut self, id: NodeId) {
+        for c in std::mem::take(&mut self.nodes[id.index()].children) {
+            self.nodes[c.index()].parent = None;
+        }
+    }
+
+    /// `innerHTML` setter: parses `html` as a fragment in the context of element `id`.
+    pub fn set_inner_html(&mut self, id: NodeId, html: &str) {
+        let Some(context) = self.local_name(id).map(str::to_owned) else {
+            return;
+        };
+        let name = html5ever::QualName::new(
+            None,
+            html5ever::ns!(html),
+            html5ever::LocalName::from(context.as_str()),
+        );
+        let rc =
+            html5ever::parse_fragment(RcDom::default(), Default::default(), name, Vec::new(), true)
+                .one(html);
+        self.remove_children(id);
+        // The fragment parser wraps the result in a synthetic <html> element.
+        let root = rc.document.children.borrow().first().cloned();
+        if let Some(root) = root {
+            for child in root.children.borrow().iter() {
+                self.import(child, Some(id));
+            }
+        }
+        self.touch();
+    }
+
+    /// `innerHTML` getter (HTML fragment serialization, §13.3).
+    pub fn inner_html(&self, id: NodeId) -> String {
+        let mut out = String::new();
+        let raw = self.local_name(id).is_some_and(|n| RAW_TEXT.contains(&n));
+        for &c in &self.node(id).children {
+            self.serialize(c, raw, &mut out);
+        }
+        out
+    }
+
+    /// `outerHTML` getter.
+    pub fn outer_html(&self, id: NodeId) -> String {
+        let mut out = String::new();
+        self.serialize(id, false, &mut out);
+        out
+    }
+
+    fn serialize(&self, id: NodeId, raw_parent: bool, out: &mut String) {
+        match &self.node(id).kind {
+            NodeKind::Text(t) if raw_parent => out.push_str(t),
+            NodeKind::Text(t) => escape(t, false, out),
+            NodeKind::Comment(c) => {
+                out.push_str("<!--");
+                out.push_str(c);
+                out.push_str("-->");
+            }
+            NodeKind::Doctype { name } => {
+                out.push_str("<!DOCTYPE ");
+                out.push_str(name);
+                out.push('>');
+            }
+            NodeKind::Document => {
+                for &c in &self.node(id).children {
+                    self.serialize(c, false, out);
+                }
+            }
+            NodeKind::Element { local_name, attrs } => {
+                out.push('<');
+                out.push_str(local_name);
+                for a in attrs {
+                    out.push(' ');
+                    out.push_str(&a.name);
+                    out.push_str("=\"");
+                    escape(&a.value, true, out);
+                    out.push('"');
+                }
+                out.push('>');
+                if VOID.contains(&local_name.as_str()) {
+                    return;
+                }
+                out.push_str(&self.inner_html(id));
+                out.push_str("</");
+                out.push_str(local_name);
+                out.push('>');
+            }
+        }
+    }
+
+    /// Deep or shallow copy of `id` as a new detached subtree.
+    pub fn clone_node(&mut self, id: NodeId, deep: bool) -> NodeId {
+        let copy = self.push(self.node(id).kind.clone());
+        if deep {
+            for c in self.node(id).children.clone() {
+                let cc = self.clone_node(c, true);
+                self.nodes[cc.index()].parent = Some(copy);
+                self.nodes[copy.index()].children.push(cc);
+            }
+        }
+        copy
+    }
+}
+
+fn escape(s: &str, attr: bool, out: &mut String) {
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '\u{a0}' => out.push_str("&nbsp;"),
+            '"' if attr => out.push_str("&quot;"),
+            '<' if !attr => out.push_str("&lt;"),
+            '>' if !attr => out.push_str("&gt;"),
+            c => out.push(c),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_fragment_into_full_document() {
+        let doc = Document::parse_html("<h1>Hello, sinter!</h1>");
+        // The HTML5 tree builder synthesizes html/head/body.
+        for tag in ["html", "head", "body", "h1"] {
+            assert!(doc.find_element(tag).is_some(), "missing <{tag}>");
+        }
+        let h1 = doc.find_element("h1").unwrap();
+        assert_eq!(doc.text_content(h1), "Hello, sinter!");
+        let body = doc.find_element("body").unwrap();
+        assert_eq!(doc.node(h1).parent, Some(body));
+    }
+
+    #[test]
+    fn mutations_and_serialization() {
+        let mut doc = Document::parse_html("<body><p id=a>one</p><p id=b>two</p></body>");
+        let body = doc.find_element("body").unwrap();
+        let (a, b) = (
+            doc.element_by_id("a").unwrap(),
+            doc.element_by_id("b").unwrap(),
+        );
+        let g = doc.generation();
+
+        let div = doc.create_element("DIV");
+        doc.set_attr(div, "Class", "x\"y");
+        doc.insert_before(body, div, Some(b)).unwrap();
+        assert!(doc.generation() > g);
+        assert_eq!(doc.next_sibling(a), Some(div));
+        assert_eq!(doc.previous_sibling(b), Some(div));
+        assert_eq!(doc.append_child(div, body), Err(MutationError::Hierarchy));
+        assert_eq!(
+            doc.insert_before(div, a, Some(b)),
+            Err(MutationError::NotFound)
+        );
+
+        doc.set_inner_html(div, "<b>bold</b> &amp; <br>tail");
+        assert_eq!(
+            doc.outer_html(div),
+            "<div class=\"x&quot;y\"><b>bold</b> &amp; <br>tail</div>"
+        );
+        doc.append_child(div, a).unwrap(); // moves <p id=a>
+        assert_eq!(doc.node(body).children.first(), Some(&div));
+        doc.set_text_content(div, "plain <text>");
+        assert_eq!(doc.inner_html(div), "plain &lt;text&gt;");
+        assert!(!doc.is_connected(a), "replaced children are detached");
+        assert_eq!(doc.element_by_id("a"), None);
+
+        let copy = doc.clone_node(b, true);
+        assert_eq!(doc.text_content(copy), "two");
+        assert!(doc.node(copy).parent.is_none());
+        doc.detach(b);
+        assert_eq!(doc.descendant_elements(body).count(), 1);
+    }
+
+    #[test]
+    fn keeps_attributes() {
+        let doc = Document::parse_html(r#"<a href="https://example.com" id=x>x</a>"#);
+        let a = doc.find_element("a").unwrap();
+        let NodeKind::Element { attrs, .. } = &doc.node(a).kind else {
+            panic!()
+        };
+        assert_eq!(attrs.len(), 2);
+        assert_eq!(attrs[0].value, "https://example.com");
+    }
+}

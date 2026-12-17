@@ -1,0 +1,255 @@
+# Sinter
+
+**A lightweight web browser written in Rust: its own engine, a privacy-focused network layer
+and a native Windows 11 shell.**
+
+> [!WARNING]
+> **Sinter is in early development (pre-alpha).** There is no release yet and nothing is
+> ready for daily use. Many websites, in particular large web applications (video sites,
+> webmail, office suites, banking), do not work. The code is published so that people can
+> follow the work, try it from source and give feedback. Expect breaking changes, missing
+> features and bugs.
+
+![Sinter start page](design/screenshots/m5g-start-page-dunes.png)
+
+## Contents
+
+- [Why Sinter](#why-sinter)
+- [Status](#status)
+- [What works today](#what-works-today)
+- [What does not work yet](#what-does-not-work-yet)
+- [Roadmap](#roadmap)
+- [Building from source](#building-from-source)
+- [Using Sinter](#using-sinter)
+- [Architecture](#architecture)
+- [Privacy and responsible use](#privacy-and-responsible-use)
+- [Contributing](#contributing)
+- [License](#license)
+- [Trademarks](#trademarks)
+
+## Why Sinter
+
+Most browsers today share one of three large engines. Sinter is an independent engine written
+from the web standards (WHATWG, W3C, IETF) in Rust, with three goals:
+
+1. **Light on the system.** A single-process design, a small memory footprint and no
+   background services, so that reading the web does not slow the computer down. Memory use
+   will be measured against mainstream browsers on every milestone.
+2. **Private by default.** Encrypted DNS, Encrypted Client Hello, no telemetry, no account,
+   search engines that work without tracking.
+3. **Safe code.** Rust everywhere; the engine crates forbid `unsafe`, and the few `unsafe`
+   blocks in the Windows shell (Win32/COM calls) each carry a `// SAFETY:` explanation.
+
+Sinter does not aim to replace mainstream browsers for every site soon. The first target is
+the reading web: articles, news, Wikipedia, documentation, forums and search.
+
+## Status
+
+| Area | State |
+|---|---|
+| Platform | Windows 10/11 x64 only (the engine crates are platform-neutral; other shells may follow) |
+| Releases | None yet; build from source |
+| Daily use | Not recommended yet |
+| Tests | 136 unit tests; `cargo clippy` and `cargo deny` clean |
+
+Progress is tracked milestone by milestone in [docs/architecture.md](docs/architecture.md),
+with screenshots in [design/screenshots](design/screenshots).
+
+## What works today
+
+**Network**
+- Encrypted DNS only (DNS over HTTPS / TLS), HTTPS only (plain `http:` is upgraded).
+- HTTP/1.1 and HTTP/2, Encrypted Client Hello, cookies and an HTTP cache (in memory).
+- Automatic fallback routes when a connection looks blocked (TLS ClientHello fragmentation,
+  optional user-configured SOCKS5/HTTP proxy), and a shield popover that shows how each page
+  was reached.
+
+**Rendering**
+- HTML parsing with html5ever; CSS cascade with most selectors (`:is`, `:where`, `:has`,
+  `:not`, `:nth-*`, attribute selectors, `::before`/`::after`).
+- Block and inline layout, floats, `position` (including `fixed` and `sticky`), flexbox and
+  grid (via taffy), tables, `overflow` clipping and scroll containers, `z-index`.
+- Media queries, web fonts (`@font-face` with WOFF2/WOFF/TTF/OTF) and installed fonts,
+  backgrounds (colors, images, linear gradients), rounded corners.
+- Images: PNG, JPEG, GIF, WebP and SVG.
+
+**Scripting** (boa, a JavaScript engine written in Rust)
+- DOM reading and mutation, events, timers, `requestAnimationFrame`, `localStorage`,
+  same-origin `fetch()` and `XMLHttpRequest`.
+- Layout geometry (`getBoundingClientRect`, `offset*`, scrolling APIs), `matchMedia`.
+
+**Browser**
+- Tabs, history, smooth scrolling, zoom remembered per site, find on page (Ctrl+F),
+  text selection and copy.
+- Form controls: typing, checkboxes, radio buttons, selects, GET submission, with
+  `input`/`change`/`submit` events for scripts.
+- A customizable start page: favorites, privacy report, six built-in wallpapers (or a random
+  one each time), and a choice of search engine (DuckDuckGo by default, plus Google, Bing,
+  Yandex, Brave Search, Startpage, Ecosia, Mojeek and Wikipedia).
+- Light and dark mode following Windows, Mica window material.
+
+## What does not work yet
+
+Being honest about the gaps matters more than a long feature list:
+
+- **Modern web applications.** ES modules, many browser APIs that frameworks rely on
+  (`MutationObserver`, `IntersectionObserver`, `history.pushState`, Web Workers, IndexedDB,
+  WebSocket, Canvas, WebGL) and cross-origin requests (CORS) are missing, so sites built on
+  large JavaScript frameworks usually fail or show an empty page.
+- **Speed of heavy scripts.** boa is an interpreter without a JIT; script-heavy pages are slow.
+- **Video and audio** are not supported. Protected streaming (DRM) is not planned.
+- **POST forms and logins.** Forms are submitted with GET only; cookies and cache are not
+  saved to disk yet, so you are signed out when Sinter closes.
+- **Some search engines.** Google and Yandex result pages need more JavaScript than Sinter
+  runs today, and some sites show bot checks; they are marked "may need JavaScript".
+- **CSS gaps.** `:hover`/`:focus` states, transforms, transitions and animations, shadows,
+  filters, `opacity`, multiple backgrounds and more.
+- **Accessibility.** No screen reader (UI Automation) support yet.
+- **Extensions, sync, password manager, downloads manager:** not available.
+
+The full list of known gaps is kept in [docs/architecture.md](docs/architecture.md#known-gaps-after-m5).
+
+## Roadmap
+
+Done (pre-alpha milestones): engine foundations (M1–M3), layout and images (M4), page
+fidelity, forms, selection and find, fixed/sticky/scrolling, web fonts, script APIs and the
+new start page (M5–M5g).
+
+Next, roughly in this order:
+
+1. **Network:** connection reuse, cookies and cache saved to disk, request bodies (POST forms,
+   `fetch`/XHR POST), so that logins work.
+2. **Interactivity:** `:hover`/`:focus` with incremental restyling.
+3. **Script compatibility:** ES modules, the browser APIs frameworks need most, CORS.
+4. **Memory benchmarks:** a published comparison with mainstream browsers on a fixed set of
+   sites, tracked per release.
+5. **Accessibility:** UI Automation provider (Narrator), high-contrast themes.
+6. **First preview release** for the reading web, with an "open in your default browser"
+   button for sites Sinter cannot show yet.
+
+## Building from source
+
+Requirements:
+
+- Windows 10 or 11, x64.
+- [Rust](https://rustup.rs/) 1.91 or newer (stable, MSVC toolchain).
+- Visual Studio Build Tools with the "Desktop development with C++" workload (for the MSVC
+  linker and Windows SDK).
+
+```powershell
+git clone https://github.com/osw4ldd/sinter-browser.git
+cd sinter-browser
+cargo run --release -p sinter-shell
+```
+
+A debug build (`cargo run -p sinter-shell`) builds faster but runs scripts much more slowly.
+
+Checks:
+
+```powershell
+cargo test --workspace
+cargo clippy --workspace --all-targets
+cargo deny check        # licenses and RustSec advisories (cargo install cargo-deny)
+```
+
+## Using Sinter
+
+```powershell
+sinter                                   # start page
+sinter https://en.wikipedia.org/         # open a page
+sinter C:\path\to\page.html              # open a local file
+```
+
+Network options:
+
+| Option | Effect |
+|---|---|
+| `--proxy socks5://host:port` / `--proxy http://host:port` | Last-resort route when direct attempts look blocked (also `SINTER_PROXY`) |
+| `--fragment auto\|always\|never` | Split the TLS ClientHello: only after a block (default), always, or never |
+| `--no-ech` | Do not use Encrypted Client Hello even when the site publishes a key |
+
+Click the shield in the address field to see how the current page was reached.
+Settings are kept in `%APPDATA%\Sinter\settings.txt` and can be changed at `sinter://settings`
+(Ctrl+,) or from the start page's Edit button.
+
+Shortcuts:
+
+| Keys | Action |
+|---|---|
+| Ctrl+L | Focus the address field (type an address or search words) |
+| Ctrl+T / Ctrl+W | New tab / close tab |
+| Ctrl+F | Find on page (Enter next, Shift+Enter previous, Esc closes) |
+| Ctrl+A / Ctrl+C | Select all page text / copy the selection |
+| Ctrl+plus / Ctrl+minus / Ctrl+0 | Zoom in / out / reset (also Ctrl+wheel and touchpad pinch) |
+| Ctrl+D | Add the page to the start page's favorites |
+| Ctrl+, | Settings |
+
+Headless rendering, for testing without a window:
+
+```powershell
+sinter --screenshot page.png --width 1200 [--js] [--find TEXT] [--scroll Y] https://example.com/
+```
+
+`--js` runs the page's scripts first (load events, same-origin requests and timers due in the
+first second); `--scroll` renders one 800 px tall viewport at that scroll position.
+
+## Architecture
+
+| Crate | Role |
+|---|---|
+| `sinter-net` | Encrypted DNS (DoH/DoT), HTTP/1.1 + HTTP/2, cookies, cache, ECH, fragmentation, proxies, block fallback |
+| `sinter-dom` | html5ever parsing into an arena DOM |
+| `sinter-style` | CSS parsing, selectors, cascade, computed values, media queries, `@font-face` |
+| `sinter-layout` | Block and inline formatting, floats, positioning, flexbox/grid via taffy |
+| `sinter-image` | PNG/JPEG/GIF/WebP decoding, SVG via resvg |
+| `sinter-render` | Display list, hit testing, text index, forms, web font unpacking |
+| `sinter-js` | JavaScript realm on boa_engine: DOM, events, timers, `fetch`, XHR, geometry, storage |
+| `sinter-shell` | Windows shell: Win32, Direct2D/DirectWrite, Mica, tabs, built-in pages |
+
+Pipeline: network → HTML parser → DOM → style → layout → display list → Direct2D.
+Design decisions and the milestone log are in [docs/architecture.md](docs/architecture.md);
+design notes in [design/handoff](design/handoff).
+
+Development is assisted by AI coding tools (Claude Code for architecture, code and review;
+Gemini for some self-contained drafts such as decoders, page templates and wallpapers, which
+are reviewed before they are merged). The design notes record which parts were drafted that way.
+
+## Privacy and responsible use
+
+Sinter sends no telemetry and has no accounts. Its network layer uses published, standard
+privacy technologies: encrypted DNS (RFC 8484, RFC 7858), Encrypted Client Hello, standard TLS
+record framing and ordinary SOCKS5/HTTP proxies that you configure yourself. It does not hide
+that you are using it, does not ship or recommend proxy servers, and does not defeat
+authentication or access controls of any site. Laws about network tools differ between
+countries; you are responsible for using Sinter in line with the laws and network policies
+that apply to you. The software is provided "as is", without warranty (see the licenses).
+
+## Contributing
+
+Sinter is at an early stage, so the most useful contributions right now are:
+
+- **Bug reports:** a page that renders wrong or fails to load, with the URL and a screenshot
+  (or a headless `--screenshot` of it).
+- **Small, focused pull requests** with tests.
+
+Ground rules: Rust only (build scripts included); `unsafe` only where unavoidable, with a
+`// SAFETY:` comment; `cargo test`, `cargo clippy` and `cargo deny check` must pass;
+documentation and code comments in English. Please open an issue before large changes.
+
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+Unless you state otherwise, any contribution you submit for inclusion is dual-licensed the
+same way, without additional terms.
+
+Third-party dependencies keep their own licenses; see
+[THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md). The user-agent stylesheet follows the
+WHATWG HTML Living Standard's rendering section, available under
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
+## Trademarks
+
+"Sinter" is the project's name, not a registered trademark. Safari, WebKit and Apple are
+trademarks of Apple Inc.; Rust and Cargo are trademarks of the Rust Foundation; Google, Bing,
+Yandex and other search engine names are trademarks of their owners. Sinter is not affiliated
+with or endorsed by any of them.

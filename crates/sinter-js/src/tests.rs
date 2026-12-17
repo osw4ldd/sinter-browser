@@ -1,0 +1,320 @@
+use super::*;
+
+fn realm(doc_html: &str) -> (Realm, Document) {
+    let doc = Document::parse_html(doc_html);
+    let realm = Realm::new(RealmOptions {
+        url: "https://example.test/dir/page.html".into(),
+        user_agent: "test".into(),
+        viewport: (800.0, 600.0),
+    });
+    (realm, doc)
+}
+
+fn ev(r: &mut Realm, d: &mut Document, src: &str) -> String {
+    r.eval(d, src).unwrap_or_else(|e| panic!("{src}: {e}"))
+}
+
+#[test]
+fn dom_reads_and_writes() {
+    let (mut r, mut d) =
+        realm("<title>T</title><ul id=list><li class='a b'>one</li><li>two</li></ul>");
+    assert_eq!(ev(&mut r, &mut d, "document.title"), "T");
+    assert_eq!(
+        ev(&mut r, &mut d, "document.querySelectorAll('li').length"),
+        "2"
+    );
+    assert_eq!(
+        ev(&mut r, &mut d, "document.querySelector('.b').textContent"),
+        "one"
+    );
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "document.getElementById('list') === document.querySelector('ul')"
+        ),
+        "true"
+    );
+    ev(
+        &mut r,
+        &mut d,
+        "const li = document.createElement('li'); li.textContent = 'three'; \
+         li.classList.add('new'); li.style.color = 'red'; \
+         document.getElementById('list').appendChild(li); document.title = 'New'",
+    );
+    let ul = d.element_by_id("list").unwrap();
+    assert_eq!(
+        d.inner_html(ul),
+        "<li class=\"a b\">one</li><li>two</li><li class=\"new\" style=\"color: red;\">three</li>"
+    );
+    assert_eq!(ev(&mut r, &mut d, "document.title"), "New");
+    ev(
+        &mut r,
+        &mut d,
+        "document.querySelector('li').remove(); document.getElementById('list').innerHTML += '<li>4</li>'",
+    );
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "[...document.querySelectorAll('li')].map(e => e.textContent).join()"
+        ),
+        "two,three,4"
+    );
+    assert_eq!(
+        ev(&mut r, &mut d, "document.body.firstElementChild.tagName"),
+        "UL"
+    );
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "document.querySelector('li') instanceof HTMLElement"
+        ),
+        "true"
+    );
+    assert!(r.eval(&mut d, "document.querySelector('[')").is_err());
+}
+
+#[test]
+fn events_bubble_and_prevent_default() {
+    let (mut r, mut d) =
+        realm("<div id=outer><a id=link href='next.html'><b id=inner>go</b></a></div>");
+    ev(
+        &mut r,
+        &mut d,
+        "window.log = []; const outer = document.getElementById('outer'), inner = document.getElementById('inner'); \
+         outer.addEventListener('click', e => log.push('capture:' + e.target.id), true); \
+         inner.addEventListener('click', () => log.push('inner')); \
+         outer.addEventListener('click', e => { log.push('bubble'); e.preventDefault(); });",
+    );
+    let inner = d.element_by_id("inner").unwrap();
+    assert!(!r.click(&mut d, inner), "default prevented");
+    assert_eq!(
+        ev(&mut r, &mut d, "log.join()"),
+        "capture:inner,inner,bubble"
+    );
+
+    // element.click() follows links unless prevented.
+    ev(&mut r, &mut d, "document.getElementById('link').click()");
+    assert_eq!(r.take_navigation(), None, "listener still prevents");
+    let (mut r, mut d) = realm(
+        "<a id=link href='next.html'>go</a><button onclick=\"document.title='clicked'\">b</button>",
+    );
+    ev(&mut r, &mut d, "document.getElementById('link').click()");
+    assert_eq!(
+        r.take_navigation().as_deref(),
+        Some("https://example.test/dir/next.html")
+    );
+    let button = d.find_element("button").unwrap();
+    assert!(r.click(&mut d, button));
+    assert_eq!(ev(&mut r, &mut d, "document.title"), "clicked");
+}
+
+#[test]
+fn timers_microtasks_and_load_events() {
+    let (mut r, mut d) = realm("<p id=p>0</p>");
+    r.run_script(
+        &mut d,
+        "const p = document.getElementById('p'); let n = 0; const id = setInterval(() => { p.textContent = ++n; if (n == 3) clearInterval(id); }, 0); \
+         Promise.resolve().then(() => window.micro = 'micro'); \
+         document.addEventListener('DOMContentLoaded', () => window.dcl = document.readyState); \
+         window.onload = () => window.loaded = document.readyState;",
+    );
+    assert_eq!(ev(&mut r, &mut d, "window.micro"), "micro");
+    r.document_loaded(&mut d);
+    assert_eq!(
+        ev(&mut r, &mut d, "dcl + '/' + loaded"),
+        "interactive/complete"
+    );
+    for _ in 0..5 {
+        let due = r.next_timer();
+        if let Some(due) = due {
+            r.run_timers(&mut d, due);
+        }
+    }
+    assert_eq!(d.text_content(d.element_by_id("p").unwrap()), "3");
+    assert_eq!(r.next_timer(), None);
+}
+
+#[test]
+fn location_storage_and_console() {
+    let (mut r, mut d) = realm("");
+    assert_eq!(
+        ev(&mut r, &mut d, "location.hostname + location.pathname"),
+        "example.test/dir/page.html"
+    );
+    ev(
+        &mut r,
+        &mut d,
+        "localStorage.setItem('k', 1); console.log('v=', localStorage.getItem('k'), {a: 1})",
+    );
+    assert_eq!(r.take_console(), vec!["v= 1 {\"a\":1}"]);
+    ev(&mut r, &mut d, "location.href = '/other?x=1'");
+    assert_eq!(
+        r.take_navigation().as_deref(),
+        Some("https://example.test/other?x=1")
+    );
+    r.run_script(&mut d, "undefinedFunction()");
+    assert!(r.take_console()[0].starts_with("Uncaught ReferenceError"));
+    r.run_script(&mut d, "while (true) {}");
+    assert!(
+        r.take_console()[0].contains("Uncaught"),
+        "runaway loop is stopped"
+    );
+}
+
+#[test]
+fn fetch_is_same_origin_and_resolves() {
+    let (mut r, mut d) = realm("");
+    r.run_script(
+        &mut d,
+        "fetch('data.json').then(r => { window.status = r.status + ' ' + r.headers.get('content-type'); return r.json(); }).then(v => window.got = v.answer);\
+         fetch('https://evil.test/').catch(e => window.blocked = e.message);",
+    );
+    let reqs = r.take_fetches();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].url, "https://example.test/dir/data.json");
+    assert!(ev(&mut r, &mut d, "blocked").contains("cross-origin"));
+    r.finish_fetch(
+        &mut d,
+        reqs[0].id,
+        Ok(FetchResponse {
+            url: reqs[0].url.clone(),
+            status: 200,
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: "{\"answer\": 42}".into(),
+        }),
+    );
+    assert_eq!(
+        ev(&mut r, &mut d, "window.got + ' ' + window.status"),
+        "42 200 application/json"
+    );
+}
+
+#[test]
+fn layout_geometry_and_scrolling() {
+    let (mut r, mut d) = realm("<div id=box>hi</div><p id=gone></p>");
+    let id = d.element_by_id("box").unwrap();
+    let boxes = Geometry::from([(id, [10.0, 300.0, 200.0, 50.0])]);
+    r.set_layout(Arc::new(boxes), (0.0, 100.0), (800.0, 2000.0));
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "const b = document.getElementById('box').getBoundingClientRect(); \
+             [b.left, b.top, b.width, b.height, b.bottom].join()"
+        ),
+        "10,200,200,50,250"
+    );
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "const e = document.getElementById('box'); [e.offsetTop, e.offsetWidth, \
+             document.getElementById('gone').offsetHeight, scrollY, \
+             document.documentElement.clientHeight, document.documentElement.scrollHeight].join()"
+        ),
+        "300,200,0,100,600,2000"
+    );
+    assert_eq!(r.take_scroll(), None);
+    ev(&mut r, &mut d, "window.scrollTo({top: 5000})");
+    assert_eq!(r.take_scroll(), Some((0.0, 1400.0)));
+    ev(
+        &mut r,
+        &mut d,
+        "document.getElementById('box').scrollIntoView()",
+    );
+    assert_eq!(r.take_scroll(), Some((0.0, 300.0)));
+    ev(&mut r, &mut d, "document.documentElement.scrollTop = 40");
+    assert_eq!(r.take_scroll(), Some((0.0, 40.0)));
+}
+
+#[test]
+fn match_media_follows_the_viewport() {
+    let (mut r, mut d) = realm("");
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "const m = matchMedia('(max-width: 700px)'); globalThis.seen = []; \
+             m.addEventListener('change', e => seen.push(e.matches)); \
+             m.onchange = e => seen.push('on'); \
+             [m.matches, matchMedia('(min-width: 600px)').matches, \
+              matchMedia('(prefers-color-scheme: dark)').matches].join()"
+        ),
+        "false,true,false"
+    );
+    r.set_viewport(&mut d, 500.0, 600.0);
+    assert_eq!(
+        ev(&mut r, &mut d, "[m.matches, innerWidth, ...seen].join()"),
+        "true,500,true,on"
+    );
+}
+
+#[test]
+fn form_events_fire_and_can_be_cancelled() {
+    let (mut r, mut d) = realm("<form id=f><input id=i value=a></form>");
+    ev(
+        &mut r,
+        &mut d,
+        "globalThis.log = []; const i = document.getElementById('i'); \
+         i.addEventListener('input', () => log.push('input:' + i.value)); \
+         i.onchange = () => log.push('change'); \
+         i.addEventListener('focus', () => log.push('focus')); \
+         document.addEventListener('focus', () => log.push('doc-focus')); \
+         document.getElementById('f').addEventListener('submit', e => { log.push('submit'); e.preventDefault(); })",
+    );
+    let input = d.element_by_id("i").unwrap();
+    let form = d.element_by_id("f").unwrap();
+    assert!(r.fire(&mut d, input, "focus", false));
+    d.set_attr(input, "value", "ab");
+    assert!(r.fire(&mut d, input, "input", false));
+    assert!(r.fire(&mut d, input, "change", false));
+    assert!(!r.fire(&mut d, form, "submit", true));
+    assert_eq!(
+        ev(&mut r, &mut d, "log.join()"),
+        "focus,input:ab,change,submit"
+    );
+}
+
+#[test]
+fn xhr_round_trip_and_policy() {
+    let (mut r, mut d) = realm("");
+    ev(
+        &mut r,
+        &mut d,
+        "globalThis.log = []; const x = new XMLHttpRequest(); \
+         x.open('POST', '/api'); x.setRequestHeader('X-A', '1'); x.responseType = 'json'; \
+         x.onreadystatechange = () => log.push('rs' + x.readyState); \
+         x.addEventListener('load', () => log.push('load:' + x.status + ':' + x.response.ok)); \
+         x.onloadend = () => log.push('end:' + x.getResponseHeader('Content-Type')); \
+         x.send('{}'); \
+         const y = new XMLHttpRequest(); y.open('GET', 'https://other.test/'); \
+         y.onerror = () => log.push('blocked'); y.send();",
+    );
+    let fetches = r.take_fetches();
+    assert_eq!(fetches.len(), 1);
+    assert_eq!(fetches[0].url, "https://example.test/api");
+    assert_eq!(fetches[0].method, "POST");
+    assert_eq!(fetches[0].body.as_deref(), Some("{}"));
+    assert_eq!(fetches[0].headers, vec![("x-a".to_owned(), "1".to_owned())]);
+    r.finish_fetch(
+        &mut d,
+        fetches[0].id,
+        Ok(FetchResponse {
+            url: "https://example.test/api".into(),
+            status: 200,
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: "{\"ok\":true}".into(),
+        }),
+    );
+    assert_eq!(
+        ev(&mut r, &mut d, "log.join()"),
+        "blocked,rs2,rs3,rs4,load:200:true,end:application/json"
+    );
+    assert!(
+        r.eval(&mut d, "new XMLHttpRequest().open('GET', '/', false)")
+            .is_err()
+    );
+}

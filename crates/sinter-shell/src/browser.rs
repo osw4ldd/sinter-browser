@@ -1,0 +1,695 @@
+//! Platform-independent browser state: tabs, session history, navigation and
+//! address-bar input interpretation.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use sinter_js::{FetchRequest, FetchResponse, Realm, RealmOptions};
+use sinter_net::{Diagnostics, Url};
+use sinter_render::{NodeId, Page};
+
+/// Key that page zoom is remembered under: the host, or the scheme for hostless URLs.
+fn site_key(url: &str) -> Option<String> {
+    let u = Url::parse(url).ok()?;
+    Some(
+        u.host_str()
+            .map_or_else(|| u.scheme().to_owned(), str::to_owned),
+    )
+}
+
+/// Built-in start page (favorites).
+pub const START_URL: &str = crate::settings::START_PAGE;
+/// Built-in about page.
+pub const WELCOME_URL: &str = "sinter://welcome";
+
+/// Search used when address-bar input is not a URL (no JavaScript needed, no tracking).
+const SEARCH_URL: &str = "https://html.duckduckgo.com/html/?q=";
+
+/// One session-history entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entry {
+    pub url: String,
+    pub scroll_y: f32,
+}
+
+/// A browsing context.
+#[derive(Debug)]
+pub struct Tab {
+    pub history: Vec<Entry>,
+    pub index: usize,
+    pub page: Option<Page>,
+    pub title: Option<String>,
+    /// Load in flight for this tab.
+    pub pending: Option<u64>,
+    /// Live scroll offset of the shown page.
+    pub scroll_y: f32,
+    /// How the shown page reached us (shield popover).
+    pub diag: Option<Diagnostics>,
+    /// The shown page's script realm (created on the UI thread after a load).
+    pub realm: Option<Realm>,
+    /// Load id that produced the shown page (routes late fetch results).
+    pub page_id: u64,
+}
+
+/// What a script entry asks the embedder to do.
+#[derive(Debug, Default)]
+pub struct JsEffects {
+    /// The DOM changed and was restyled: drop cached display lists.
+    pub changed: bool,
+    pub navigate: Option<String>,
+    pub fetches: Vec<FetchRequest>,
+    /// Document scroll offset a script asked for.
+    pub scroll: Option<f32>,
+}
+
+/// Element boxes from the shell's latest layout, for script geometry queries.
+pub type Boxes = Arc<HashMap<NodeId, [f32; 4]>>;
+
+impl Tab {
+    fn new(url: String) -> Self {
+        Tab {
+            history: vec![Entry { url, scroll_y: 0.0 }],
+            index: 0,
+            page: None,
+            title: None,
+            pending: None,
+            scroll_y: 0.0,
+            diag: None,
+            realm: None,
+            page_id: 0,
+        }
+    }
+
+    pub fn url(&self) -> &str {
+        &self.history[self.index].url
+    }
+
+    /// Creates the page's realm, runs its scripts in order, then fires the load events.
+    /// `layout` is the pre-script layout (boxes and document height), when known.
+    pub fn start_scripts(
+        &mut self,
+        scripts: &[String],
+        user_agent: &str,
+        viewport: (f32, f32),
+        layout: Option<(Boxes, f32)>,
+    ) -> JsEffects {
+        let url = self.url().to_owned();
+        let Some(page) = self.page.as_mut() else {
+            return JsEffects::default();
+        };
+        let mut realm = Realm::new(RealmOptions {
+            url,
+            user_agent: user_agent.to_owned(),
+            viewport,
+        });
+        if let Some((boxes, height)) = layout {
+            realm.set_layout(boxes, (0.0, self.scroll_y), (viewport.0, height));
+        }
+        for s in scripts {
+            realm.run_script(page.document_mut(), s);
+        }
+        realm.document_loaded(page.document_mut());
+        self.realm = Some(realm);
+        self.js_effects()
+    }
+
+    /// Restyles after script work and collects the realm's requests.
+    pub fn js_effects(&mut self) -> JsEffects {
+        let (Some(page), Some(realm)) = (self.page.as_mut(), self.realm.as_mut()) else {
+            return JsEffects::default();
+        };
+        realm.take_console(); // already echoed to stderr
+        let changed = page.refresh();
+        if changed {
+            self.title = page.title();
+        }
+        JsEffects {
+            changed,
+            navigate: realm.take_navigation(),
+            fetches: realm.take_fetches(),
+            scroll: realm.take_scroll().map(|(_, y)| y),
+        }
+    }
+
+    /// Fires a trusted DOM event; `false` when a listener prevented the default.
+    pub fn fire(&mut self, target: NodeId, ty: &str, cancelable: bool) -> bool {
+        match (self.page.as_mut(), self.realm.as_mut()) {
+            (Some(page), Some(realm)) => realm.fire(page.document_mut(), target, ty, cancelable),
+            _ => true,
+        }
+    }
+
+    /// Gives scripts the latest layout (boxes, scroll offset, document size).
+    pub fn set_layout(&mut self, boxes: Boxes, page_size: (f32, f32)) {
+        if let Some(realm) = self.realm.as_mut() {
+            realm.set_layout(boxes, (0.0, self.scroll_y), page_size);
+        }
+    }
+
+    /// Reports a viewport change to scripts (`resize`, media query `change`).
+    /// Returns their effects when the size actually changed.
+    pub fn set_viewport(&mut self, width: f32, height: f32) -> Option<JsEffects> {
+        let (Some(page), Some(realm)) = (self.page.as_mut(), self.realm.as_mut()) else {
+            return None;
+        };
+        if realm.viewport() == (width, height) {
+            return None;
+        }
+        realm.set_viewport(page.document_mut(), width, height);
+        Some(self.js_effects())
+    }
+
+    /// Dispatches a click; `false` when a listener prevented the default action.
+    pub fn click(&mut self, target: NodeId) -> bool {
+        match (self.page.as_mut(), self.realm.as_mut()) {
+            (Some(page), Some(realm)) => realm.click(page.document_mut(), target),
+            _ => true,
+        }
+    }
+
+    pub fn next_timer(&self) -> Option<Instant> {
+        self.realm.as_ref().and_then(Realm::next_timer)
+    }
+
+    pub fn run_timers(&mut self, now: Instant) {
+        if let (Some(page), Some(realm)) = (self.page.as_mut(), self.realm.as_mut()) {
+            realm.run_timers(page.document_mut(), now);
+        }
+    }
+
+    pub fn finish_fetch(&mut self, id: u32, result: Result<FetchResponse, String>) {
+        if let (Some(page), Some(realm)) = (self.page.as_mut(), self.realm.as_mut()) {
+            realm.finish_fetch(page.document_mut(), id, result);
+        }
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        self.index > 0
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        self.index + 1 < self.history.len()
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Title for tab buttons: document title, else host, else URL.
+    pub fn display_title(&self) -> String {
+        match &self.title {
+            Some(t) => t.clone(),
+            None if self.url() == START_URL => "Start Page".to_owned(),
+            None => display_host(self.url()),
+        }
+    }
+}
+
+/// A request for the embedder to load `url` and report back with `id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadRequest {
+    pub id: u64,
+    pub url: String,
+}
+
+#[derive(Debug)]
+pub struct Browser {
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+    next_id: u64,
+    /// Page zoom remembered per site (host), like Safari; absent means 100 %.
+    zoom: HashMap<String, f32>,
+}
+
+impl Browser {
+    pub fn new(url: String) -> (Self, LoadRequest) {
+        let mut b = Browser {
+            tabs: vec![Tab::new(url)],
+            active: 0,
+            next_id: 1,
+            zoom: HashMap::new(),
+        };
+        let req = b.request(0);
+        (b, req)
+    }
+
+    /// Zoom of the active tab's site (1.0 = 100 %).
+    pub fn zoom(&self) -> f32 {
+        site_key(self.tab().url())
+            .and_then(|k| self.zoom.get(&k).copied())
+            .unwrap_or(1.0)
+    }
+
+    /// Sets the zoom for the active tab's site; 100 % forgets the site.
+    pub fn set_zoom(&mut self, zoom: f32) {
+        let Some(key) = site_key(self.tab().url()) else {
+            return;
+        };
+        if (zoom - 1.0).abs() < 0.005 {
+            self.zoom.remove(&key);
+        } else {
+            self.zoom.insert(key, zoom);
+        }
+    }
+
+    pub fn tab(&self) -> &Tab {
+        &self.tabs[self.active]
+    }
+
+    pub fn tab_mut(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active]
+    }
+
+    fn request(&mut self, tab: usize) -> LoadRequest {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.tabs[tab].pending = Some(id);
+        LoadRequest {
+            id,
+            url: self.tabs[tab].url().to_owned(),
+        }
+    }
+
+    pub fn new_tab(&mut self, url: String) -> LoadRequest {
+        self.tabs.push(Tab::new(url));
+        self.active = self.tabs.len() - 1;
+        self.request(self.active)
+    }
+
+    /// Closes tab `i`. Returns `true` when no tabs remain.
+    pub fn close_tab(&mut self, i: usize) -> bool {
+        if i >= self.tabs.len() {
+            return false;
+        }
+        self.tabs.remove(i);
+        if self.tabs.is_empty() {
+            return true;
+        }
+        if i < self.active || self.active >= self.tabs.len() {
+            self.active = self.active.saturating_sub(1);
+        }
+        false
+    }
+
+    pub fn select(&mut self, i: usize) {
+        if i < self.tabs.len() {
+            self.active = i;
+        }
+    }
+
+    pub fn select_relative(&mut self, delta: isize) {
+        let n = self.tabs.len() as isize;
+        self.active = (self.active as isize + delta).rem_euclid(n) as usize;
+    }
+
+    fn save_scroll(&mut self) {
+        let t = self.tab_mut();
+        let y = t.scroll_y;
+        let i = t.index;
+        t.history[i].scroll_y = y;
+    }
+
+    /// Navigates the active tab, dropping forward history.
+    pub fn navigate(&mut self, url: String) -> LoadRequest {
+        self.navigate_tab(self.active, url)
+    }
+
+    /// Navigates tab `i` (script navigations can come from background tabs).
+    pub fn navigate_tab(&mut self, i: usize, url: String) -> LoadRequest {
+        let t = &mut self.tabs[i];
+        let idx = t.index;
+        t.history[idx].scroll_y = t.scroll_y;
+        t.history.truncate(idx + 1);
+        t.history.push(Entry { url, scroll_y: 0.0 });
+        t.index += 1;
+        self.request(i)
+    }
+
+    pub fn go_back(&mut self) -> Option<LoadRequest> {
+        if !self.tab().can_go_back() {
+            return None;
+        }
+        self.save_scroll();
+        self.tab_mut().index -= 1;
+        Some(self.request(self.active))
+    }
+
+    pub fn go_forward(&mut self) -> Option<LoadRequest> {
+        if !self.tab().can_go_forward() {
+            return None;
+        }
+        self.save_scroll();
+        self.tab_mut().index += 1;
+        Some(self.request(self.active))
+    }
+
+    pub fn reload(&mut self) -> LoadRequest {
+        self.save_scroll();
+        self.request(self.active)
+    }
+
+    /// Delivers a finished load. Stale results (superseded requests) are ignored.
+    /// Returns the tab index that changed.
+    pub fn finish(
+        &mut self,
+        id: u64,
+        final_url: String,
+        page: Page,
+        diag: Option<Diagnostics>,
+    ) -> Option<usize> {
+        let i = self.tabs.iter().position(|t| t.pending == Some(id))?;
+        let t = &mut self.tabs[i];
+        t.pending = None;
+        let idx = t.index;
+        t.history[idx].url = final_url;
+        t.title = page.title();
+        t.scroll_y = t.history[idx].scroll_y;
+        t.page = Some(page);
+        t.diag = diag;
+        t.realm = None;
+        t.page_id = id;
+        Some(i)
+    }
+}
+
+fn upgrade_to_https(mut url: Url) -> Url {
+    if url.scheme() == "http" {
+        let _ = url.set_scheme("https");
+    }
+    url
+}
+
+fn percent_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3);
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Turns address-bar input into a URL: explicit URLs (HTTP upgraded to HTTPS),
+/// local paths, bare hostnames, otherwise a web search.
+pub fn interpret_input(input: &str) -> String {
+    interpret_input_with(input, SEARCH_URL)
+}
+
+/// [`interpret_input`] with a search engine's query URL prefix.
+pub fn interpret_input_with(input: &str, search_prefix: &str) -> String {
+    let s = input.trim();
+    if s.starts_with("sinter:") {
+        return s.to_owned();
+    }
+    if let Ok(u) = Url::parse(s)
+        && matches!(u.scheme(), "https" | "http" | "file")
+    {
+        return upgrade_to_https(u).to_string();
+    }
+    let b = s.as_bytes();
+    if b.len() > 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b[2] == b'\\' || b[2] == b'/')
+        && let Ok(u) = Url::from_file_path(s)
+    {
+        return u.to_string();
+    }
+    let host_like = !s.contains(char::is_whitespace)
+        && (s.contains('.') || s.starts_with("localhost"))
+        && !s.starts_with('.')
+        && !s.ends_with('.');
+    if host_like && let Ok(u) = Url::parse(&format!("https://{s}")) {
+        return u.to_string();
+    }
+    format!("{search_prefix}{}", percent_encode_query(s))
+}
+
+/// Resolves a link `href` against the document URL. Returns `None` for links the
+/// browser does not navigate (`javascript:`, `mailto:`, fragment-only).
+pub fn resolve_link(base: &str, href: &str) -> Option<String> {
+    let href = href.trim();
+    if href.is_empty() || href.starts_with('#') {
+        return None;
+    }
+    let base = Url::parse(base).ok()?;
+    let url = base.join(href).ok()?;
+    match url.scheme() {
+        "https" | "http" | "file" => Some(upgrade_to_https(url).to_string()),
+        // Built-in pages (and their settings links) are reachable only from
+        // built-in pages, so web content cannot change settings.
+        "sinter" if base.scheme() == "sinter" => Some(url.to_string()),
+        _ => None,
+    }
+}
+
+/// What Safari's smart search field shows when not editing: the host without `www.`.
+pub fn display_host(url: &str) -> String {
+    if url.starts_with("sinter:") {
+        return String::new();
+    }
+    match Url::parse(url) {
+        Ok(u) if u.scheme() == "file" => u
+            .path_segments()
+            .and_then(|mut s| s.next_back().map(str::to_owned))
+            .unwrap_or_else(|| url.to_owned()),
+        Ok(u) => u
+            .host_str()
+            .map(|h| h.trim_start_matches("www.").to_owned())
+            .unwrap_or_else(|| url.to_owned()),
+        Err(_) => url.to_owned(),
+    }
+}
+
+/// Contents of the shield popover: how the current page reached the browser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionReport {
+    pub headline: &'static str,
+    pub rows: Vec<(&'static str, String)>,
+    /// Bypassed blocking attempts, in order.
+    pub notes: Vec<String>,
+}
+
+pub fn connection_report(url: &str, diag: Option<&Diagnostics>) -> ConnectionReport {
+    use sinter_net::Method;
+    let simple = |headline, detail: &str| ConnectionReport {
+        headline,
+        rows: vec![("Source", detail.to_owned())],
+        notes: Vec::new(),
+    };
+    if url.starts_with("sinter:") {
+        return simple("Built-in page", "Bundled with Sinter");
+    }
+    if url.starts_with("file:") {
+        return simple("Local file", "Read from this computer");
+    }
+    let Some(d) = diag else {
+        return simple("Not connected", "The page could not be loaded");
+    };
+    if d.cached && d.method.is_none() {
+        return simple("Secure connection", "Served from cache");
+    }
+    let method = d.method.unwrap_or(Method::Direct);
+    let headline = if !d.failed.is_empty() {
+        "Connected on a fallback route"
+    } else if d.ech_accepted {
+        "Server name encrypted"
+    } else {
+        "Secure connection"
+    };
+    let mut rows = vec![("Route", method.label().to_owned())];
+    if let Some(dns) = d.dns {
+        rows.push(("DNS", format!("{dns} (encrypted)")));
+    }
+    rows.push((
+        "Server",
+        d.remote.map_or_else(
+            || "Reached through the proxy".to_owned(),
+            |a| a.ip().to_string(),
+        ),
+    ));
+    let proto = match d.alpn.as_deref() {
+        Some("h2") => "HTTP/2",
+        _ => "HTTP/1.1",
+    };
+    rows.push((
+        "Protocol",
+        format!("{} · {proto}", d.tls_version.unwrap_or("TLS")),
+    ));
+    let name = match method {
+        _ if d.ech_accepted => "Encrypted (ECH)",
+        Method::Fragmented | Method::FragmentedEch => "Split across TLS records",
+        Method::Proxy => "Visible to the proxy only",
+        _ => "Visible to the network",
+    };
+    rows.push(("Server name", name.to_owned()));
+    if d.cached {
+        rows.push(("Source", "Cache (revalidated)".to_owned()));
+    }
+    let notes = d
+        .failed
+        .iter()
+        .map(|(m, k)| format!("{m} failed: {}", k.label()))
+        .collect();
+    ConnectionReport {
+        headline,
+        rows,
+        notes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page() -> Page {
+        Page::new("<title>T</title>")
+    }
+
+    #[test]
+    fn history_back_forward_and_truncation() {
+        let (mut b, r0) = Browser::new("https://a.test/".into());
+        b.finish(r0.id, "https://a.test/".into(), page(), None);
+        let r1 = b.navigate("https://b.test/".into());
+        b.finish(r1.id, "https://b.test/".into(), page(), None);
+        assert!(b.tab().can_go_back() && !b.tab().can_go_forward());
+        b.tab_mut().scroll_y = 120.0;
+        let back = b.go_back().unwrap();
+        assert_eq!(back.url, "https://a.test/");
+        assert_eq!(b.tab().history[1].scroll_y, 120.0, "scroll saved on leave");
+        let r = b.navigate("https://c.test/".into());
+        assert_eq!(r.url, "https://c.test/");
+        assert_eq!(b.tab().history.len(), 2, "forward entry dropped");
+    }
+
+    #[test]
+    fn stale_loads_are_ignored_and_redirects_recorded() {
+        let (mut b, r0) = Browser::new("https://a.test/".into());
+        let r1 = b.reload();
+        assert_eq!(b.finish(r0.id, "x".into(), page(), None), None);
+        assert_eq!(
+            b.finish(r1.id, "https://a.test/home".into(), page(), None),
+            Some(0)
+        );
+        assert_eq!(b.tab().url(), "https://a.test/home");
+        assert_eq!(b.tab().title.as_deref(), Some("T"));
+        assert!(!b.tab().is_loading());
+    }
+
+    #[test]
+    fn tabs_open_close_select() {
+        let (mut b, _) = Browser::new(START_URL.into());
+        b.new_tab(START_URL.into());
+        b.new_tab(START_URL.into());
+        assert_eq!(b.active, 2);
+        b.select(0);
+        assert!(!b.close_tab(1));
+        assert_eq!((b.tabs.len(), b.active), (2, 0));
+        b.select_relative(-1);
+        assert_eq!(b.active, 1);
+        assert!(!b.close_tab(1));
+        assert_eq!(b.active, 0);
+        assert!(b.close_tab(0));
+    }
+
+    #[test]
+    fn input_interpretation() {
+        assert_eq!(interpret_input("example.com"), "https://example.com/");
+        assert_eq!(
+            interpret_input("http://example.com/a"),
+            "https://example.com/a"
+        );
+        assert_eq!(
+            interpret_input("rust lang"),
+            "https://html.duckduckgo.com/html/?q=rust+lang"
+        );
+        assert_eq!(
+            interpret_input("c++"),
+            "https://html.duckduckgo.com/html/?q=c%2B%2B"
+        );
+        assert_eq!(interpret_input("sinter://welcome"), "sinter://welcome");
+        assert!(interpret_input(r"C:\pages\a.html").starts_with("file:///C:/pages/a.html"));
+    }
+
+    #[test]
+    fn shield_report() {
+        use sinter_net::Method;
+        use sinter_net::session::BlockKind;
+        assert_eq!(connection_report(START_URL, None).headline, "Built-in page");
+        assert_eq!(
+            connection_report("https://a.test/", None).headline,
+            "Not connected"
+        );
+        let d = Diagnostics {
+            method: Some(Method::FragmentedEch),
+            dns: Some("Cloudflare DoH"),
+            remote: Some("104.18.6.137:443".parse().unwrap()),
+            tls_version: Some("TLS 1.3"),
+            alpn: Some("h2".into()),
+            ech_accepted: true,
+            failed: vec![(Method::Ech, BlockKind::Reset)],
+            cached: false,
+        };
+        let r = connection_report("https://a.test/", Some(&d));
+        assert_eq!(r.headline, "Connected on a fallback route");
+        assert!(r.rows.contains(&("Server name", "Encrypted (ECH)".into())));
+        assert!(r.rows.contains(&("Protocol", "TLS 1.3 · HTTP/2".into())));
+        assert_eq!(
+            r.notes,
+            vec!["Encrypted Client Hello failed: connection reset"]
+        );
+    }
+
+    #[test]
+    fn links_and_hosts() {
+        assert_eq!(
+            resolve_link("https://a.test/x/y", "../z").as_deref(),
+            Some("https://a.test/z")
+        );
+        assert_eq!(
+            resolve_link("https://a.test/", "http://b.test/").as_deref(),
+            Some("https://b.test/")
+        );
+        assert_eq!(resolve_link("https://a.test/", "#top"), None);
+        assert_eq!(resolve_link("https://a.test/", "mailto:x@y.z"), None);
+        assert_eq!(display_host("https://www.example.com/a?b"), "example.com");
+        assert_eq!(display_host(START_URL), "");
+    }
+
+    #[test]
+    fn zoom_is_remembered_per_site() {
+        let (mut b, _) = Browser::new("https://example.com/a".into());
+        assert_eq!(b.zoom(), 1.0);
+        b.set_zoom(1.5);
+        b.navigate("https://example.com/b".into());
+        assert_eq!(b.zoom(), 1.5, "same host keeps its zoom");
+        b.navigate("https://other.org/".into());
+        assert_eq!(b.zoom(), 1.0);
+        b.go_back();
+        assert_eq!(b.zoom(), 1.5);
+        b.set_zoom(1.0);
+        assert_eq!(b.zoom(), 1.0);
+    }
+
+    #[test]
+    fn sinter_links_only_from_builtin_pages() {
+        assert_eq!(
+            resolve_link("sinter://start", "sinter://settings/set?ech=off").as_deref(),
+            Some("sinter://settings/set?ech=off")
+        );
+        assert_eq!(
+            resolve_link("https://evil.example/", "sinter://settings/set?ech=off"),
+            None
+        );
+        assert_eq!(resolve_link("file:///C:/a.html", "sinter://settings"), None);
+        assert_eq!(
+            interpret_input_with("rust lang", "https://www.mojeek.com/search?q="),
+            "https://www.mojeek.com/search?q=rust+lang"
+        );
+    }
+}

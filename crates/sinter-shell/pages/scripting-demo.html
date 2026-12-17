@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<title>Scripting demo</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0 }
+  main { max-width: 640px; margin: 0 auto; padding: 32px 24px }
+  h1 { font-size: 2rem; margin: 0 0 8px }
+  .lead { color: gray; margin-top: 0 }
+  .card { border: 1px solid rgba(128, 128, 128, .35); background: rgba(128, 128, 128, .08); padding: 4px 20px; margin: 20px 0 }
+  .card h2 { font-size: 1.125rem; margin: 12px 0 8px }
+  button { background: rgba(10, 132, 255, .9); color: white; padding: 4px 12px; border: 1px solid rgba(10, 132, 255, 1); font-weight: 600 }
+  .done { color: gray; text-decoration: line-through }
+  code { background: rgba(128, 128, 128, .16); padding: 1px 4px }
+</style>
+</head>
+<body>
+<main>
+  <h1>Scripting demo</h1>
+  <p class="lead">Everything below is driven by JavaScript running in sinter's boa realm.</p>
+
+  <div class="card">
+    <h2>Counter</h2>
+    <p><button id="inc">Add one</button> <button id="reset">Reset</button> Count: <b id="count">0</b></p>
+  </div>
+
+  <div class="card">
+    <h2>List</h2>
+    <p><button id="add">Add item</button> <button id="toggle">Mark first done</button></p>
+    <ul id="items"></ul>
+  </div>
+
+  <div class="card">
+    <h2>Timer</h2>
+    <p>Seconds on this page: <b id="clock">0</b></p>
+  </div>
+
+  <div class="card">
+    <h2>Inline handler</h2>
+    <p><button onclick="this.textContent = 'Clicked at ' + new Date().toLocaleTimeString(); return false">Click me</button></p>
+    <p id="status">Loading…</p>
+  </div>
+</main>
+<script>
+  const count = document.getElementById('count');
+  let n = Number(localStorage.getItem('count') || 0);
+  count.textContent = n;
+  document.getElementById('inc').addEventListener('click', () => {
+    count.textContent = ++n;
+    localStorage.setItem('count', n);
+  });
+  document.getElementById('reset').onclick = () => { n = 0; count.textContent = n; };
+
+  const items = document.getElementById('items');
+  let added = 0;
+  document.getElementById('add').addEventListener('click', () => {
+    const li = document.createElement('li');
+    li.textContent = `Item ${++added}, made with createElement`;
+    items.appendChild(li);
+  });
+  document.getElementById('toggle').addEventListener('click', () => {
+    items.firstElementChild?.classList.toggle('done');
+  });
+
+  const clock = document.getElementById('clock');
+  const start = performance.now();
+  setInterval(() => { clock.textContent = Math.floor((performance.now() - start) / 1000); }, 1000);
+</script>
+<script>
+  document.addEventListener('DOMContentLoaded', () => {
+    document.getElementById('status').innerHTML =
+      'Ready: <code>' + document.querySelectorAll('button').length + '</code> buttons wired, readyState <code>' + document.readyState + '</code>.';
+  });
+</script>
+</body>
+</html>

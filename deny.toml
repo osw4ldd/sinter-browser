@@ -1,0 +1,66 @@
+# cargo-deny configuration: `cargo deny check` must pass before a release.
+# https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+all-features = false
+
+[advisories]
+# RustSec advisory database; vulnerabilities always fail, unmaintained crates are reported
+# for the whole dependency graph so they can be replaced deliberately.
+unmaintained = "all"
+yanked = "deny"
+ignore = [
+    # curve25519-dalek 4.x AVX-512 scalar multiplication bug: only reachable when built with a
+    # nightly compiler and run on an AVX-512 IFMA CPU. Sinter builds on stable Rust only.
+    # Remove once hpke moves to curve25519-dalek 5 (via x25519-dalek).
+    { id = "RUSTSEC-2026-0620", reason = "nightly-only AVX-512 backend; stable builds unaffected" },
+    # `paste` is unmaintained (no known vulnerability). It is a compile-time proc macro reached
+    # through woff2-patched -> safer-bytes and is not part of the shipped binary. Remove when the
+    # WOFF2 decoder drops it or is replaced by an in-tree decoder.
+    { id = "RUSTSEC-2024-0436", reason = "unmaintained build-time macro only; no vulnerability" },
+]
+
+[licenses]
+# Permissive licenses compatible with distributing Sinter under MIT OR Apache-2.0.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "BSL-1.0",
+    "Unlicense",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.9
+
+# MPL-2.0 is file-level copyleft: allowed only for these unmodified dependencies
+# (CSS tokenizer). Changes to their files must be published under MPL-2.0.
+[[licenses.exceptions]]
+crate = "cssparser"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "cssparser-macros"
+allow = ["MPL-2.0"]
+
+[[licenses.exceptions]]
+crate = "dtoa-short"
+allow = ["MPL-2.0"]
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

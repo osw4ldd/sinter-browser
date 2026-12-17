@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Sinter Fused Aperture icon">
+  <!-- Upper-left interlocking chamfered bracket (Burnt Iron-Oxide) -->
+  <polygon fill="#C8552D" points="56,24 200,24 206,30 148,88 88,88 88,148 30,206 24,200 24,56" />
+  <!-- Lower-right interlocking chamfered bracket (Deep Iron-Slate) -->
+  <polygon fill="#1E242B" points="200,232 56,232 50,226 108,168 168,168 168,108 226,50 232,56 232,200" />
+  <!-- Top-right sintered keystone bridge (Copper-Ochre) -->
+  <polygon fill="#E07A4F" points="166,80 196,50 206,60 176,90" />
+  <!-- Bottom-left sintered keystone bridge (Copper-Ochre) -->
+  <polygon fill="#E07A4F" points="90,176 60,206 50,196 80,166" />
+</svg>
