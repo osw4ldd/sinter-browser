@@ -89,7 +89,7 @@ impl Tab {
     /// `layout` is the pre-script layout (boxes and document height), when known.
     pub fn start_scripts(
         &mut self,
-        scripts: &[String],
+        scripts: &sinter_js::PageScripts,
         user_agent: &str,
         viewport: (f32, f32),
         layout: Option<(Boxes, f32)>,
@@ -106,9 +106,7 @@ impl Tab {
         if let Some((boxes, height)) = layout {
             realm.set_layout(boxes, (0.0, self.scroll_y), (viewport.0, height));
         }
-        for s in scripts {
-            realm.run_script(page.document_mut(), s);
-        }
+        realm.run_page_scripts(page.document_mut(), scripts);
         realm.document_loaded(page.document_mut());
         self.realm = Some(realm);
         self.js_effects()

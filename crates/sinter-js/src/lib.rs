@@ -16,6 +16,7 @@ mod events;
 mod geometry;
 mod host;
 mod media;
+pub mod modules;
 mod window;
 mod xhr;
 
@@ -69,9 +70,31 @@ const LOOP_LIMIT: u64 = 10_000_000;
 const TIMER_BUDGET: usize = 200;
 
 /// One page's JavaScript environment.
+/// One script of a page, in document order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PageScript {
+    Classic(String),
+    /// A module script: external (`url` is where it came from) or inline.
+    Module {
+        url: Option<String>,
+        source: String,
+    },
+}
+
+/// A page's scripts with every module they import, fetched ahead of time.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PageScripts {
+    pub scripts: Vec<PageScript>,
+    /// Imported module sources by absolute URL.
+    pub modules: Vec<(String, String)>,
+}
+
 pub struct Realm {
     ctx: Context,
     host: Rc<RefCell<Host>>,
+    modules: Rc<modules::PageModules>,
+    /// Counter for naming inline module scripts.
+    inline_modules: u32,
 }
 
 impl std::fmt::Debug for Realm {
@@ -117,7 +140,12 @@ impl Realm {
             scroll_request: None,
             media_watches: Vec::new(),
         }));
-        let mut ctx = Context::default();
+        let modules = Rc::new(modules::PageModules::default());
+        *modules.document_url.borrow_mut() = options.url.clone();
+        let mut ctx = boa_engine::context::ContextBuilder::new()
+            .module_loader(Rc::new(modules::Loader(modules.clone())))
+            .build()
+            .expect("JavaScript context");
         ctx.runtime_limits_mut()
             .set_loop_iteration_limit(LOOP_LIMIT);
         ctx.insert_data(HostRef(host.clone()));
@@ -133,7 +161,62 @@ impl Realm {
         };
         host.borrow_mut().protos = Some(protos);
         window::install(&mut ctx);
-        Realm { ctx, host }
+        Realm {
+            ctx,
+            host,
+            modules,
+            inline_modules: 0,
+        }
+    }
+
+    /// Runs a page's scripts in document order (module scripts are deferred
+    /// like every script here, so document order is their execution order).
+    pub fn run_page_scripts(&mut self, doc: &mut Document, page: &PageScripts) {
+        self.add_modules(page.modules.iter().cloned());
+        for s in &page.scripts {
+            match s {
+                PageScript::Classic(src) => self.run_script(doc, src),
+                PageScript::Module { url, source } => self.run_module(doc, url.as_deref(), source),
+            }
+        }
+    }
+
+    /// Supplies fetched module sources by absolute URL (see [`modules`]).
+    pub fn add_modules(&mut self, sources: impl IntoIterator<Item = (String, String)>) {
+        self.modules.add_sources(sources);
+    }
+
+    /// Runs a module script: the external module at `url` (`source` is its
+    /// text), or an inline one when `url` is `None`. Imports are served from
+    /// [`Realm::add_modules`]; errors go to the console.
+    pub fn run_module(&mut self, doc: &mut Document, url: Option<&str>, source: &str) {
+        let url = match url {
+            Some(u) => u.to_owned(),
+            None => {
+                self.inline_modules += 1;
+                // Inline modules resolve imports against the document URL; the
+                // fragment only keeps their records apart.
+                let base = self.modules.document_url.borrow().clone();
+                let mut u = url::Url::parse(&base)
+                    .unwrap_or_else(|_| url::Url::parse("about:blank").expect("valid URL"));
+                u.set_fragment(Some(&format!("inline-module-{}", self.inline_modules)));
+                u.to_string()
+            }
+        };
+        let modules = self.modules.clone();
+        let promise = self.enter(doc, |ctx| match modules.record(&url, source, ctx) {
+            Ok(m) => Some(m.load_link_evaluate(ctx)),
+            Err(e) => {
+                report(ctx, &e);
+                None
+            }
+        });
+        if let Some(p) = promise
+            && let boa_engine::builtins::promise::PromiseState::Rejected(err) = p.state()
+        {
+            let err = boa_engine::JsError::from_opaque(err);
+            report(&self.ctx, &err);
+        }
     }
 
     /// Runs `f` with `doc` lent to the realm, then drains the microtask queue.

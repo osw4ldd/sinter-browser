@@ -62,6 +62,8 @@ with screenshots in [design/screenshots](design/screenshots).
 - HTTP/1.1 and HTTP/2 with connection reuse, Encrypted Client Hello, an HTTP cache (in
   memory) and cookies (persistent ones saved to disk).
 - `:hover`, `:active` and `:focus` styles.
+- JavaScript on boa: classic scripts and ES modules (`import`/`export`), DOM, events, timers,
+  `fetch`/XHR, layout geometry, `matchMedia`.
 - Forms sent with GET or POST (URL-encoded, multipart without files, plain text), and
   `fetch`/XHR requests with bodies and custom headers.
 - Automatic fallback routes when a connection looks blocked (TLS ClientHello fragmentation,
@@ -96,7 +98,7 @@ with screenshots in [design/screenshots](design/screenshots).
 
 Being honest about the gaps matters more than a long feature list:
 
-- **Modern web applications.** ES modules, many browser APIs that frameworks rely on
+- **Modern web applications.** Many browser APIs that frameworks rely on
   (`MutationObserver`, `IntersectionObserver`, `history.pushState`, Web Workers, IndexedDB,
   WebSocket, Canvas, WebGL) and cross-origin requests (CORS) are missing, so sites built on
   large JavaScript frameworks usually fail or show an empty page.
@@ -124,7 +126,7 @@ Next, roughly in this order:
 1. **Network:** a disk cache, cookie controls in settings (clear, block third-party),
    the Public Suffix List.
 2. **Interactivity:** incremental restyling, `outline`, keyboard focus for links and buttons.
-3. **Script compatibility:** ES modules, the browser APIs frameworks need most, CORS.
+3. **Script compatibility:** the browser APIs frameworks need most, CORS, import maps.
 4. **Memory benchmarks:** a published comparison with mainstream browsers on a fixed set of
    sites, tracked per release.
 5. **Accessibility:** UI Automation provider (Narrator), high-contrast themes.
@@ -207,7 +209,7 @@ first second); `--scroll` renders one 800 px tall viewport at that scroll positi
 | `sinter-layout` | Block and inline formatting, floats, positioning, flexbox/grid via taffy |
 | `sinter-image` | PNG/JPEG/GIF/WebP decoding, SVG via resvg |
 | `sinter-render` | Display list, hit testing, text index, forms, web font unpacking |
-| `sinter-js` | JavaScript realm on boa_engine: DOM, events, timers, `fetch`, XHR, geometry, storage |
+| `sinter-js` | JavaScript realm on boa_engine: ES modules, DOM, events, timers, `fetch`, XHR, geometry, storage |
 | `sinter-shell` | Windows shell: Win32, Direct2D/DirectWrite, Mica, tabs, built-in pages |
 
 Pipeline: network → HTML parser → DOM → style → layout → display list → Direct2D.

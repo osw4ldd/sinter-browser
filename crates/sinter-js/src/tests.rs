@@ -318,3 +318,71 @@ fn xhr_round_trip_and_policy() {
             .is_err()
     );
 }
+
+#[test]
+fn es_modules_import_from_fetched_sources() {
+    let (mut r, mut d) = realm("<title>T</title>");
+    assert_eq!(
+        modules::module_requests(
+            "import a from './a.js'; export { b } from '../b.js'; import 'x'; const s = 'import \"no.js\"';"
+        ),
+        vec!["./a.js", "../b.js", "x"]
+    );
+    assert_eq!(
+        modules::resolve_specifier("../lib/x.js", "https://example.test/dir/page.html").as_deref(),
+        Some("https://example.test/lib/x.js")
+    );
+    assert_eq!(
+        modules::resolve_specifier("react", "https://example.test/"),
+        None
+    );
+    r.add_modules([
+        (
+            "https://example.test/dir/math.js".to_owned(),
+            "import { base } from './base.js'; export default function inc(n) { return n + base; }"
+                .to_owned(),
+        ),
+        (
+            "https://example.test/dir/base.js".to_owned(),
+            "export const base = 1; globalThis.evaluations = (globalThis.evaluations || 0) + 1;"
+                .to_owned(),
+        ),
+    ]);
+    r.run_module(
+        &mut d,
+        None,
+        "import inc from './math.js'; import { base } from './base.js'; document.title = 'v' + inc(41) + base;",
+    );
+    assert_eq!(ev(&mut r, &mut d, "document.title"), "v421");
+    assert_eq!(
+        ev(&mut r, &mut d, "evaluations"),
+        "1",
+        "each module runs once"
+    );
+    // Module scope: top-level bindings are not globals; `this` is undefined.
+    r.run_module(
+        &mut d,
+        None,
+        "const hidden = 1; globalThis.t = typeof this;",
+    );
+    assert_eq!(
+        ev(&mut r, &mut d, "typeof hidden + ' ' + t"),
+        "undefined undefined"
+    );
+    r.run_module(
+        &mut d,
+        Some("https://example.test/dir/app.js"),
+        "globalThis.meta = import.meta.url;",
+    );
+    assert_eq!(
+        ev(&mut r, &mut d, "meta"),
+        "https://example.test/dir/app.js"
+    );
+    assert!(r.take_console().is_empty());
+    r.run_module(&mut d, None, "import x from 'react';");
+    r.run_module(&mut d, None, "import x from './missing.js';");
+    r.run_module(&mut d, None, "throw new Error('boom');");
+    let log = r.take_console();
+    assert_eq!(log.len(), 3, "{log:?}");
+    assert!(log[0].contains("react") && log[1].contains("missing.js") && log[2].contains("boom"));
+}

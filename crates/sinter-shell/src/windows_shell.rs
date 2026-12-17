@@ -495,7 +495,7 @@ struct LoadedMsg {
     location: String,
     page: Page,
     diag: Option<Diagnostics>,
-    scripts: Vec<String>,
+    scripts: sinter_js::PageScripts,
 }
 
 /// Result of a script `fetch()`, posted from a worker to the UI thread.
@@ -739,7 +739,7 @@ impl App {
                     location: req.url,
                     page: sinter_render::Page::new(&html),
                     diag: None,
-                    scripts: Vec::new(),
+                    scripts: sinter_js::PageScripts::default(),
                 },
             );
             return;
@@ -2827,7 +2827,7 @@ type BitmapCache = RefCell<HashMap<usize, (Weak<sinter_render::DecodedImage>, ID
 fn run_scripts_headless(
     page: &mut sinter_render::Page,
     url: &str,
-    scripts: &[String],
+    scripts: &sinter_js::PageScripts,
     viewport: (f32, f32),
     fonts: &Fonts,
 ) {
@@ -2842,9 +2842,7 @@ fn run_scripts_headless(
         (0.0, 0.0),
         (viewport.0, before.height),
     );
-    for s in scripts {
-        realm.run_script(page.document_mut(), s);
-    }
+    realm.run_page_scripts(page.document_mut(), scripts);
     realm.document_loaded(page.document_mut());
     let deadline = Instant::now() + std::time::Duration::from_secs(1);
     for _ in 0..16 {
@@ -2896,7 +2894,7 @@ pub fn screenshot(
                     &saved.start_page(url == settings::START_CUSTOMIZE, 0),
                 ),
                 diag: None,
-                scripts: Vec::new(),
+                scripts: sinter_js::PageScripts::default(),
             }
         }
         _ => crate::loader::load(url, None),

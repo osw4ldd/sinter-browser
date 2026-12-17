@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
-use sinter_js::{FetchRequest, FetchResponse};
+use sinter_js::{FetchRequest, FetchResponse, PageScript, PageScripts};
 use sinter_net::session::{Destination, Diagnostics};
 use sinter_net::{Config, NetError, Session, Url};
 use sinter_render::Page;
@@ -92,7 +92,7 @@ pub struct Loaded {
     /// Network details for the shield popover (`None` for local pages).
     pub diag: Option<Diagnostics>,
     /// Classic script sources in execution order (external ones already fetched).
-    pub scripts: Vec<String>,
+    pub scripts: PageScripts,
 }
 
 fn esc(s: &str) -> String {
@@ -183,29 +183,94 @@ async fn fetch_script(base: &Url, src: &str) -> Option<String> {
     }
 }
 
-/// Inline and external classic scripts in document order; external ones are
-/// fetched concurrently. Scripts that fail to load are skipped, like browsers do.
-async fn collect_scripts(page: &Page, location: &str) -> Vec<String> {
+/// The page's scripts in document order, external ones fetched concurrently,
+/// plus every module they import (fetched level by level, up to
+/// [`sinter_js::modules::MAX_MODULES`]). Scripts that fail to load are
+/// skipped, like browsers do.
+async fn collect_scripts(page: &Page, location: &str) -> PageScripts {
+    use sinter_js::modules::{MAX_MODULES, module_requests, resolve_specifier};
     let refs: Vec<_> = page.scripts().into_iter().take(MAX_SCRIPTS).collect();
-    let mut out: Vec<Option<String>> = refs
+    let Ok(base) = Url::parse(location) else {
+        return PageScripts::default();
+    };
+    let mut out: Vec<Option<PageScript>> = refs
         .iter()
-        .map(|s| s.src.is_none().then(|| s.text.clone()))
+        .map(|s| match (&s.src, s.module) {
+            (Some(_), _) => None,
+            (None, false) => Some(PageScript::Classic(s.text.clone())),
+            (None, true) => Some(PageScript::Module {
+                url: None,
+                source: s.text.clone(),
+            }),
+        })
         .collect();
     let mut set = tokio::task::JoinSet::new();
-    if let Ok(base) = Url::parse(location) {
-        for (i, s) in refs.iter().enumerate() {
-            if let Some(src) = s.src.clone() {
-                let base = base.clone();
-                set.spawn(async move { (i, fetch_script(&base, &src).await) });
-            }
+    for (i, s) in refs.iter().enumerate() {
+        if let Some(src) = s.src.as_deref()
+            && let Ok(url) = base.join(src.trim())
+        {
+            let base = base.clone();
+            let module = s.module;
+            set.spawn(async move {
+                let text = fetch_script(&base, url.as_str()).await;
+                (i, url.to_string(), module, text)
+            });
         }
     }
     while let Some(joined) = set.join_next().await {
-        if let Ok((i, text)) = joined {
-            out[i] = text;
+        if let Ok((i, url, module, Some(text))) = joined {
+            out[i] = Some(if module {
+                PageScript::Module {
+                    url: Some(url),
+                    source: text,
+                }
+            } else {
+                PageScript::Classic(text)
+            });
         }
     }
-    out.into_iter().flatten().collect()
+    let scripts: Vec<PageScript> = out.into_iter().flatten().collect();
+
+    // The module graph, breadth first. Entry modules count as fetched.
+    let mut modules: Vec<(String, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut level: Vec<(String, String)> = Vec::new();
+    for s in &scripts {
+        if let PageScript::Module { url, source } = s {
+            let at = url.clone().unwrap_or_else(|| location.to_owned());
+            if let Some(u) = url
+                && seen.insert(u.clone())
+            {
+                modules.push((u.clone(), source.clone()));
+            }
+            level.push((at, source.clone()));
+        }
+    }
+    while !level.is_empty() && seen.len() < MAX_MODULES {
+        let mut set = tokio::task::JoinSet::new();
+        for (at, source) in std::mem::take(&mut level) {
+            for spec in module_requests(&source) {
+                let Some(url) = resolve_specifier(&spec, &at) else {
+                    continue;
+                };
+                if seen.len() >= MAX_MODULES || !seen.insert(url.clone()) {
+                    continue;
+                }
+                let base = base.clone();
+                set.spawn(async move {
+                    let text = fetch_script(&base, &url).await;
+                    (url, text)
+                });
+            }
+        }
+        while let Some(joined) = set.join_next().await {
+            if let Ok((url, Some(text))) = joined {
+                level.push((url.clone(), text.clone()));
+                modules.push((url, text));
+            }
+        }
+    }
+    PageScripts { scripts, modules }
 }
 
 /// Maximum image bytes accepted from the network (before decoding).
@@ -444,7 +509,7 @@ fn load_inner(url: &str, post: Option<&Submission>) -> Loaded {
             location: url.to_owned(),
             page: Page::new(WELCOME),
             diag: None,
-            scripts: Vec::new(),
+            scripts: PageScripts::default(),
         };
     }
     runtime().block_on(async {

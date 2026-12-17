@@ -725,6 +725,8 @@ pub struct ScriptRef {
     pub src: Option<String>,
     /// Inline source (empty for external scripts).
     pub text: String,
+    /// `type=module`.
+    pub module: bool,
 }
 
 /// Whether a `<script type=…>` is a classic script we execute.
@@ -734,14 +736,19 @@ fn is_classic_script(doc: &Document, id: NodeId) -> bool {
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    // Modules are not supported yet, so `nomodule` fallbacks are the scripts to run.
+    // Modules are supported, so `nomodule` fallbacks are skipped as in browsers.
     matches!(
         ty.as_str(),
         "" | "text/javascript"
             | "application/javascript"
             | "application/ecmascript"
             | "text/ecmascript"
-    )
+    ) && doc.attr(id, "nomodule").is_none()
+}
+
+fn is_module_script(doc: &Document, id: NodeId) -> bool {
+    doc.attr(id, "type")
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("module"))
 }
 
 /// A parsed and styled page; layout is redone per viewport width.
@@ -948,17 +955,19 @@ impl Page {
         true
     }
 
-    /// Classic scripts in document order.
+    /// Classic and module scripts to run, in document order.
     pub fn scripts(&self) -> Vec<ScriptRef> {
         self.doc
             .elements()
             .filter(|&e| {
-                self.doc.local_name(e) == Some("script") && is_classic_script(&self.doc, e)
+                self.doc.local_name(e) == Some("script")
+                    && (is_classic_script(&self.doc, e) || is_module_script(&self.doc, e))
             })
             .map(|e| ScriptRef {
                 node: e,
                 src: self.doc.attr(e, "src").map(str::to_owned),
                 text: self.doc.text_content(e),
+                module: is_module_script(&self.doc, e),
             })
             .collect()
     }
@@ -1297,12 +1306,15 @@ mod tests {
     fn scripts_dom_changes_and_hit_testing() {
         let mut page = Page::new(
             "<p id=t>hello</p><script>a()</script><script src=x.js></script>\
-             <script type=module>m()</script><script type=text/plain>no</script>",
+             <script type=module>m()</script><script type=text/plain>no</script>\
+             <script nomodule>legacy()</script>",
         );
         let scripts = page.scripts();
-        assert_eq!(scripts.len(), 2);
+        assert_eq!(scripts.len(), 3, "nomodule and text/plain are skipped");
         assert_eq!(scripts[0].text, "a()");
         assert_eq!(scripts[1].src.as_deref(), Some("x.js"));
+        assert!(!scripts[1].module && scripts[2].module);
+        assert_eq!(scripts[2].text, "m()");
 
         let list = page.layout(400.0, &ApproxMeasurer);
         let rect = list.items.iter().find_map(|i| match i {
