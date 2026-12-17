@@ -386,3 +386,126 @@ fn es_modules_import_from_fetched_sources() {
     assert_eq!(log.len(), 3, "{log:?}");
     assert!(log[0].contains("react") && log[1].contains("missing.js") && log[2].contains("boom"));
 }
+
+#[test]
+fn web_platform_prelude() {
+    let (mut r, mut d) = realm(
+        "<div id=x data-user-id=7 data-x=1></div><form id=f><input name=q value=a><input type=checkbox name=c checked></form>",
+    );
+    let cases: &[(&str, &str)] = &[
+        // URL / URLSearchParams
+        (
+            "new URL('../a/b?x=1#h', 'https://e.test/d/p').href",
+            "https://e.test/a/b?x=1#h",
+        ),
+        (
+            "const u = new URL('https://e.test:8080/p?a=1&b=2'); u.searchParams.set('a', 'x y'); u.href",
+            "https://e.test:8080/p?a=x+y&b=2",
+        ),
+        (
+            "u.search = '?z=9'; u.searchParams.get('z') + u.host + u.origin",
+            "9e.test:8080https://e.test:8080",
+        ),
+        (
+            "u.hash = 'top'; u.pathname = '/q'; String(u)",
+            "https://e.test:8080/q?z=9#top",
+        ),
+        (
+            "URL.canParse('nope') + ' ' + URL.canParse('/x', 'https://e.test')",
+            "false true",
+        ),
+        (
+            "try { new URL('nope') } catch (e) { e instanceof TypeError }",
+            "true",
+        ),
+        (
+            "const p = new URLSearchParams('?a=1&a=2&b=%C3%BC+x'); p.getAll('a').join() + p.get('b') + p.size",
+            "1,2ü x3",
+        ),
+        (
+            "new URLSearchParams({ q: 'a&b', n: 1 }).toString()",
+            "q=a%26b&n=1",
+        ),
+        ("[...new URLSearchParams([['k','v']])].join()", "k,v"),
+        // Text encoding and base64
+        (
+            "Array.from(new TextEncoder().encode('aü€😀')).join()",
+            "97,195,188,226,130,172,240,159,152,128",
+        ),
+        (
+            "new TextDecoder().decode(new TextEncoder().encode('aü€😀'))",
+            "aü€😀",
+        ),
+        (
+            "new TextDecoder().decode(new Uint8Array([0x61, 0xff, 0x62]))",
+            "a\u{fffd}b",
+        ),
+        (
+            "try { new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array([0xc3])) } catch (e) { 'fatal' }",
+            "fatal",
+        ),
+        (
+            "btoa('hello!?') + ' ' + atob('aGVsbG8hPw==')",
+            "aGVsbG8hPw== hello!?",
+        ),
+        (
+            "try { btoa('€') } catch (e) { e.name }",
+            "InvalidCharacterError",
+        ),
+        // crypto
+        (
+            "const a = crypto.getRandomValues(new Uint8Array(32)); a.length + ' ' + a.some(x => x !== 0)",
+            "32 true",
+        ),
+        (
+            "/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(crypto.randomUUID())",
+            "true",
+        ),
+        ("crypto.randomUUID() !== crypto.randomUUID()", "true"),
+        // AbortController
+        (
+            "const c = new AbortController(); let seen = ''; c.signal.addEventListener('abort', () => seen += 'L'); c.signal.onabort = () => seen += 'H'; c.abort(); seen + c.signal.aborted + c.signal.reason.name",
+            "HLtrueAbortError",
+        ),
+        // structuredClone
+        (
+            "const o = { d: new Date(5), m: new Map([[1, { z: [1] }]]) }; o.self = o; const k = structuredClone(o); (k !== o) + ' ' + (k.self === k) + ' ' + k.d.getTime() + ' ' + k.m.get(1).z[0]",
+            "true true 5 1",
+        ),
+        (
+            "try { structuredClone(() => 1) } catch (e) { e.name }",
+            "DataCloneError",
+        ),
+        // dataset
+        (
+            "const x = document.getElementById('x'); x.dataset.userId + Object.keys(x.dataset).join()",
+            "7userId,x",
+        ),
+        (
+            "x.dataset.fooBar = 'q'; delete x.dataset.x; x.getAttribute('data-foo-bar') + x.hasAttribute('data-x')",
+            "qfalse",
+        ),
+        // Events, Headers, FormData, misc
+        (
+            "const ke = new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true }); ke.key + ke.ctrlKey + ke.shiftKey + (ke instanceof Event) + ke.type",
+            "Entertruefalsetruekeydown",
+        ),
+        (
+            "const h = new Headers({ 'X-A': '1' }); h.append('x-a', '2'); h.get('x-a') + h.has('X-A')",
+            "1, 2true",
+        ),
+        (
+            "[...new FormData(document.getElementById('f'))].join(';')",
+            "q,a;c,on",
+        ),
+        (
+            "typeof MutationObserver + typeof IntersectionObserver + typeof ResizeObserver + typeof customElements + screen.colorDepth",
+            "functionfunctionfunctionobject24",
+        ),
+        ("new Image(3).tagName", "IMG"),
+    ];
+    for (src, want) in cases {
+        assert_eq!(ev(&mut r, &mut d, src), *want, "{src}");
+    }
+    assert!(r.take_console().is_empty(), "prelude ran without errors");
+}

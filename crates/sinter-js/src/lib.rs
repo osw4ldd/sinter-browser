@@ -17,6 +17,7 @@ mod geometry;
 mod host;
 mod media;
 pub mod modules;
+mod prelude;
 mod window;
 mod xhr;
 
@@ -161,6 +162,7 @@ impl Realm {
         };
         host.borrow_mut().protos = Some(protos);
         window::install(&mut ctx);
+        prelude::install(&mut ctx);
         Realm {
             ctx,
             host,

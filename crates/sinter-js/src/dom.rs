@@ -848,6 +848,17 @@ pub(crate) fn node_proto(ctx: &mut Context) -> JsObject {
         with_doc_mut(ctx, |d| d.remove_attr(id, &name));
         Ok(JsValue::undefined())
     });
+    method(ctx, &p, "getAttributeNames", 0, |ctx, id, _| {
+        let names: Vec<String> = with_doc(ctx, |d| match &d.node(id).kind {
+            NodeKind::Element { attrs, .. } => attrs.iter().map(|a| a.name.clone()).collect(),
+            _ => Vec::new(),
+        });
+        let arr = JsArray::new(ctx)?;
+        for n in names {
+            arr.push(js_str(&n), ctx)?;
+        }
+        Ok(arr.into())
+    });
     method(ctx, &p, "hasAttribute", 1, |ctx, id, args| {
         let name = arg_string(args, 0, ctx)?.to_ascii_lowercase();
         Ok(with_doc(ctx, |d| d.attr(id, &name).is_some()).into())
