@@ -835,6 +835,15 @@ impl App {
             self.browser.tabs[tab].scroll_y = y.max(0.0);
             self.invalidate();
         }
+        if !fx.history.is_empty() {
+            let moves = self.browser.script_history(tab, fx.history);
+            if tab == self.browser.active {
+                self.invalidate(); // the address bar shows the new URL
+            }
+            for delta in moves {
+                self.go(tab, delta);
+            }
+        }
         if let Some(url) = fx.navigate {
             let req = self.browser.navigate_tab(tab, url);
             self.start_load(req);
@@ -1271,14 +1280,29 @@ impl App {
     }
 
     fn back(&mut self) {
-        if let Some(req) = self.browser.go_back() {
-            self.start_load(req);
-        }
+        self.go(self.browser.active, -1);
     }
 
     fn forward(&mut self) {
-        if let Some(req) = self.browser.go_forward() {
-            self.start_load(req);
+        self.go(self.browser.active, 1);
+    }
+
+    /// Moves tab `tab` through its history: a load, or a same-document traversal.
+    fn go(&mut self, tab: usize, delta: i32) {
+        match self.browser.go(tab, delta) {
+            Some(browser::Traversal::Load(req)) if tab == self.browser.active => {
+                self.begin_load(req);
+            }
+            Some(browser::Traversal::Load(req)) => self.start_load(req),
+            Some(browser::Traversal::SameDocument(fx)) => {
+                if tab == self.browser.active {
+                    self.cache = None;
+                    self.smooth = None;
+                    self.invalidate();
+                }
+                self.apply_js(tab, fx);
+            }
+            None => {}
         }
     }
 

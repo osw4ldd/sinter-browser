@@ -88,6 +88,29 @@ pub struct Document {
     nodes: Vec<Node>,
     generation: u64,
     state: ElementState,
+    /// Changes recorded for `MutationObserver` while recording is on.
+    mutations: Option<Vec<Mutation>>,
+}
+
+/// One recorded tree change (DOM §4.3.2 mutation records, before observer matching).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mutation {
+    /// Children were added to or removed from `target`.
+    ChildList {
+        target: NodeId,
+        added: Vec<NodeId>,
+        removed: Vec<NodeId>,
+        previous_sibling: Option<NodeId>,
+        next_sibling: Option<NodeId>,
+    },
+    /// Attribute `name` of `target` was set or removed; `old_value` is `None` if it was absent.
+    Attribute {
+        target: NodeId,
+        name: String,
+        old_value: Option<String>,
+    },
+    /// The data of text or comment node `target` changed.
+    CharacterData { target: NodeId, old_value: String },
 }
 
 /// Elements without content or end tag (HTML §13.1.2).
@@ -358,6 +381,44 @@ impl Document {
         self.generation += 1;
     }
 
+    /// Starts or stops recording [`Mutation`]s (stopping drops unread ones).
+    pub fn record_mutations(&mut self, on: bool) {
+        self.mutations = on.then(|| self.mutations.take().unwrap_or_default());
+    }
+
+    /// Takes the mutations recorded since the last call.
+    pub fn take_mutations(&mut self) -> Vec<Mutation> {
+        self.mutations
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    fn record(&mut self, m: Mutation) {
+        if let Some(log) = &mut self.mutations {
+            log.push(m);
+        }
+    }
+
+    fn record_children(
+        &mut self,
+        target: NodeId,
+        added: Vec<NodeId>,
+        removed: Vec<NodeId>,
+        previous_sibling: Option<NodeId>,
+        next_sibling: Option<NodeId>,
+    ) {
+        if !added.is_empty() || !removed.is_empty() {
+            self.record(Mutation::ChildList {
+                target,
+                added,
+                removed,
+                previous_sibling,
+                next_sibling,
+            });
+        }
+    }
+
     /// New detached element (`local_name` is lowercased, as in HTML documents).
     pub fn create_element(&mut self, local_name: &str) -> NodeId {
         self.push(NodeKind::Element {
@@ -378,8 +439,13 @@ impl Document {
 
     /// Removes `id` from its parent (no-op when detached).
     pub fn detach(&mut self, id: NodeId) {
+        if self.node(id).parent.is_none() {
+            return;
+        }
+        let (prev, next) = (self.previous_sibling(id), self.next_sibling(id));
         if let Some(p) = self.nodes[id.index()].parent.take() {
             self.nodes[p.index()].children.retain(|&c| c != id);
+            self.record_children(p, Vec::new(), vec![id], prev, next);
             self.touch();
         }
     }
@@ -413,7 +479,9 @@ impl Document {
             .and_then(|r| siblings.iter().position(|&s| s == r))
             .unwrap_or(siblings.len());
         siblings.insert(at, child);
+        let prev = at.checked_sub(1).map(|i| siblings[i]);
         self.nodes[child.index()].parent = Some(parent);
+        self.record_children(parent, vec![child], Vec::new(), prev, reference);
         self.touch();
         Ok(())
     }
@@ -427,27 +495,45 @@ impl Document {
     pub fn set_attr(&mut self, id: NodeId, name: &str, value: &str) {
         let name = name.to_ascii_lowercase();
         if let NodeKind::Element { attrs, .. } = &mut self.nodes[id.index()].kind {
-            match attrs.iter_mut().find(|a| a.name == name) {
-                Some(a) if a.value == value => return,
-                Some(a) => a.value = value.to_owned(),
-                None => attrs.push(Attribute {
-                    name,
-                    value: value.to_owned(),
-                }),
+            let (old, changed) = match attrs.iter_mut().find(|a| a.name == name) {
+                Some(a) if a.value == value => (Some(a.value.clone()), false),
+                Some(a) => (
+                    Some(std::mem::replace(&mut a.value, value.to_owned())),
+                    true,
+                ),
+                None => {
+                    attrs.push(Attribute {
+                        name: name.clone(),
+                        value: value.to_owned(),
+                    });
+                    (None, true)
+                }
+            };
+            // Setting an attribute to its current value is still a mutation (DOM §4.9.2).
+            self.record(Mutation::Attribute {
+                target: id,
+                name,
+                old_value: old,
+            });
+            if changed {
+                self.touch();
             }
-            self.touch();
         }
     }
 
     /// Removes an attribute if present.
     pub fn remove_attr(&mut self, id: NodeId, name: &str) {
         let name = name.to_ascii_lowercase();
-        if let NodeKind::Element { attrs, .. } = &mut self.nodes[id.index()].kind {
-            let before = attrs.len();
-            attrs.retain(|a| a.name != name);
-            if attrs.len() != before {
-                self.touch();
-            }
+        if let NodeKind::Element { attrs, .. } = &mut self.nodes[id.index()].kind
+            && let Some(i) = attrs.iter().position(|a| a.name == name)
+        {
+            let old = attrs.remove(i).value;
+            self.record(Mutation::Attribute {
+                target: id,
+                name,
+                old_value: Some(old),
+            });
+            self.touch();
         }
     }
 
@@ -455,25 +541,35 @@ impl Document {
     pub fn set_text_content(&mut self, id: NodeId, text: &str) {
         match &mut self.nodes[id.index()].kind {
             NodeKind::Text(t) | NodeKind::Comment(t) => {
-                *t = text.to_owned();
+                let old = std::mem::replace(t, text.to_owned());
+                self.record(Mutation::CharacterData {
+                    target: id,
+                    old_value: old,
+                });
                 self.touch();
             }
             NodeKind::Element { .. } | NodeKind::Document => {
-                self.remove_children(id);
+                let removed = self.remove_children(id);
+                let mut added = Vec::new();
                 if !text.is_empty() {
                     let t = self.create_text(text);
-                    let _ = self.append_child(id, t);
+                    self.nodes[t.index()].parent = Some(id);
+                    self.nodes[id.index()].children.push(t);
+                    added.push(t);
                 }
+                self.record_children(id, added, removed, None, None);
                 self.touch();
             }
             NodeKind::Doctype { .. } => {}
         }
     }
 
-    fn remove_children(&mut self, id: NodeId) {
-        for c in std::mem::take(&mut self.nodes[id.index()].children) {
+    fn remove_children(&mut self, id: NodeId) -> Vec<NodeId> {
+        let children = std::mem::take(&mut self.nodes[id.index()].children);
+        for &c in &children {
             self.nodes[c.index()].parent = None;
         }
+        children
     }
 
     /// `innerHTML` setter: parses `html` as a fragment in the context of element `id`.
@@ -489,7 +585,7 @@ impl Document {
         let rc =
             html5ever::parse_fragment(RcDom::default(), Default::default(), name, Vec::new(), true)
                 .one(html);
-        self.remove_children(id);
+        let removed = self.remove_children(id);
         // The fragment parser wraps the result in a synthetic <html> element.
         let root = rc.document.children.borrow().first().cloned();
         if let Some(root) = root {
@@ -497,6 +593,8 @@ impl Document {
                 self.import(child, Some(id));
             }
         }
+        let added = self.node(id).children.clone();
+        self.record_children(id, added, removed, None, None);
         self.touch();
     }
 
@@ -652,5 +750,54 @@ mod tests {
         };
         assert_eq!(attrs.len(), 2);
         assert_eq!(attrs[0].value, "https://example.com");
+    }
+
+    #[test]
+    fn records_mutations_only_while_on() {
+        let mut d = Document::parse_html("<ul id=a><li id=x></li></ul><ol id=b></ol>");
+        let (a, b, x) = (
+            d.element_by_id("a").unwrap(),
+            d.element_by_id("b").unwrap(),
+            d.element_by_id("x").unwrap(),
+        );
+        d.set_attr(a, "class", "off");
+        assert!(d.take_mutations().is_empty());
+        d.record_mutations(true);
+        // A move is a removal from the old parent, then an insertion into the new one.
+        d.append_child(b, x).unwrap();
+        d.set_attr(b, "class", "c");
+        d.remove_attr(a, "class");
+        assert_eq!(
+            d.take_mutations(),
+            vec![
+                Mutation::ChildList {
+                    target: a,
+                    added: vec![],
+                    removed: vec![x],
+                    previous_sibling: None,
+                    next_sibling: None,
+                },
+                Mutation::ChildList {
+                    target: b,
+                    added: vec![x],
+                    removed: vec![],
+                    previous_sibling: None,
+                    next_sibling: None,
+                },
+                Mutation::Attribute {
+                    target: b,
+                    name: "class".into(),
+                    old_value: None,
+                },
+                Mutation::Attribute {
+                    target: a,
+                    name: "class".into(),
+                    old_value: Some("off".into()),
+                },
+            ]
+        );
+        d.record_mutations(false);
+        d.set_attr(a, "id", "z");
+        assert!(d.take_mutations().is_empty());
     }
 }

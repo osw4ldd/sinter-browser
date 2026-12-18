@@ -15,6 +15,7 @@ mod dom;
 mod events;
 mod fetch_api;
 mod geometry;
+mod history;
 mod host;
 mod media;
 pub mod modules;
@@ -109,6 +110,17 @@ pub struct FetchResponse {
 /// Element border boxes in document CSS px (`[x, y, width, height]`), from layout.
 pub type Geometry = HashMap<NodeId, [f32; 4]>;
 
+/// A session-history change a script asked for; the embedder keeps the tab's list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoryOp {
+    /// `pushState`: a new entry for this document at this URL follows the current one.
+    Push(String),
+    /// `replaceState`: the current entry now has this URL.
+    Replace(String),
+    /// `history.go(delta)`, `back()` or `forward()`.
+    Go(i32),
+}
+
 /// Script loop-iteration cap: stops runaway `while (true)` loops from freezing the UI.
 const LOOP_LIMIT: u64 = 10_000_000;
 /// Timers run per [`Realm::run_timers`] call before yielding back to the embedder.
@@ -166,6 +178,12 @@ impl Realm {
             attr_handlers: HashMap::new(),
             timers: BTreeMap::new(),
             next_timer: 0,
+            history: vec![history::Entry {
+                url: location.clone(),
+                state: JsValue::null(),
+            }],
+            history_index: 0,
+            history_ops: Vec::new(),
             location,
             location_object: None,
             user_agent: options.user_agent,
@@ -184,6 +202,8 @@ impl Realm {
             page_size: options.viewport,
             scroll_request: None,
             media_watches: Vec::new(),
+            mutation_observers: Vec::new(),
+            mutation_delivery_queued: false,
         }));
         let modules = Rc::new(modules::PageModules::default());
         *modules.document_url.borrow_mut() = options.url.clone();
@@ -274,6 +294,8 @@ impl Realm {
     /// Runs `f` with `doc` lent to the realm, then drains the microtask queue.
     fn enter<R>(&mut self, doc: &mut Document, f: impl FnOnce(&mut Context) -> R) -> R {
         std::mem::swap(doc, &mut self.host.borrow_mut().doc);
+        // Changes made outside the realm (parser, embedder) are not reported to observers.
+        self.host.borrow_mut().doc.take_mutations();
         let r = f(&mut self.ctx);
         if let Err(e) = self.ctx.run_jobs() {
             report(&self.ctx, &e);
@@ -365,6 +387,18 @@ impl Realm {
     /// Navigation requested by script (`location.href = …`, link `click()`).
     pub fn take_navigation(&mut self) -> Option<String> {
         self.host.borrow_mut().navigation.take()
+    }
+
+    /// Session-history changes scripts made since the last call, in order.
+    pub fn take_history(&mut self) -> Vec<HistoryOp> {
+        std::mem::take(&mut self.host.borrow_mut().history_ops)
+    }
+
+    /// Moves `delta` entries within this document's own history (entries it created
+    /// with `pushState`) and fires `popstate`. `false` when there is no such entry,
+    /// and the embedder should load the target instead.
+    pub fn traverse_history(&mut self, doc: &mut Document, delta: i32) -> bool {
+        self.enter(doc, |ctx| history::traverse(ctx, delta))
     }
 
     /// `fetch()` calls waiting for the embedder.

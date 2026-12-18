@@ -306,18 +306,7 @@ fn install_navigator(ctx: &mut Context) {
     define_value(ctx, &nav, "webdriver", false.into());
     global_value(ctx, "navigator", nav.into());
 
-    let history = JsObject::with_object_proto(ctx.intrinsics());
-    define_value(ctx, &history, "length", 1.into());
-    define_value(ctx, &history, "state", JsValue::null());
-    for name in ["pushState", "replaceState", "back", "forward", "go"] {
-        define_fn(
-            ctx,
-            &history,
-            name,
-            0,
-            NativeFunction::from_fn_ptr(|_, _, _| Ok(JsValue::undefined())),
-        );
-    }
+    let history = crate::history::object(ctx);
     global_value(ctx, "history", history.into());
 }
 

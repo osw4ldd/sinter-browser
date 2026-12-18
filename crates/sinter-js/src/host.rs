@@ -57,6 +57,10 @@ pub(crate) struct Host {
     pub attr_handlers: HashMap<(NodeId, String), (String, JsValue)>,
     pub timers: BTreeMap<u32, Timer>,
     pub next_timer: u32,
+    /// This document's session-history entries and the current one.
+    pub history: Vec<crate::history::Entry>,
+    pub history_index: usize,
+    pub history_ops: Vec<crate::HistoryOp>,
     pub location: Url,
     pub location_object: Option<JsObject>,
     pub user_agent: String,
@@ -79,6 +83,10 @@ pub(crate) struct Host {
     pub scroll_request: Option<(f32, f32)>,
     /// `matchMedia()` lists with `change` listeners.
     pub media_watches: Vec<crate::media::Watch>,
+    /// `MutationObserver`s with at least one registration.
+    pub mutation_observers: Vec<JsObject>,
+    /// A delivery microtask is queued for `mutation_observers`.
+    pub mutation_delivery_queued: bool,
 }
 
 /// Who waits for a request the embedder performs.
@@ -125,10 +133,18 @@ pub(crate) fn with_doc<R>(ctx: &Context, f: impl FnOnce(&Document) -> R) -> R {
     f(&h.doc)
 }
 
-pub(crate) fn with_doc_mut<R>(ctx: &Context, f: impl FnOnce(&mut Document) -> R) -> R {
-    let h = host(ctx);
-    let mut h = h.borrow_mut();
-    f(&mut h.doc)
+/// Runs `f` on the document, then hands any recorded mutations to `MutationObserver`s.
+pub(crate) fn with_doc_mut<R>(ctx: &mut Context, f: impl FnOnce(&mut Document) -> R) -> R {
+    let (r, mutations) = {
+        let h = host(ctx);
+        let mut h = h.borrow_mut();
+        let r = f(&mut h.doc);
+        (r, h.doc.take_mutations())
+    };
+    if !mutations.is_empty() {
+        crate::platform::queue_mutations(ctx, mutations);
+    }
+    r
 }
 
 pub(crate) fn log(ctx: &Context, line: String) {

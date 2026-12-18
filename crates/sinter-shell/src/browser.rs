@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use sinter_js::{FetchRequest, FetchResponse, Realm, RealmOptions};
+use sinter_js::{FetchRequest, FetchResponse, HistoryOp, Realm, RealmOptions};
 use sinter_net::{Diagnostics, Url};
 use sinter_render::{NodeId, Page};
 
@@ -31,6 +31,19 @@ const SEARCH_URL: &str = "https://html.duckduckgo.com/html/?q=";
 pub struct Entry {
     pub url: String,
     pub scroll_y: f32,
+    /// Load id of the document this entry shows (`0` until loaded). Entries a script
+    /// added with `pushState` share their document's id, so moving between them is a
+    /// same-document traversal instead of a load.
+    pub doc: u64,
+}
+
+/// How a back/forward move is carried out.
+#[derive(Debug)]
+pub enum Traversal {
+    /// The target entry needs a load.
+    Load(LoadRequest),
+    /// The shown document moved to one of its own entries (`popstate` fired).
+    SameDocument(JsEffects),
 }
 
 /// A browsing context.
@@ -58,6 +71,8 @@ pub struct JsEffects {
     /// The DOM changed and was restyled: drop cached display lists.
     pub changed: bool,
     pub navigate: Option<String>,
+    /// Session-history changes (`pushState`, `history.back()`, ...), in order.
+    pub history: Vec<HistoryOp>,
     pub fetches: Vec<FetchRequest>,
     /// Document scroll offset a script asked for.
     pub scroll: Option<f32>,
@@ -69,7 +84,11 @@ pub type Boxes = Arc<HashMap<NodeId, [f32; 4]>>;
 impl Tab {
     fn new(url: String) -> Self {
         Tab {
-            history: vec![Entry { url, scroll_y: 0.0 }],
+            history: vec![Entry {
+                url,
+                scroll_y: 0.0,
+                doc: 0,
+            }],
             index: 0,
             page: None,
             title: None,
@@ -125,6 +144,7 @@ impl Tab {
         JsEffects {
             changed,
             navigate: realm.take_navigation(),
+            history: realm.take_history(),
             fetches: realm.take_fetches(),
             scroll: realm.take_scroll().map(|(_, y)| y),
         }
@@ -330,7 +350,11 @@ impl Browser {
         let idx = t.index;
         t.history[idx].scroll_y = t.scroll_y;
         t.history.truncate(idx + 1);
-        t.history.push(Entry { url, scroll_y: 0.0 });
+        t.history.push(Entry {
+            url,
+            scroll_y: 0.0,
+            doc: 0,
+        });
         t.index += 1;
         self.request(i)
     }
@@ -343,22 +367,53 @@ impl Browser {
         req
     }
 
-    pub fn go_back(&mut self) -> Option<LoadRequest> {
-        if !self.tab().can_go_back() {
-            return None;
+    /// Moves tab `i` by `delta` history entries; `None` when there is no such entry.
+    pub fn go(&mut self, i: usize, delta: i32) -> Option<Traversal> {
+        let t = &mut self.tabs[i];
+        let target = usize::try_from(t.index as i64 + i64::from(delta))
+            .ok()
+            .filter(|&n| n < t.history.len())?;
+        let idx = t.index;
+        t.history[idx].scroll_y = t.scroll_y;
+        let doc = t.history[idx].doc;
+        if doc != 0
+            && t.history[target].doc == doc
+            && t.pending.is_none()
+            && let (Some(page), Some(realm)) = (t.page.as_mut(), t.realm.as_mut())
+            && realm.traverse_history(page.document_mut(), delta)
+        {
+            t.index = target;
+            t.scroll_y = t.history[target].scroll_y;
+            return Some(Traversal::SameDocument(t.js_effects()));
         }
-        self.save_scroll();
-        self.tab_mut().index -= 1;
-        Some(self.request(self.active))
+        t.index = target;
+        Some(Traversal::Load(self.request(i)))
     }
 
-    pub fn go_forward(&mut self) -> Option<LoadRequest> {
-        if !self.tab().can_go_forward() {
-            return None;
+    /// Records what a script did to tab `i`'s session history. `Go` moves are returned
+    /// for the caller to carry out, in order.
+    pub fn script_history(&mut self, i: usize, ops: Vec<HistoryOp>) -> Vec<i32> {
+        let t = &mut self.tabs[i];
+        let mut moves = Vec::new();
+        for op in ops {
+            let idx = t.index;
+            match op {
+                HistoryOp::Push(url) => {
+                    t.history[idx].scroll_y = t.scroll_y;
+                    let doc = t.history[idx].doc;
+                    t.history.truncate(idx + 1);
+                    t.history.push(Entry {
+                        url,
+                        scroll_y: t.scroll_y,
+                        doc,
+                    });
+                    t.index += 1;
+                }
+                HistoryOp::Replace(url) => t.history[idx].url = url,
+                HistoryOp::Go(delta) => moves.push(delta),
+            }
         }
-        self.save_scroll();
-        self.tab_mut().index += 1;
-        Some(self.request(self.active))
+        moves
     }
 
     pub fn reload(&mut self) -> LoadRequest {
@@ -380,6 +435,7 @@ impl Browser {
         t.pending = None;
         let idx = t.index;
         t.history[idx].url = final_url;
+        t.history[idx].doc = id;
         t.title = page.title();
         t.scroll_y = t.history[idx].scroll_y;
         t.page = Some(page);
@@ -569,6 +625,42 @@ mod tests {
     }
 
     #[test]
+    fn push_state_entries_traverse_without_loading() {
+        let (mut b, r0) = Browser::new("https://a.test/".into());
+        b.finish(r0.id, "https://a.test/".into(), page(), None);
+        let scripts = sinter_js::PageScripts {
+            scripts: vec![sinter_js::PageScript::Classic(
+                "var pops = []; addEventListener('popstate', e => pops.push(e.state)); \
+                 history.pushState(2, '', '/two'); history.pushState(3, '', '/three'); \
+                 history.back()"
+                    .into(),
+            )],
+            modules: Vec::new(),
+        };
+        let fx = b
+            .tab_mut()
+            .start_scripts(&scripts, "test", (800.0, 600.0), None);
+        let moves = b.script_history(0, fx.history);
+        assert_eq!(moves, vec![-1], "history.back() is the embedder's move");
+        assert_eq!(b.tab().url(), "https://a.test/three");
+        assert_eq!(b.tab().history.len(), 3);
+        // The pushed entries share the loaded document: no load, popstate instead.
+        let Some(Traversal::SameDocument(_)) = b.go(0, -1) else {
+            panic!("same-document traversal");
+        };
+        assert_eq!(b.tab().url(), "https://a.test/two");
+        assert!(b.tab().pending.is_none());
+        let Some(Traversal::SameDocument(_)) = b.go(0, -1) else {
+            panic!("back to the loaded entry");
+        };
+        assert_eq!(b.tab().url(), "https://a.test/");
+        // A new navigation is another document: going back to it loads again.
+        let r1 = b.navigate("https://b.test/".into());
+        b.finish(r1.id, "https://b.test/".into(), page(), None);
+        assert!(matches!(b.go(0, -1), Some(Traversal::Load(_))));
+    }
+
+    #[test]
     fn history_back_forward_and_truncation() {
         let (mut b, r0) = Browser::new("https://a.test/".into());
         b.finish(r0.id, "https://a.test/".into(), page(), None);
@@ -576,7 +668,9 @@ mod tests {
         b.finish(r1.id, "https://b.test/".into(), page(), None);
         assert!(b.tab().can_go_back() && !b.tab().can_go_forward());
         b.tab_mut().scroll_y = 120.0;
-        let back = b.go_back().unwrap();
+        let Some(Traversal::Load(back)) = b.go(b.active, -1) else {
+            panic!("going back to another document loads it");
+        };
         assert_eq!(back.url, "https://a.test/");
         assert_eq!(b.tab().history[1].scroll_y, 120.0, "scroll saved on leave");
         let r = b.navigate("https://c.test/".into());
@@ -688,7 +782,7 @@ mod tests {
         assert_eq!(b.zoom(), 1.5, "same host keeps its zoom");
         b.navigate("https://other.org/".into());
         assert_eq!(b.zoom(), 1.0);
-        b.go_back();
+        b.go(b.active, -1);
         assert_eq!(b.zoom(), 1.5);
         b.set_zoom(1.0);
         assert_eq!(b.zoom(), 1.0);

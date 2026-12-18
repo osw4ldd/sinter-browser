@@ -9,7 +9,9 @@ use boa_engine::{
     js_string,
 };
 
-use crate::host::{define_fn, js_str, node_of, type_error, with_doc};
+use sinter_dom::{Mutation, NodeId};
+
+use crate::host::{define_fn, host, js_str, node_of, report, type_error, with_doc, wrap, wrap_opt};
 use crate::webapi::dom_exception;
 
 fn arg(args: &[JsValue], i: usize) -> JsValue {
@@ -388,8 +390,7 @@ fn install_dataset(ctx: &mut Context) -> JsResult<()> {
 
 // --- Observers ---------------------------------------------------------------------------
 // There is no live layout feedback yet: IntersectionObserver reports every target as
-// fully visible once, ResizeObserver reports each target's size once, and
-// MutationObserver never reports (it exists so that pages do not fail on it).
+// fully visible once, and ResizeObserver reports each target's size once.
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum ObserverKind {
@@ -689,24 +690,351 @@ fn install_observers(ctx: &mut Context) -> JsResult<()> {
         }),
         methods(false),
     )?;
-    let nothing = || NativeFunction::from_fn_ptr(|_, _, _| Ok(JsValue::undefined()));
     define_class(
         ctx,
         "MutationObserver",
         1,
-        NativeFunction::from_fn_ptr(|this, args, ctx| {
-            let proto = new_target_proto(this, "MutationObserver", ctx)?;
-            callback_arg(args, "MutationObserver")?;
-            let obj = JsObject::with_object_proto(ctx.intrinsics());
-            obj.set_prototype(Some(proto));
-            Ok(obj.into())
-        }),
+        NativeFunction::from_fn_ptr(construct_mutation_observer),
         vec![
-            ("observe", 1, nothing()),
-            ("disconnect", 0, nothing()),
-            ("takeRecords", 0, NativeFunction::from_fn_ptr(no_records)),
+            ("observe", 1, NativeFunction::from_fn_ptr(mutation_observe)),
+            (
+                "disconnect",
+                0,
+                NativeFunction::from_fn_ptr(mutation_disconnect),
+            ),
+            (
+                "takeRecords",
+                0,
+                NativeFunction::from_fn_ptr(mutation_take_records),
+            ),
         ],
     )
+}
+
+// --- MutationObserver ------------------------------------------------------------------------
+// Mutations are recorded by the document (`sinter_dom::Mutation`), matched against observer
+// registrations as they happen (so a later move of the target does not change who is told),
+// and delivered to callbacks in one microtask (DOM §4.3).
+
+#[derive(Debug, Clone, Default)]
+struct MutationOptions {
+    child_list: bool,
+    attributes: bool,
+    character_data: bool,
+    subtree: bool,
+    attribute_old_value: bool,
+    character_data_old_value: bool,
+    attribute_filter: Option<Vec<String>>,
+}
+
+impl MutationOptions {
+    /// Whether these options ask for `m`; `Some(true)` when they also want its old value.
+    fn wants(&self, m: &Mutation) -> Option<bool> {
+        match m {
+            Mutation::ChildList { .. } => self.child_list.then_some(false),
+            Mutation::Attribute { name, .. } => (self.attributes
+                && self
+                    .attribute_filter
+                    .as_ref()
+                    .is_none_or(|f| f.iter().any(|n| n == name)))
+            .then_some(self.attribute_old_value),
+            Mutation::CharacterData { .. } => {
+                self.character_data.then_some(self.character_data_old_value)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Trace, Finalize, JsData)]
+struct MutationObserverData {
+    callback: JsObject,
+    #[unsafe_ignore_trace]
+    registrations: Vec<(NodeId, MutationOptions)>,
+    /// Queued records, each with whether its old value is reported.
+    #[unsafe_ignore_trace]
+    records: Vec<(Mutation, bool)>,
+}
+
+fn mutation_target(m: &Mutation) -> NodeId {
+    match m {
+        Mutation::ChildList { target, .. }
+        | Mutation::Attribute { target, .. }
+        | Mutation::CharacterData { target, .. } => *target,
+    }
+}
+
+/// Queues `mutations` on the observers registered for them and schedules delivery.
+pub(crate) fn queue_mutations(ctx: &mut Context, mutations: Vec<Mutation>) {
+    let h = host(ctx);
+    let observers = h.borrow().mutation_observers.clone();
+    let mut queued = false;
+    for m in &mutations {
+        let target = mutation_target(m);
+        for obs in &observers {
+            let Some(mut o) = obs.downcast_mut::<MutationObserverData>() else {
+                continue;
+            };
+            // One record per observer, with the old value if any matching registration wants it.
+            let mut want: Option<bool> = None;
+            for (node, opts) in &o.registrations {
+                let applies = *node == target
+                    || (opts.subtree
+                        && with_doc(ctx, |d| d.is_inclusive_descendant(target, *node)));
+                if applies && let Some(old) = opts.wants(m) {
+                    want = Some(want.unwrap_or(false) || old);
+                }
+            }
+            if let Some(old) = want {
+                o.records.push((m.clone(), old));
+                queued = true;
+            }
+        }
+    }
+    if !queued || std::mem::replace(&mut h.borrow_mut().mutation_delivery_queued, true) {
+        return;
+    }
+    let deliver = NativeFunction::from_fn_ptr(|_, _, ctx| {
+        deliver_mutations(ctx);
+        Ok(JsValue::undefined())
+    })
+    .to_js_function(ctx.realm());
+    let scheduled = JsPromise::resolve(JsValue::undefined(), ctx)
+        .and_then(|p| p.then(Some(deliver), None, ctx));
+    if let Err(e) = scheduled {
+        h.borrow_mut().mutation_delivery_queued = false;
+        report(ctx, &e);
+    }
+}
+
+fn deliver_mutations(ctx: &mut Context) {
+    let h = host(ctx);
+    h.borrow_mut().mutation_delivery_queued = false;
+    let observers = h.borrow().mutation_observers.clone();
+    for obs in observers {
+        let (callback, records) = {
+            let Some(mut o) = obs.downcast_mut::<MutationObserverData>() else {
+                continue;
+            };
+            (o.callback.clone(), std::mem::take(&mut o.records))
+        };
+        if records.is_empty() {
+            continue;
+        }
+        let list = record_list(ctx, records);
+        if let Err(e) = callback.call(&obs.clone().into(), &[list, obs.clone().into()], ctx) {
+            report(ctx, &e);
+        }
+    }
+}
+
+fn record_list(ctx: &mut Context, records: Vec<(Mutation, bool)>) -> JsValue {
+    let values: Vec<JsValue> = records
+        .into_iter()
+        .map(|(m, old)| record_object(ctx, m, old).into())
+        .collect();
+    JsArray::from_iter(values, ctx).into()
+}
+
+/// A `MutationRecord` (DOM §4.3.5) as a plain object.
+fn record_object(ctx: &mut Context, m: Mutation, with_old: bool) -> JsObject {
+    let nodes = |ctx: &mut Context, ids: Vec<NodeId>| -> JsValue {
+        let values: Vec<JsValue> = ids.into_iter().map(|id| wrap(ctx, id)).collect();
+        JsArray::from_iter(values, ctx).into()
+    };
+    let (kind, target, added, removed, prev, next, name, old) = match m {
+        Mutation::ChildList {
+            target,
+            added,
+            removed,
+            previous_sibling,
+            next_sibling,
+        } => (
+            "childList",
+            target,
+            added,
+            removed,
+            previous_sibling,
+            next_sibling,
+            None,
+            None,
+        ),
+        Mutation::Attribute {
+            target,
+            name,
+            old_value,
+        } => (
+            "attributes",
+            target,
+            Vec::new(),
+            Vec::new(),
+            None,
+            None,
+            Some(name),
+            old_value.filter(|_| with_old),
+        ),
+        Mutation::CharacterData { target, old_value } => (
+            "characterData",
+            target,
+            Vec::new(),
+            Vec::new(),
+            None,
+            None,
+            None,
+            with_old.then_some(old_value),
+        ),
+    };
+    let fields = [
+        ("type", js_str(kind)),
+        ("target", wrap(ctx, target)),
+        ("addedNodes", nodes(ctx, added)),
+        ("removedNodes", nodes(ctx, removed)),
+        ("previousSibling", wrap_opt(ctx, prev)),
+        ("nextSibling", wrap_opt(ctx, next)),
+        (
+            "attributeName",
+            name.map_or(JsValue::null(), |n| js_str(&n)),
+        ),
+        ("attributeNamespace", JsValue::null()),
+        ("oldValue", old.map_or(JsValue::null(), |v| js_str(&v))),
+    ];
+    let record = JsObject::with_object_proto(ctx.intrinsics());
+    for (k, v) in fields {
+        let _ = record.set(JsString::from(k), v, false, ctx);
+    }
+    record
+}
+
+fn mutation_observer_of(this: &JsValue) -> JsResult<JsObject> {
+    this.as_object()
+        .filter(|o| o.downcast_ref::<MutationObserverData>().is_some())
+        .ok_or_else(|| type_error("Illegal invocation"))
+}
+
+fn construct_mutation_observer(
+    this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let proto = new_target_proto(this, "MutationObserver", ctx)?;
+    let callback = callback_arg(args, "MutationObserver")?;
+    Ok(JsObject::from_proto_and_data(
+        proto,
+        MutationObserverData {
+            callback,
+            registrations: Vec::new(),
+            records: Vec::new(),
+        },
+    )
+    .into())
+}
+
+fn mutation_options(v: &JsValue, ctx: &mut Context) -> JsResult<MutationOptions> {
+    const ERR: &str = "Failed to execute 'observe' on 'MutationObserver': ";
+    let get = |k: &str, ctx: &mut Context| -> JsResult<JsValue> {
+        match v.as_object() {
+            Some(o) => o.get(JsString::from(k), ctx),
+            None => Ok(JsValue::undefined()),
+        }
+    };
+    let flag = |k: &str, ctx: &mut Context| -> JsResult<Option<bool>> {
+        let v = get(k, ctx)?;
+        Ok((!v.is_undefined()).then(|| v.to_boolean()))
+    };
+    let attributes = flag("attributes", ctx)?;
+    let character_data = flag("characterData", ctx)?;
+    let attribute_old_value = flag("attributeOldValue", ctx)?.unwrap_or(false);
+    let character_data_old_value = flag("characterDataOldValue", ctx)?.unwrap_or(false);
+    let filter = get("attributeFilter", ctx)?;
+    let attribute_filter = if filter.is_undefined() {
+        None
+    } else {
+        let mut names = Vec::new();
+        for n in items(&filter, ctx)? {
+            names.push(n.to_string(ctx)?.to_std_string_escaped());
+        }
+        Some(names)
+    };
+    let wants_attributes = attribute_old_value || attribute_filter.is_some();
+    if attributes == Some(false) && wants_attributes {
+        return Err(type_error(&format!(
+            "{ERR}The options object may only set 'attributeOldValue' or 'attributeFilter' \
+             when 'attributes' is true or not present."
+        )));
+    }
+    if character_data == Some(false) && character_data_old_value {
+        return Err(type_error(&format!(
+            "{ERR}The options object may only set 'characterDataOldValue' when \
+             'characterData' is true or not present."
+        )));
+    }
+    let options = MutationOptions {
+        child_list: flag("childList", ctx)?.unwrap_or(false),
+        attributes: attributes.unwrap_or(wants_attributes),
+        character_data: character_data.unwrap_or(character_data_old_value),
+        subtree: flag("subtree", ctx)?.unwrap_or(false),
+        attribute_old_value,
+        character_data_old_value,
+        attribute_filter,
+    };
+    if !(options.child_list || options.attributes || options.character_data) {
+        return Err(type_error(&format!(
+            "{ERR}The options object must set at least one of 'attributes', 'characterData', \
+             or 'childList' to true."
+        )));
+    }
+    Ok(options)
+}
+
+fn mutation_observe(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let observer = mutation_observer_of(this)?;
+    let target = node_of(ctx, &arg(args, 0)).ok_or_else(|| {
+        type_error(
+            "Failed to execute 'observe' on 'MutationObserver': parameter 1 is not of type 'Node'.",
+        )
+    })?;
+    let options = mutation_options(&arg(args, 1), ctx)?;
+    if let Some(mut o) = observer.downcast_mut::<MutationObserverData>() {
+        match o.registrations.iter_mut().find(|(n, _)| *n == target) {
+            Some(r) => r.1 = options,
+            None => o.registrations.push((target, options)),
+        }
+    }
+    let h = host(ctx);
+    let mut h = h.borrow_mut();
+    if !h
+        .mutation_observers
+        .iter()
+        .any(|o| JsObject::equals(o, &observer))
+    {
+        h.mutation_observers.push(observer);
+    }
+    h.doc.record_mutations(true);
+    Ok(JsValue::undefined())
+}
+
+fn mutation_disconnect(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let observer = mutation_observer_of(this)?;
+    if let Some(mut o) = observer.downcast_mut::<MutationObserverData>() {
+        o.registrations.clear();
+        o.records.clear();
+    }
+    let h = host(ctx);
+    let mut h = h.borrow_mut();
+    h.mutation_observers
+        .retain(|o| !JsObject::equals(o, &observer));
+    if h.mutation_observers.is_empty() {
+        h.doc.record_mutations(false);
+    }
+    Ok(JsValue::undefined())
+}
+
+fn mutation_take_records(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let observer = mutation_observer_of(this)?;
+    let records = observer
+        .downcast_mut::<MutationObserverData>()
+        .map(|mut o| std::mem::take(&mut o.records))
+        .unwrap_or_default();
+    Ok(record_list(ctx, records))
 }
 
 // --- customElements --------------------------------------------------------------------------

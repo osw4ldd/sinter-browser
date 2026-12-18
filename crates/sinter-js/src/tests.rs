@@ -663,3 +663,130 @@ fn web_platform_apis() {
         "web APIs installed without errors"
     );
 }
+
+#[test]
+fn mutation_observer_reports_changes() {
+    let (mut r, mut d) = realm("<div id=box><p id=a>one</p><p id=b>two</p></div>");
+    ev(
+        &mut r,
+        &mut d,
+        "var log = []; var box = document.getElementById('box'); \
+         var mo = new MutationObserver((records, observer) => { \
+           log.push(observer === mo); \
+           for (const m of records) log.push([m.type, m.target.id || m.target.nodeName, \
+             m.addedNodes.length, m.removedNodes.length, m.attributeName, m.oldValue].join(':')); \
+         }); \
+         mo.observe(box, { childList: true, attributes: true, attributeOldValue: true, \
+           subtree: true, characterDataOldValue: true }); \
+         const p = document.createElement('p'); p.id = 'c'; box.appendChild(p); \
+         box.setAttribute('class', 'x'); box.setAttribute('class', 'y'); \
+         document.getElementById('a').remove(); \
+         document.getElementById('b').firstChild.data = 'TWO'; \
+         log.push('sync')",
+    );
+    assert_eq!(
+        ev(&mut r, &mut d, "log.join(' | ')"),
+        "sync | true | childList:box:1:0:: | attributes:box:0:0:class: | \
+         attributes:box:0:0:class:x | childList:box:0:1:: | characterData:#text:0:0::two"
+    );
+    // Delivery is a microtask: it runs before a later promise continuation.
+    ev(
+        &mut r,
+        &mut d,
+        "log = []; box.className = 'z'; Promise.resolve().then(() => log.push('then'))",
+    );
+    assert_eq!(
+        ev(&mut r, &mut d, "log.join(' | ')"),
+        "true | attributes:box:0:0:class:y | then"
+    );
+    // takeRecords empties the queue; disconnect stops reporting.
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "log = []; box.innerHTML = '<i>x</i>'; const t = mo.takeRecords(); \
+             mo.disconnect(); box.id = 'gone'; \
+             t.length + ':' + t[0].type + ':' + t[0].addedNodes[0].nodeName + ':' + t[0].removedNodes.length"
+        ),
+        "1:childList:I:2"
+    );
+    assert_eq!(ev(&mut r, &mut d, "log.length"), "0");
+}
+
+#[test]
+fn mutation_observer_options() {
+    let (mut r, mut d) = realm("<div id=box><span id=s></span></div>");
+    // Without subtree only the target itself is watched; the attribute filter narrows it.
+    ev(
+        &mut r,
+        &mut d,
+        "var log = []; var box = document.getElementById('box'); \
+         new MutationObserver(rs => rs.forEach(m => log.push(m.type + ':' + m.attributeName + ':' + m.oldValue))) \
+           .observe(box, { attributeFilter: ['data-x'] }); \
+         box.setAttribute('data-y', '1'); box.setAttribute('data-x', '2'); \
+         document.getElementById('s').setAttribute('data-x', '3')",
+    );
+    assert_eq!(ev(&mut r, &mut d, "log.join()"), "attributes:data-x:null");
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "const errs = []; \
+             for (const o of [{}, { attributes: false, attributeOldValue: true }]) \
+               try { new MutationObserver(() => {}).observe(box, o) } catch (e) { errs.push(e.name) } \
+             try { new MutationObserver(() => {}).observe({}, { childList: true }) } catch (e) { errs.push(e.name) } \
+             errs.join()"
+        ),
+        "TypeError,TypeError,TypeError"
+    );
+}
+
+#[test]
+fn history_push_replace_and_traverse() {
+    let (mut r, mut d) = realm("<p>spa</p>");
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "var log = []; \
+             addEventListener('popstate', e => log.push('pop:' + JSON.stringify(e.state) + ':' + location.pathname)); \
+             addEventListener('hashchange', e => log.push('hash:' + e.oldURL.split('#')[1] + '>' + e.newURL.split('#')[1])); \
+             const obj = { page: 1 }; history.pushState(obj, '', 'one?x=1'); obj.page = 99; \
+             history.pushState({ page: 2 }, '', '/two'); \
+             history.replaceState({ page: 3 }, '', '/three#a'); \
+             history.pushState(null, '', '#b'); \
+             [location.href, history.length, JSON.stringify(history.state)].join()"
+        ),
+        "https://example.test/three#b,4,null"
+    );
+    assert_eq!(
+        r.take_history(),
+        vec![
+            HistoryOp::Push("https://example.test/dir/one?x=1".into()),
+            HistoryOp::Push("https://example.test/two".into()),
+            HistoryOp::Replace("https://example.test/three#a".into()),
+            HistoryOp::Push("https://example.test/three#b".into()),
+        ]
+    );
+    // Back to #a: only the fragment differs, so hashchange follows popstate.
+    assert!(r.traverse_history(&mut d, -1));
+    // Back to the first pushed entry: its state was cloned when pushed.
+    assert!(r.traverse_history(&mut d, -1));
+    assert!(!r.traverse_history(&mut d, -5), "no such entry");
+    assert_eq!(
+        ev(&mut r, &mut d, "log.join(' | ')"),
+        "pop:{\"page\":3}:/three | hash:b>a | pop:{\"page\":1}:/dir/one"
+    );
+    // back/forward/go are requests for the embedder; cross-origin URLs are refused.
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "history.back(); history.go(2); \
+             try { history.pushState(null, '', 'https://evil.test/') } catch (e) { e.name }"
+        ),
+        "SecurityError"
+    );
+    assert_eq!(r.take_history(), vec![HistoryOp::Go(-1), HistoryOp::Go(2)]);
+    assert_eq!(ev(&mut r, &mut d, "location.pathname"), "/dir/one");
+}
