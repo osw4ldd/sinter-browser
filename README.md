@@ -37,7 +37,7 @@ from the web standards (WHATWG, W3C, IETF) in Rust, with three goals:
    will be measured against mainstream browsers on every milestone.
 2. **Private by default.** Encrypted DNS, Encrypted Client Hello, no telemetry, no account,
    search engines that work without tracking.
-3. **Safe code.** Written in Rust (except a small JavaScript layer for some web APIs); the engine crates forbid `unsafe`, and the few `unsafe`
+3. **Safe code.** Written entirely in Rust; the engine crates forbid `unsafe`, and the few `unsafe`
    blocks in the Windows shell (Win32/COM calls) each carry a `// SAFETY:` explanation.
 
 Sinter does not aim to replace mainstream browsers for every site soon. The first target is
@@ -50,7 +50,7 @@ the reading web: articles, news, Wikipedia, documentation, forums and search.
 | Platform | Windows 10/11 x64 only (the engine crates are platform-neutral; other shells may follow) |
 | Releases | None yet; build from source |
 | Daily use | Not recommended yet |
-| Tests | 145 unit tests; `cargo clippy` and `cargo deny` clean |
+| Tests | 146 unit tests; `cargo clippy` and `cargo deny` clean |
 
 Progress is tracked milestone by milestone in [docs/architecture.md](docs/architecture.md),
 with screenshots in [design/screenshots](design/screenshots).
@@ -79,8 +79,8 @@ with screenshots in [design/screenshots](design/screenshots).
 - Classic scripts and ES modules (`import`/`export`).
 - Common web APIs: `URL`, `URLSearchParams`, `TextEncoder`/`TextDecoder`, `atob`/`btoa`,
   `crypto.getRandomValues`, `AbortController`, `structuredClone`, `dataset`, `FormData`,
-  `Headers`/`Request`/`Response`. Most of these are a small JavaScript layer
-  (`prelude.js`) on top of native helpers.
+  `Headers`/`Request`/`Response`, `EventTarget`, `DOMException`, event constructors
+  (`MouseEvent`, `KeyboardEvent`, ...) and `customElements`, all implemented natively in Rust.
 - DOM reading and mutation, events, timers, `requestAnimationFrame`, `localStorage`,
   same-origin `fetch()` and `XMLHttpRequest` with request bodies and custom headers.
 - Layout geometry (`getBoundingClientRect`, `offset*`, scrolling APIs), `matchMedia`.

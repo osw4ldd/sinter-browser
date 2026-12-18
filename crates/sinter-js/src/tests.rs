@@ -442,7 +442,7 @@ fn es_modules_import_from_fetched_sources() {
 }
 
 #[test]
-fn web_platform_prelude() {
+fn web_platform_apis() {
     let (mut r, mut d) = realm(
         "<div id=x data-user-id=7 data-x=1></div><form id=f><input name=q value=a><input type=checkbox name=c checked></form>",
     );
@@ -594,6 +594,20 @@ fn web_platform_prelude() {
             "typeof MutationObserver + typeof IntersectionObserver + typeof ResizeObserver + typeof customElements + screen.colorDepth",
             "functionfunctionfunctionobject24",
         ),
+        (
+            "const sc = structuredClone({ s: new Set(['a']), u8: new Uint8Array([7, 8]).subarray(1), e: new RangeError('r'), n: null }); \
+             [sc.s.has('a'), sc.u8.length + ':' + sc.u8[0], sc.e instanceof RangeError, sc.e.message, sc.n, typeof document.dataset].join()",
+            "true,1:8,true,r,,undefined",
+        ),
+        (
+            "let ceErr = ''; try { structuredClone(new (class Foo {})()) } catch (e) { ceErr = e.name + e.code } \
+             class XEl extends HTMLElement {} let ready = ''; customElements.whenDefined('x-el').then(c => ready = c === XEl); \
+             customElements.define('x-el', XEl); try { customElements.define('bad', XEl) } catch (e) { ceErr += ' ' + e.name } \
+             try { customElements.define('x-el', class extends HTMLElement {}) } catch (e) { ceErr += ' ' + e.name } \
+             new IntersectionObserver(() => {}, { threshold: [0, 1] }).thresholds.join('|') + ' ' + customElements.getName(XEl) + ' ' + ceErr",
+            "0|1 x-el DataCloneError25 SyntaxError NotSupportedError",
+        ),
+        ("String(ready)", "true"),
         ("new Image(3).tagName", "IMG"),
         (
             "const r = new TextEncoder().encodeInto('aü', new Uint8Array(2)); r.read + ',' + r.written",
@@ -608,5 +622,8 @@ fn web_platform_prelude() {
     for (src, want) in cases {
         assert_eq!(ev(&mut r, &mut d, src), *want, "{src}");
     }
-    assert!(r.take_console().is_empty(), "prelude ran without errors");
+    assert!(
+        r.take_console().is_empty(),
+        "web APIs installed without errors"
+    );
 }

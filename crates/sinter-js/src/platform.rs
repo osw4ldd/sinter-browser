@@ -1,0 +1,877 @@
+//! `structuredClone`, `HTMLElement.prototype.dataset`, the observers
+//! (`IntersectionObserver`, `ResizeObserver`, `MutationObserver`) and
+//! `customElements`.
+
+use boa_engine::object::builtins::{JsArray, JsFunction, JsPromise, JsProxy};
+use boa_engine::property::PropertyDescriptor;
+use boa_engine::{
+    Context, Finalize, JsData, JsObject, JsResult, JsString, JsValue, NativeFunction, Trace,
+    js_string,
+};
+
+use crate::host::{define_fn, js_str, node_of, type_error, with_doc};
+use crate::webapi::dom_exception;
+
+fn arg(args: &[JsValue], i: usize) -> JsValue {
+    args.get(i).cloned().unwrap_or_default()
+}
+
+fn global(name: &str, ctx: &mut Context) -> JsResult<JsValue> {
+    ctx.global_object().get(JsString::from(name), ctx)
+}
+
+/// `obj[name](...args)`.
+fn call_method(
+    obj: &JsValue,
+    name: &str,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let o = obj.as_object().ok_or_else(|| type_error(name))?;
+    let f = o.get(JsString::from(name), ctx)?;
+    f.as_callable()
+        .ok_or_else(|| type_error(&format!("{name} is not a function")))?
+        .call(obj, args, ctx)
+}
+
+/// `new globalThis[name](...args)`.
+fn construct(name: &str, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let ctor = global(name, ctx)?;
+    let ctor = ctor
+        .as_object()
+        .filter(JsObject::is_constructor)
+        .ok_or_else(|| type_error(name))?;
+    Ok(ctor.construct(args, None, ctx)?.into())
+}
+
+/// The items of an iterable, through `Array.from`.
+fn items(v: &JsValue, ctx: &mut Context) -> JsResult<Vec<JsValue>> {
+    let arr = call_method(&global("Array", ctx)?, "from", std::slice::from_ref(v), ctx)?;
+    let arr = JsArray::from_object(arr.as_object().ok_or_else(|| type_error("Array.from"))?)?;
+    (0..arr.length(ctx)?).map(|i| arr.get(i, ctx)).collect()
+}
+
+fn instance_of(v: &JsValue, ctor: &str, ctx: &mut Context) -> JsResult<bool> {
+    let c = global(ctor, ctx)?;
+    if !c.is_callable() {
+        return Ok(false);
+    }
+    v.instance_of(&c, ctx)
+}
+
+// --- structuredClone -----------------------------------------------------------------
+
+struct Cloner {
+    /// Originals and their copies, for shared and cyclic references.
+    seen: Vec<(JsObject, JsObject)>,
+}
+
+impl Cloner {
+    fn fail(what: &str, ctx: &mut Context) -> boa_engine::JsError {
+        dom_exception(
+            ctx,
+            &format!("{what} could not be cloned."),
+            "DataCloneError",
+        )
+    }
+
+    fn remember(&mut self, from: &JsObject, to: &JsValue) {
+        if let Some(to) = to.as_object() {
+            self.seen.push((from.clone(), to));
+        }
+    }
+
+    fn clone(&mut self, v: &JsValue, ctx: &mut Context) -> JsResult<JsValue> {
+        if v.is_symbol() {
+            return Err(Self::fail("Symbol", ctx));
+        }
+        let Some(o) = v.as_object() else {
+            return Ok(v.clone());
+        };
+        if o.is_callable() {
+            return Err(Self::fail("Function", ctx));
+        }
+        if let Some((_, copy)) = self
+            .seen
+            .iter()
+            .find(|(from, _)| JsObject::equals(from, &o))
+        {
+            return Ok(copy.clone().into());
+        }
+        if o.is_array() {
+            let out = JsArray::new(ctx)?;
+            self.remember(&o, &out.clone().into());
+            let len = o.get(js_string!("length"), ctx)?.to_length(ctx)?;
+            for i in 0..len {
+                let x = self.clone(&o.get(i, ctx)?, ctx)?;
+                out.set(i, x, true, ctx)?;
+            }
+            return Ok(out.into());
+        }
+        let out = if instance_of(v, "Date", ctx)? {
+            let t = call_method(v, "getTime", &[], ctx)?;
+            construct("Date", &[t], ctx)?
+        } else if instance_of(v, "RegExp", ctx)? {
+            let source = o.get(js_string!("source"), ctx)?;
+            let flags = o.get(js_string!("flags"), ctx)?;
+            construct("RegExp", &[source, flags], ctx)?
+        } else if instance_of(v, "ArrayBuffer", ctx)? {
+            call_method(v, "slice", &[0.into()], ctx)?
+        } else if call_method(
+            &global("ArrayBuffer", ctx)?,
+            "isView",
+            std::slice::from_ref(v),
+            ctx,
+        )?
+        .to_boolean()
+        {
+            let buffer = o.get(js_string!("buffer"), ctx)?;
+            let start = o.get(js_string!("byteOffset"), ctx)?.to_number(ctx)?;
+            let len = o.get(js_string!("byteLength"), ctx)?.to_number(ctx)?;
+            let copy = call_method(&buffer, "slice", &[start.into(), (start + len).into()], ctx)?;
+            let ctor = o.get(js_string!("constructor"), ctx)?;
+            ctor.as_object()
+                .filter(JsObject::is_constructor)
+                .ok_or_else(|| Self::fail("ArrayBufferView", ctx))?
+                .construct(&[copy], None, ctx)?
+                .into()
+        } else if instance_of(v, "Map", ctx)? {
+            let out = construct("Map", &[], ctx)?;
+            self.remember(&o, &out);
+            for entry in items(v, ctx)? {
+                let e = entry.as_object().ok_or_else(|| type_error("Map entry"))?;
+                let k = self.clone(&e.get(0, ctx)?, ctx)?;
+                let x = self.clone(&e.get(1, ctx)?, ctx)?;
+                call_method(&out, "set", &[k, x], ctx)?;
+            }
+            return Ok(out);
+        } else if instance_of(v, "Set", ctx)? {
+            let out = construct("Set", &[], ctx)?;
+            self.remember(&o, &out);
+            for x in items(v, ctx)? {
+                let x = self.clone(&x, ctx)?;
+                call_method(&out, "add", &[x], ctx)?;
+            }
+            return Ok(out);
+        } else if instance_of(v, "Error", ctx)? {
+            // Standard error types keep their constructor; anything else becomes `Error`.
+            let name = o
+                .get(js_string!("name"), ctx)?
+                .to_string(ctx)?
+                .to_std_string_lossy();
+            let kind = match name.as_str() {
+                "EvalError" | "RangeError" | "ReferenceError" | "SyntaxError" | "TypeError"
+                | "URIError" => name.as_str(),
+                _ => "Error",
+            };
+            let message = o.get(js_string!("message"), ctx)?;
+            construct(kind, &[message], ctx)?
+        } else if node_of(ctx, v).is_some() {
+            return Err(Self::fail("Node", ctx));
+        } else {
+            let object_proto = ctx.intrinsics().constructors().object().prototype();
+            let plain = match o.prototype() {
+                None => true,
+                Some(p) => JsObject::equals(&p, &object_proto),
+            };
+            if !plain {
+                let tag = call_method(
+                    &object_proto.get(js_string!("toString"), ctx)?,
+                    "call",
+                    std::slice::from_ref(v),
+                    ctx,
+                )?
+                .to_string(ctx)?
+                .to_std_string_lossy();
+                return Err(Self::fail(&tag, ctx));
+            }
+            let out = JsObject::with_object_proto(ctx.intrinsics());
+            self.remember(&o, &out.clone().into());
+            for key in items(
+                &call_method(
+                    &global("Object", ctx)?,
+                    "keys",
+                    std::slice::from_ref(v),
+                    ctx,
+                )?,
+                ctx,
+            )? {
+                let k = key.to_string(ctx)?;
+                let x = self.clone(&o.get(k.clone(), ctx)?, ctx)?;
+                out.create_data_property_or_throw(k, x, ctx)?;
+            }
+            return Ok(out.into());
+        };
+        self.remember(&o, &out);
+        Ok(out)
+    }
+}
+
+fn structured_clone(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    Cloner { seen: Vec::new() }.clone(&arg(args, 0), ctx)
+}
+
+// --- dataset -------------------------------------------------------------------------------
+
+/// Proxy target of an element's `dataset`: holds the element.
+#[derive(Debug, Trace, Finalize, JsData)]
+struct DatasetTarget {
+    element: JsObject,
+}
+
+/// `fooBar` → `data-foo-bar`; `None` for names the standard rejects.
+fn data_attr(prop: &str) -> Option<String> {
+    if prop
+        .as_bytes()
+        .windows(2)
+        .any(|w| w[0] == b'-' && w[1].is_ascii_lowercase())
+    {
+        return None;
+    }
+    let mut out = String::from("data-");
+    for c in prop.chars() {
+        if c.is_ascii_uppercase() {
+            out.push('-');
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
+/// `data-foo-bar` → `fooBar`.
+fn data_prop(attr: &str) -> Option<String> {
+    let rest = attr.strip_prefix("data-")?;
+    let mut out = String::new();
+    let mut chars = rest.chars().peekable();
+    while let Some(c) = chars.next() {
+        match chars.peek() {
+            Some(&n) if c == '-' && n.is_ascii_lowercase() => {
+                out.push(n.to_ascii_uppercase());
+                chars.next();
+            }
+            _ => out.push(c),
+        }
+    }
+    Some(out)
+}
+
+/// `(element, attribute name)` for a trap's `(target, property)` arguments.
+fn dataset_key(args: &[JsValue]) -> Option<(JsValue, String)> {
+    let target = arg(args, 0).as_object()?;
+    let element: JsValue = target
+        .downcast_ref::<DatasetTarget>()?
+        .element
+        .clone()
+        .into();
+    let prop = arg(args, 1);
+    let name = prop.as_string()?.to_std_string_lossy();
+    Some((element, data_attr(&name)?))
+}
+
+fn dataset_get(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let Some((el, attr)) = dataset_key(args) else {
+        return Ok(JsValue::undefined());
+    };
+    if call_method(&el, "hasAttribute", &[js_str(&attr)], ctx)?.to_boolean() {
+        call_method(&el, "getAttribute", &[js_str(&attr)], ctx)
+    } else {
+        Ok(JsValue::undefined())
+    }
+}
+
+fn dataset_set(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let Some((el, attr)) = dataset_key(args) else {
+        return Err(dom_exception(
+            ctx,
+            "invalid dataset property name",
+            "SyntaxError",
+        ));
+    };
+    let value = arg(args, 2).to_string(ctx)?;
+    call_method(&el, "setAttribute", &[js_str(&attr), value.into()], ctx)?;
+    Ok(true.into())
+}
+
+fn dataset_has(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let Some((el, attr)) = dataset_key(args) else {
+        return Ok(false.into());
+    };
+    call_method(&el, "hasAttribute", &[js_str(&attr)], ctx)
+}
+
+fn dataset_delete(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    if let Some((el, attr)) = dataset_key(args) {
+        call_method(&el, "removeAttribute", &[js_str(&attr)], ctx)?;
+    }
+    Ok(true.into())
+}
+
+fn dataset_keys(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let target = arg(args, 0)
+        .as_object()
+        .ok_or_else(|| type_error("dataset"))?;
+    let el: JsValue = target
+        .downcast_ref::<DatasetTarget>()
+        .ok_or_else(|| type_error("dataset"))?
+        .element
+        .clone()
+        .into();
+    let names = items(&call_method(&el, "getAttributeNames", &[], ctx)?, ctx)?;
+    let mut keys = Vec::new();
+    for n in names {
+        let n = n.to_string(ctx)?.to_std_string_lossy();
+        if let Some(p) = data_prop(&n)
+            && !keys.contains(&p)
+        {
+            keys.push(p);
+        }
+    }
+    Ok(JsArray::from_iter(keys.iter().map(|k| js_str(k)), ctx).into())
+}
+
+fn dataset_descriptor(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let value = dataset_get(&JsValue::undefined(), args, ctx)?;
+    if value.is_undefined() {
+        return Ok(JsValue::undefined());
+    }
+    let d = JsObject::with_object_proto(ctx.intrinsics());
+    d.set(js_string!("value"), value, false, ctx)?;
+    for flag in ["writable", "enumerable", "configurable"] {
+        d.set(JsString::from(flag), true, false, ctx)?;
+    }
+    Ok(d.into())
+}
+
+/// `element.dataset`: a proxy over the element's `data-*` attributes.
+fn dataset(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let Some(id) = node_of(ctx, this) else {
+        return Ok(JsValue::undefined());
+    };
+    if with_doc(ctx, |d| d.local_name(id).is_none()) {
+        return Ok(JsValue::undefined());
+    }
+    let element = this.as_object().ok_or_else(|| type_error("dataset"))?;
+    let target = JsObject::from_proto_and_data(None, DatasetTarget { element });
+    let proxy: JsProxy = JsProxy::builder(target)
+        .get(dataset_get)
+        .set(dataset_set)
+        .has(dataset_has)
+        .delete_property(dataset_delete)
+        .own_keys(dataset_keys)
+        .get_own_property_descriptor(dataset_descriptor)
+        .build(ctx)?;
+    Ok(proxy.into())
+}
+
+fn install_dataset(ctx: &mut Context) -> JsResult<()> {
+    let Some(proto) = global("HTMLElement", ctx)?
+        .as_object()
+        .map(|c| c.get(js_string!("prototype"), ctx))
+        .transpose()?
+        .and_then(|p| p.as_object())
+    else {
+        return Ok(());
+    };
+    let getter = NativeFunction::from_fn_ptr(dataset).to_js_function(ctx.realm());
+    proto.define_property_or_throw(
+        js_string!("dataset"),
+        PropertyDescriptor::builder()
+            .get(getter)
+            .enumerable(true)
+            .configurable(true),
+        ctx,
+    )?;
+    Ok(())
+}
+
+// --- Observers ---------------------------------------------------------------------------
+// There is no live layout feedback yet: IntersectionObserver reports every target as
+// fully visible once, ResizeObserver reports each target's size once, and
+// MutationObserver never reports (it exists so that pages do not fail on it).
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ObserverKind {
+    Intersection,
+    Resize,
+}
+
+#[derive(Debug, Trace, Finalize, JsData)]
+struct Observer {
+    callback: JsObject,
+    targets: Vec<JsObject>,
+    #[unsafe_ignore_trace]
+    kind: ObserverKind,
+}
+
+fn observer_of(this: &JsValue) -> JsResult<JsObject> {
+    this.as_object()
+        .filter(|o| o.downcast_ref::<Observer>().is_some())
+        .ok_or_else(|| type_error("Illegal invocation"))
+}
+
+/// The one report an observer makes for `target` after `observe`.
+fn report_once(observer: &JsObject, target: &JsObject, ctx: &mut Context) -> JsResult<()> {
+    let (live, callback, kind) = {
+        let Some(o) = observer.downcast_ref::<Observer>() else {
+            return Ok(());
+        };
+        (
+            o.targets.iter().any(|t| JsObject::equals(t, target)),
+            o.callback.clone(),
+            o.kind,
+        )
+    };
+    if !live {
+        return Ok(());
+    }
+    let el: JsValue = target.clone().into();
+    let rect = call_method(&el, "getBoundingClientRect", &[], ctx)?;
+    let entry = JsObject::with_object_proto(ctx.intrinsics());
+    let set = |k: &str, v: JsValue, ctx: &mut Context| entry.set(JsString::from(k), v, false, ctx);
+    set("target", el, ctx)?;
+    match kind {
+        ObserverKind::Intersection => {
+            let now = call_method(&global("performance", ctx)?, "now", &[], ctx)?;
+            set("isIntersecting", true.into(), ctx)?;
+            set("intersectionRatio", 1.into(), ctx)?;
+            set("boundingClientRect", rect.clone(), ctx)?;
+            set("intersectionRect", rect, ctx)?;
+            set("rootBounds", JsValue::null(), ctx)?;
+            set("time", now, ctx)?;
+        }
+        ObserverKind::Resize => {
+            let r = rect.as_object().ok_or_else(|| type_error("rect"))?;
+            let size = JsObject::with_object_proto(ctx.intrinsics());
+            size.set(
+                js_string!("inlineSize"),
+                r.get(js_string!("width"), ctx)?,
+                false,
+                ctx,
+            )?;
+            size.set(
+                js_string!("blockSize"),
+                r.get(js_string!("height"), ctx)?,
+                false,
+                ctx,
+            )?;
+            let sizes: JsValue = JsArray::from_iter([size.into()], ctx).into();
+            set("contentRect", rect, ctx)?;
+            for k in [
+                "borderBoxSize",
+                "contentBoxSize",
+                "devicePixelContentBoxSize",
+            ] {
+                set(k, sizes.clone(), ctx)?;
+            }
+        }
+    }
+    let entries = JsArray::from_iter([entry.into()], ctx);
+    callback.call(
+        &observer.clone().into(),
+        &[entries.into(), observer.clone().into()],
+        ctx,
+    )?;
+    Ok(())
+}
+
+fn observe(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let observer = observer_of(this)?;
+    let target = arg(args, 0)
+        .as_object()
+        .ok_or_else(|| type_error("observe: target must be an Element"))?;
+    {
+        let Some(mut o) = observer.downcast_mut::<Observer>() else {
+            return Ok(JsValue::undefined());
+        };
+        if o.targets.iter().any(|t| JsObject::equals(t, &target)) {
+            return Ok(JsValue::undefined());
+        }
+        o.targets.push(target.clone());
+    }
+    let fire = NativeFunction::from_copy_closure_with_captures(
+        |_, _, (observer, target): &(JsObject, JsObject), ctx| {
+            report_once(observer, target, ctx)?;
+            Ok(JsValue::undefined())
+        },
+        (observer, target),
+    )
+    .to_js_function(ctx.realm());
+    let set_timeout = global("setTimeout", ctx)?;
+    if let Some(f) = set_timeout.as_callable() {
+        f.call(&JsValue::undefined(), &[fire.into(), 0.into()], ctx)?;
+    }
+    Ok(JsValue::undefined())
+}
+
+fn unobserve(this: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    let observer = observer_of(this)?;
+    if let (Some(target), Some(mut o)) = (
+        arg(args, 0).as_object(),
+        observer.downcast_mut::<Observer>(),
+    ) {
+        o.targets.retain(|t| !JsObject::equals(t, &target));
+    }
+    Ok(JsValue::undefined())
+}
+
+fn disconnect(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    if let Some(mut o) = observer_of(this)?.downcast_mut::<Observer>() {
+        o.targets.clear();
+    }
+    Ok(JsValue::undefined())
+}
+
+fn no_records(_: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    Ok(JsArray::new(ctx)?.into())
+}
+
+/// `new.target.prototype` of a native constructor call (`this` is `new.target`).
+fn new_target_proto(this: &JsValue, name: &str, ctx: &mut Context) -> JsResult<JsObject> {
+    let new_target = this
+        .as_object()
+        .filter(JsObject::is_constructor)
+        .ok_or_else(|| {
+            type_error(&format!(
+                "Failed to construct '{name}': Please use the 'new' operator"
+            ))
+        })?;
+    new_target
+        .get(js_string!("prototype"), ctx)?
+        .as_object()
+        .ok_or_else(|| type_error(name))
+}
+
+fn callback_arg(args: &[JsValue], name: &str) -> JsResult<JsObject> {
+    arg(args, 0)
+        .as_object()
+        .filter(JsObject::is_callable)
+        .ok_or_else(|| type_error(&format!("{name}: callback must be a function")))
+}
+
+fn construct_observer(
+    this: &JsValue,
+    args: &[JsValue],
+    kind: ObserverKind,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let name = match kind {
+        ObserverKind::Intersection => "IntersectionObserver",
+        ObserverKind::Resize => "ResizeObserver",
+    };
+    let proto = new_target_proto(this, name, ctx)?;
+    let callback = callback_arg(args, name)?;
+    let obj = JsObject::from_proto_and_data(
+        proto,
+        Observer {
+            callback,
+            targets: Vec::new(),
+            kind,
+        },
+    );
+    if kind == ObserverKind::Intersection {
+        let options = arg(args, 1).as_object();
+        let opt = |k: &str, ctx: &mut Context| -> JsResult<JsValue> {
+            match &options {
+                Some(o) => o.get(JsString::from(k), ctx),
+                None => Ok(JsValue::undefined()),
+            }
+        };
+        let root = opt("root", ctx)?;
+        let margin = opt("rootMargin", ctx)?;
+        let threshold = opt("threshold", ctx)?;
+        let root = if root.is_undefined() {
+            JsValue::null()
+        } else {
+            root
+        };
+        let margin = if margin.is_undefined() {
+            js_str("0px")
+        } else {
+            margin.to_string(ctx)?.into()
+        };
+        let thresholds = if threshold.as_object().is_some_and(|o| o.is_array()) {
+            items(&threshold, ctx)?
+        } else if threshold.is_undefined() {
+            vec![0.into()]
+        } else {
+            vec![threshold]
+        };
+        let thresholds: JsValue = JsArray::from_iter(thresholds, ctx).into();
+        for (k, v) in [
+            ("root", root),
+            ("rootMargin", margin),
+            ("thresholds", thresholds),
+        ] {
+            obj.define_property_or_throw(
+                JsString::from(k),
+                PropertyDescriptor::builder()
+                    .value(v)
+                    .writable(false)
+                    .enumerable(true)
+                    .configurable(true),
+                ctx,
+            )?;
+        }
+    }
+    Ok(obj.into())
+}
+
+/// Defines `globalThis[name]` as a constructor with `methods` on its prototype.
+fn define_class(
+    ctx: &mut Context,
+    name: &str,
+    length: usize,
+    constructor: NativeFunction,
+    methods: Vec<(&str, usize, NativeFunction)>,
+) -> JsResult<()> {
+    let proto = JsObject::with_object_proto(ctx.intrinsics());
+    for (m, len, f) in methods {
+        define_fn(ctx, &proto, m, len, f);
+    }
+    let ctor: JsObject = boa_engine::object::FunctionObjectBuilder::new(ctx.realm(), constructor)
+        .name(JsString::from(name))
+        .length(length)
+        .constructor(true)
+        .build()
+        .into();
+    ctor.define_property_or_throw(
+        js_string!("prototype"),
+        PropertyDescriptor::builder()
+            .value(proto.clone())
+            .writable(false)
+            .enumerable(false)
+            .configurable(false),
+        ctx,
+    )?;
+    proto.define_property_or_throw(
+        js_string!("constructor"),
+        PropertyDescriptor::builder()
+            .value(ctor.clone())
+            .writable(true)
+            .enumerable(false)
+            .configurable(true),
+        ctx,
+    )?;
+    ctx.global_object()
+        .set(JsString::from(name), ctor, false, ctx)?;
+    Ok(())
+}
+
+fn install_observers(ctx: &mut Context) -> JsResult<()> {
+    let methods = |intersection: bool| {
+        let mut m = vec![
+            ("observe", 1, NativeFunction::from_fn_ptr(observe)),
+            ("unobserve", 1, NativeFunction::from_fn_ptr(unobserve)),
+            ("disconnect", 0, NativeFunction::from_fn_ptr(disconnect)),
+        ];
+        if intersection {
+            m.push(("takeRecords", 0, NativeFunction::from_fn_ptr(no_records)));
+        }
+        m
+    };
+    define_class(
+        ctx,
+        "IntersectionObserver",
+        1,
+        NativeFunction::from_fn_ptr(|this, args, ctx| {
+            construct_observer(this, args, ObserverKind::Intersection, ctx)
+        }),
+        methods(true),
+    )?;
+    define_class(
+        ctx,
+        "ResizeObserver",
+        1,
+        NativeFunction::from_fn_ptr(|this, args, ctx| {
+            construct_observer(this, args, ObserverKind::Resize, ctx)
+        }),
+        methods(false),
+    )?;
+    let nothing = || NativeFunction::from_fn_ptr(|_, _, _| Ok(JsValue::undefined()));
+    define_class(
+        ctx,
+        "MutationObserver",
+        1,
+        NativeFunction::from_fn_ptr(|this, args, ctx| {
+            let proto = new_target_proto(this, "MutationObserver", ctx)?;
+            callback_arg(args, "MutationObserver")?;
+            let obj = JsObject::with_object_proto(ctx.intrinsics());
+            obj.set_prototype(Some(proto));
+            Ok(obj.into())
+        }),
+        vec![
+            ("observe", 1, nothing()),
+            ("disconnect", 0, nothing()),
+            ("takeRecords", 0, NativeFunction::from_fn_ptr(no_records)),
+        ],
+    )
+}
+
+// --- customElements --------------------------------------------------------------------------
+
+#[derive(Debug, Default, Trace, Finalize, JsData)]
+struct Registry {
+    defined: Vec<(String, JsObject)>,
+    /// `whenDefined` promises still waiting: `(name, resolve)`.
+    waiting: Vec<(String, JsFunction)>,
+}
+
+fn registry<R>(this: &JsValue, f: impl FnOnce(&mut Registry) -> R) -> JsResult<R> {
+    let o = this
+        .as_object()
+        .ok_or_else(|| type_error("Illegal invocation"))?;
+    let mut r = o
+        .downcast_mut::<Registry>()
+        .ok_or_else(|| type_error("Illegal invocation"))?;
+    Ok(f(&mut r))
+}
+
+/// A valid custom element name (simplified): a lower-case ASCII letter first and a hyphen.
+fn valid_element_name(name: &str) -> bool {
+    const RESERVED: &[&str] = &[
+        "annotation-xml",
+        "color-profile",
+        "font-face",
+        "font-face-src",
+        "font-face-uri",
+        "font-face-format",
+        "font-face-name",
+        "missing-glyph",
+    ];
+    name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name.contains('-')
+        && !name.chars().any(|c| c.is_ascii_uppercase())
+        && !RESERVED.contains(&name)
+}
+
+fn ce_define(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let name = arg(args, 0).to_string(ctx)?.to_std_string_lossy();
+    let ctor = arg(args, 1)
+        .as_object()
+        .filter(JsObject::is_constructor)
+        .ok_or_else(|| {
+            type_error("customElements.define: the second argument must be a constructor")
+        })?;
+    if !valid_element_name(&name) {
+        return Err(dom_exception(
+            ctx,
+            &format!("'{name}' is not a valid custom element name"),
+            "SyntaxError",
+        ));
+    }
+    let resolved = registry(this, |r| {
+        if r.defined
+            .iter()
+            .any(|(n, c)| *n == name || JsObject::equals(c, &ctor))
+        {
+            return None;
+        }
+        r.defined.push((name.clone(), ctor.clone()));
+        let (ready, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut r.waiting)
+            .into_iter()
+            .partition(|(n, _)| *n == name);
+        r.waiting = rest;
+        Some(ready)
+    })?;
+    let Some(ready) = resolved else {
+        return Err(dom_exception(
+            ctx,
+            &format!("'{name}' has already been defined"),
+            "NotSupportedError",
+        ));
+    };
+    for (_, resolve) in ready {
+        resolve.call(&JsValue::undefined(), &[ctor.clone().into()], ctx)?;
+    }
+    Ok(JsValue::undefined())
+}
+
+fn ce_get(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let name = arg(args, 0).to_string(ctx)?.to_std_string_lossy();
+    registry(this, |r| {
+        r.defined
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map_or(JsValue::undefined(), |(_, c)| c.clone().into())
+    })
+}
+
+fn ce_get_name(this: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
+    let Some(ctor) = arg(args, 0).as_object() else {
+        return Ok(JsValue::null());
+    };
+    registry(this, |r| {
+        r.defined
+            .iter()
+            .find(|(_, c)| JsObject::equals(c, &ctor))
+            .map_or(JsValue::null(), |(n, _)| js_str(n))
+    })
+}
+
+fn ce_when_defined(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let name = arg(args, 0).to_string(ctx)?.to_std_string_lossy();
+    if !valid_element_name(&name) {
+        let e = dom_exception(
+            ctx,
+            &format!("'{name}' is not a valid custom element name"),
+            "SyntaxError",
+        );
+        return Ok(JsPromise::reject(e, ctx)?.into());
+    }
+    let found = registry(this, |r| {
+        r.defined
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, c)| c.clone())
+    })?;
+    if let Some(ctor) = found {
+        return Ok(JsPromise::resolve(ctor, ctx)?.into());
+    }
+    let (promise, resolvers) = JsPromise::new_pending(ctx);
+    registry(this, |r| r.waiting.push((name, resolvers.resolve)))?;
+    Ok(promise.into())
+}
+
+fn install_custom_elements(ctx: &mut Context) -> JsResult<()> {
+    let proto = ctx.intrinsics().constructors().object().prototype();
+    let reg = JsObject::from_proto_and_data(proto, Registry::default());
+    let methods: [(&str, usize, NativeFunction); 5] = [
+        ("define", 2, NativeFunction::from_fn_ptr(ce_define)),
+        ("get", 1, NativeFunction::from_fn_ptr(ce_get)),
+        ("getName", 1, NativeFunction::from_fn_ptr(ce_get_name)),
+        (
+            "whenDefined",
+            1,
+            NativeFunction::from_fn_ptr(ce_when_defined),
+        ),
+        (
+            "upgrade",
+            1,
+            NativeFunction::from_fn_ptr(|_, _, _| Ok(JsValue::undefined())),
+        ),
+    ];
+    for (name, len, f) in methods {
+        define_fn(ctx, &reg, name, len, f);
+    }
+    ctx.global_object()
+        .set(js_string!("customElements"), reg, false, ctx)?;
+    Ok(())
+}
+
+// --- install -------------------------------------------------------------------------------------
+
+pub(crate) fn install(ctx: &mut Context) -> JsResult<()> {
+    let global = ctx.global_object();
+    define_fn(
+        ctx,
+        &global,
+        "structuredClone",
+        1,
+        NativeFunction::from_fn_ptr(structured_clone),
+    );
+    install_dataset(ctx)?;
+    install_observers(ctx)?;
+    install_custom_elements(ctx)
+}

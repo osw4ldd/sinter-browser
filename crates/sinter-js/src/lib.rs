@@ -18,7 +18,7 @@ mod geometry;
 mod host;
 mod media;
 pub mod modules;
-mod prelude;
+mod platform;
 mod targets;
 mod url_api;
 mod webapi;
@@ -170,7 +170,9 @@ impl Realm {
         webapi::install(&mut ctx);
         url_api::install(&mut ctx);
         fetch_api::install(&mut ctx);
-        prelude::install(&mut ctx);
+        if let Err(e) = platform::install(&mut ctx) {
+            host::report(&ctx, &e);
+        }
         Realm {
             ctx,
             host,
