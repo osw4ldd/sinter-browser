@@ -790,3 +790,60 @@ fn history_push_replace_and_traverse() {
     assert_eq!(r.take_history(), vec![HistoryOp::Go(-1), HistoryOp::Go(2)]);
     assert_eq!(ev(&mut r, &mut d, "location.pathname"), "/dir/one");
 }
+
+#[test]
+fn blobs_files_and_object_urls() {
+    let (mut r, mut d) = realm("<p>x</p>");
+    ev(
+        &mut r,
+        &mut d,
+        "var out = []; \
+         const b = new Blob(['héllo ', new Uint8Array([119, 111]).subarray(0, 2), new Blob(['rld'])], \
+           { type: 'Text/Plain' }); \
+         out.push(b.size, b.type, b instanceof Blob, Object.prototype.toString.call(b)); \
+         const f = new File([b], 'a.txt', { lastModified: 5 }); \
+         out.push(f instanceof Blob, f.name, f.lastModified, f.size, f.type === ''); \
+         b.slice(-5, -2).text().then(t => out.push('slice:' + t)); \
+         b.arrayBuffer().then(a => out.push('bytes:' + a.byteLength)); \
+         const url = URL.createObjectURL(b); out.push(url.startsWith('blob:https://example.test/')); \
+         fetch(url).then(res => res.blob()).then(x => x.text()).then(t => out.push('fetched:' + t)); \
+         new Response(new Blob([new Uint8Array([0, 255])])).arrayBuffer() \
+           .then(a => out.push('binary:' + [...new Uint8Array(a)])); \
+         URL.revokeObjectURL(url); fetch(url).catch(e => out.push('revoked:' + e.name))",
+    );
+    assert_eq!(
+        ev(&mut r, &mut d, "out.join()"),
+        "12,text/plain,true,[object Blob],true,a.txt,5,12,true,true,\
+         slice:wor,bytes:12,binary:0,255,revoked:TypeError,fetched:héllo world"
+    );
+}
+
+#[test]
+fn dom_parser_makes_separate_documents() {
+    let (mut r, mut d) = realm("<title>Page</title><div id=host></div>");
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "const doc = new DOMParser().parseFromString( \
+               '<title>Parsed</title><p id=p class=x>hi <b>there</b></p><script>window.ran = 1</script>', 'text/html'); \
+             const p = doc.getElementById('p'); \
+             [doc.title, document.title, doc.body.children.length, doc.querySelector('.x b').textContent, \
+              document.getElementById('p'), typeof window.ran, doc.nodeType, doc.documentElement.nodeName].join()"
+        ),
+        "Parsed,Page,2,there,,undefined,9,HTML"
+    );
+    // Nodes from a parsed document can be moved into the page.
+    ev(
+        &mut r,
+        &mut d,
+        "document.getElementById('host').appendChild(p); \
+         try { new DOMParser().parseFromString('', 'text/plain') } catch (e) { window.err = e.name }",
+    );
+    let host = d.element_by_id("host").unwrap();
+    assert_eq!(
+        d.inner_html(host),
+        "<p id=\"p\" class=\"x\">hi <b>there</b></p>"
+    );
+    assert_eq!(ev(&mut r, &mut d, "err"), "TypeError");
+}

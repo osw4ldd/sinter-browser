@@ -1094,8 +1094,9 @@ pub(crate) fn node_proto(ctx: &mut Context) -> JsObject {
 // Document
 // ---------------------------------------------------------------------------
 
-fn head_or_body(d: &Document, tag: &str) -> Option<NodeId> {
-    d.find_element(tag)
+/// `head`/`body`/`title` of the document `root` (the page's own or a parsed one).
+fn head_or_body(d: &Document, root: NodeId, tag: &str) -> Option<NodeId> {
+    d.find_element_in(root, tag)
 }
 
 pub(crate) fn document_proto(ctx: &mut Context, node_proto: &JsObject) -> JsObject {
@@ -1104,8 +1105,8 @@ pub(crate) fn document_proto(ctx: &mut Context, node_proto: &JsObject) -> JsObje
         ctx,
         &p,
         "documentElement",
-        |ctx, _| {
-            let n = with_doc(ctx, |d| children_elements(d, NodeId::ROOT).first().copied());
+        |ctx, id| {
+            let n = with_doc(ctx, |d| children_elements(d, id).first().copied());
             Ok(wrap_opt(ctx, n))
         },
         None,
@@ -1114,8 +1115,8 @@ pub(crate) fn document_proto(ctx: &mut Context, node_proto: &JsObject) -> JsObje
         ctx,
         &p,
         "head",
-        |ctx, _| {
-            let n = with_doc(ctx, |d| head_or_body(d, "head"));
+        |ctx, id| {
+            let n = with_doc(ctx, |d| head_or_body(d, id, "head"));
             Ok(wrap_opt(ctx, n))
         },
         None,
@@ -1124,8 +1125,8 @@ pub(crate) fn document_proto(ctx: &mut Context, node_proto: &JsObject) -> JsObje
         ctx,
         &p,
         "body",
-        |ctx, _| {
-            let n = with_doc(ctx, |d| head_or_body(d, "body"));
+        |ctx, id| {
+            let n = with_doc(ctx, |d| head_or_body(d, id, "body"));
             Ok(wrap_opt(ctx, n))
         },
         None,
@@ -1134,8 +1135,8 @@ pub(crate) fn document_proto(ctx: &mut Context, node_proto: &JsObject) -> JsObje
         ctx,
         &p,
         "activeElement",
-        |ctx, _| {
-            let n = with_doc(ctx, |d| head_or_body(d, "body"));
+        |ctx, id| {
+            let n = with_doc(ctx, |d| head_or_body(d, id, "body"));
             Ok(wrap_opt(ctx, n))
         },
         None,
@@ -1144,9 +1145,9 @@ pub(crate) fn document_proto(ctx: &mut Context, node_proto: &JsObject) -> JsObje
         ctx,
         &p,
         "title",
-        |ctx, _| {
+        |ctx, id| {
             let t = with_doc(ctx, |d| {
-                d.find_element("title").map(|t| {
+                d.find_element_in(id, "title").map(|t| {
                     d.text_content(t)
                         .split_whitespace()
                         .collect::<Vec<_>>()
@@ -1155,14 +1156,14 @@ pub(crate) fn document_proto(ctx: &mut Context, node_proto: &JsObject) -> JsObje
             });
             Ok(js_str(t.as_deref().unwrap_or("")))
         },
-        Some(|ctx, _, v| {
+        Some(|ctx, id, v| {
             let s = to_string(v, ctx)?;
             with_doc_mut(ctx, |d| {
-                let t = match d.find_element("title") {
+                let t = match d.find_element_in(id, "title") {
                     Some(t) => t,
                     None => {
                         let t = d.create_element("title");
-                        if let Some(head) = d.find_element("head") {
+                        if let Some(head) = d.find_element_in(id, "head") {
                             let _ = d.append_child(head, t);
                         }
                         t
@@ -1256,9 +1257,16 @@ pub(crate) fn document_proto(ctx: &mut Context, node_proto: &JsObject) -> JsObje
     method(ctx, &p, "createEvent", 1, |ctx, _, _| {
         Ok(events::make_event(ctx, "", false, false, false).into())
     });
-    method(ctx, &p, "getElementById", 1, |ctx, _, args| {
+    method(ctx, &p, "getElementById", 1, |ctx, id, args| {
         let v = arg_string(args, 0, ctx)?;
-        let n = with_doc(ctx, |d| d.element_by_id(&v));
+        let n = with_doc(ctx, |d| {
+            if id == NodeId::ROOT {
+                d.element_by_id(&v)
+            } else {
+                d.descendant_elements(id)
+                    .find(|&e| d.attr(e, "id") == Some(v.as_str()))
+            }
+        });
         Ok(wrap_opt(ctx, n))
     });
     method(ctx, &p, "hasFocus", 0, |_, _, _| Ok(true.into()));

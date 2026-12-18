@@ -50,7 +50,7 @@ the reading web: articles, news, Wikipedia, documentation, forums and search.
 | Platform | Windows 10/11 x64 only (the engine crates are platform-neutral; other shells may follow) |
 | Releases | None yet; build from source |
 | Daily use | Not recommended yet |
-| Tests | 157 unit tests; `cargo clippy` and `cargo deny` clean |
+| Tests | 159 unit tests; `cargo clippy` and `cargo deny` clean |
 
 Progress is tracked milestone by milestone in [docs/architecture.md](docs/architecture.md),
 with screenshots in [design/screenshots](design/screenshots).
@@ -79,7 +79,8 @@ with screenshots in [design/screenshots](design/screenshots).
 - Classic scripts and ES modules (`import`/`export`).
 - Common web APIs: `URL`, `URLSearchParams`, `TextEncoder`/`TextDecoder`, `atob`/`btoa`,
   `crypto.getRandomValues`, `AbortController`, `structuredClone`, `dataset`, `FormData`,
-  `Headers`/`Request`/`Response`, `EventTarget`, `DOMException`, event constructors
+  `Headers`/`Request`/`Response`, `Blob`/`File` with `URL.createObjectURL`, `DOMParser`,
+  `EventTarget`, `DOMException`, event constructors
   (`MouseEvent`, `KeyboardEvent`, ...) and `customElements`, all implemented natively in Rust.
 - DOM reading and mutation, events, timers, `requestAnimationFrame`, `localStorage`,
   `fetch()` and `XMLHttpRequest` with request bodies and custom headers, and cross-origin
@@ -104,7 +105,7 @@ with screenshots in [design/screenshots](design/screenshots).
 Being honest about the gaps matters more than a long feature list:
 
 - **Modern web applications.** Many browser APIs that frameworks rely on
-  (a live `IntersectionObserver` and `ResizeObserver`, `Blob`, `DOMParser`, Web Workers, IndexedDB,
+  (a live `IntersectionObserver` and `ResizeObserver`, `FileReader`, Web Workers, IndexedDB,
   WebSocket, Canvas, WebGL) are missing, so sites built on
   large JavaScript frameworks usually fail or show an empty page.
 - **Speed of heavy scripts.** boa is an interpreter without a JIT; script-heavy pages are slow.

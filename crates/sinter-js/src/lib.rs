@@ -11,6 +11,7 @@
 //! performs, then reports back.
 #![forbid(unsafe_code)]
 
+mod blob;
 mod dom;
 mod events;
 mod fetch_api;
@@ -203,6 +204,7 @@ impl Realm {
             scroll_request: None,
             media_watches: Vec::new(),
             mutation_observers: Vec::new(),
+            blob_urls: HashMap::new(),
             mutation_delivery_queued: false,
         }));
         let modules = Rc::new(modules::PageModules::default());
@@ -229,6 +231,9 @@ impl Realm {
         }
         webapi::install(&mut ctx);
         url_api::install(&mut ctx);
+        if let Err(e) = blob::install(&mut ctx) {
+            host::report(&ctx, &e);
+        }
         fetch_api::install(&mut ctx);
         if let Err(e) = platform::install(&mut ctx) {
             host::report(&ctx, &e);

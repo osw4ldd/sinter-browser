@@ -148,6 +148,28 @@ impl Document {
         doc
     }
 
+    /// Parses `source` as a separate HTML document whose nodes live in this arena,
+    /// detached from the tree (`DOMParser`). Returns its document node.
+    pub fn parse_detached(&mut self, source: &str) -> NodeId {
+        let rc = html5ever::parse_document(RcDom::default(), Default::default()).one(source);
+        let root = NodeId(u32::try_from(self.nodes.len()).expect("DOM exceeds u32::MAX nodes"));
+        self.import(&rc.document, None);
+        root
+    }
+
+    /// Whether `id` is a document node (the page's own or a parsed one).
+    pub fn is_document(&self, id: NodeId) -> bool {
+        self.nodes
+            .get(id.index())
+            .is_some_and(|n| matches!(n.kind, NodeKind::Document))
+    }
+
+    /// First element with `local_name` under `root`, in tree order.
+    pub fn find_element_in(&self, root: NodeId, local_name: &str) -> Option<NodeId> {
+        self.descendant_elements(root)
+            .find(|&id| self.local_name(id) == Some(local_name))
+    }
+
     fn push(&mut self, kind: NodeKind) -> NodeId {
         let id = NodeId(u32::try_from(self.nodes.len()).expect("DOM exceeds u32::MAX nodes"));
         self.nodes.push(Node {

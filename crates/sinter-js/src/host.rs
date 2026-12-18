@@ -85,6 +85,8 @@ pub(crate) struct Host {
     pub media_watches: Vec<crate::media::Watch>,
     /// `MutationObserver`s with at least one registration.
     pub mutation_observers: Vec<JsObject>,
+    /// Blobs behind `blob:` URLs from `URL.createObjectURL`.
+    pub blob_urls: HashMap<String, crate::blob::Blob>,
     /// A delivery microtask is queued for `mutation_observers`.
     pub mutation_delivery_queued: bool,
 }
@@ -292,7 +294,8 @@ pub(crate) fn wrap(ctx: &mut Context, id: NodeId) -> JsValue {
     let (proto, key) = {
         let h = h.borrow();
         let p = h.protos.as_ref().expect("protos initialized");
-        let proto = if id == NodeId::ROOT {
+        // The page's document, or one made by `DOMParser`.
+        let proto = if id == NodeId::ROOT || h.doc.is_document(id) {
             p.document.clone()
         } else {
             p.node.clone()

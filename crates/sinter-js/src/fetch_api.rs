@@ -1,14 +1,15 @@
 //! `fetch()`, `Headers`, `Request`, `Response` and `FormData` (Fetch and XHR
-//! standards, simplified: bodies are text).
+//! standards, simplified: request bodies are text; `Response` bodies are bytes).
 
 use boa_engine::class::{Class, ClassBuilder};
-use boa_engine::object::builtins::{JsArray, JsArrayBuffer, JsFunction, JsPromise};
+use boa_engine::object::builtins::{JsArray, JsFunction, JsPromise};
 use boa_engine::property::Attribute;
 use boa_engine::{
     Context, Finalize, JsArgs, JsData, JsError, JsNativeError, JsObject, JsResult, JsString,
     JsSymbol, JsValue, NativeFunction, Trace, js_string,
 };
 
+use crate::blob::{array_buffer, blob_of, buffer_source_bytes, new_blob, resolve_object_url};
 use crate::host::{define_fn, host, js_str, node_of, resolve_url, type_error, with_doc};
 use crate::url_api::UrlSearchParams;
 use crate::{Credentials, FetchMode, FetchRequest, FetchResponse, ResponseType};
@@ -503,8 +504,8 @@ impl Class for FormData {
 
 // --- bodies ------------------------------------------------------------------------------
 
-/// A body as text, with the content type it implies (Fetch "extract a body").
-fn extract_body(v: &JsValue, ctx: &mut Context) -> JsResult<Option<(String, Option<String>)>> {
+/// A body's bytes, with the content type it implies (Fetch "extract a body").
+fn extract_body(v: &JsValue, ctx: &mut Context) -> JsResult<Option<(Vec<u8>, Option<String>)>> {
     if v.is_null_or_undefined() {
         return Ok(None);
     }
@@ -514,21 +515,24 @@ fn extract_body(v: &JsValue, ctx: &mut Context) -> JsResult<Option<(String, Opti
                 .extend_pairs(p.list.iter().map(|(k, v)| (k.as_str(), v.as_str())))
                 .finish();
             return Ok(Some((
-                body,
+                body.into_bytes(),
                 Some("application/x-www-form-urlencoded;charset=UTF-8".to_owned()),
             )));
         }
         if let Some(f) = o.downcast_ref::<FormData>() {
             let (body, ty) = FormData::multipart(&f.list);
-            return Ok(Some((body, Some(ty))));
+            return Ok(Some((body.into_bytes(), Some(ty))));
         }
-        if let Ok(buf) = JsArrayBuffer::from_object(o.clone()) {
-            let bytes = buf.to_vec().unwrap_or_default();
-            return Ok(Some((String::from_utf8_lossy(&bytes).into_owned(), None)));
+        if let Some(b) = blob_of(v) {
+            let ty = (!b.ty.is_empty()).then(|| b.ty.clone());
+            return Ok(Some((b.bytes.to_vec(), ty)));
+        }
+        if let Some(bytes) = buffer_source_bytes(&o, ctx)? {
+            return Ok(Some((bytes, None)));
         }
     }
     Ok(Some((
-        usv(v, ctx)?,
+        usv(v, ctx)?.into_bytes(),
         Some("text/plain;charset=UTF-8".to_owned()),
     )))
 }
@@ -541,31 +545,55 @@ fn settled(v: JsResult<JsValue>, ctx: &mut Context) -> JsValue {
     }
 }
 
-/// `text()`, `json()` and `arrayBuffer()` over a stored text body.
-fn body_methods<T: Class>(class: &mut ClassBuilder<'_>, body: fn(&mut T) -> String) {
+/// The `Content-Type` in a header list (empty when absent).
+fn content_type(list: &[(String, String)]) -> String {
+    list.iter()
+        .find(|(k, _)| k == "content-type")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default()
+}
+
+/// `text()`, `json()`, `arrayBuffer()`, `bytes()` and `blob()` over a stored body;
+/// `body` gives the bytes and the content type.
+fn body_methods<T: Class>(class: &mut ClassBuilder<'_>, body: fn(&mut T) -> (Vec<u8>, String)) {
     let text = NativeFunction::from_copy_closure(move |this, _, ctx| {
-        let b = with::<T, _>(this, body);
-        Ok(settled(b.map(|s| js_str(&s)), ctx))
+        let b = with::<T, _>(this, body).map(|(b, _)| js_str(&String::from_utf8_lossy(&b)));
+        Ok(settled(b, ctx))
     });
     let json = NativeFunction::from_copy_closure(move |this, _, ctx| {
-        let v =
-            with::<T, _>(this, body).and_then(|s| call_global("JSON", "parse", &[js_str(&s)], ctx));
+        let v = with::<T, _>(this, body).and_then(|(b, _)| {
+            call_global(
+                "JSON",
+                "parse",
+                &[js_str(&String::from_utf8_lossy(&b))],
+                ctx,
+            )
+        });
         Ok(settled(v, ctx))
     });
-    let array_buffer = NativeFunction::from_copy_closure(move |this, _, ctx| {
-        let v = with::<T, _>(this, body).and_then(|s| {
-            let bytes = s.into_bytes();
-            let buf = JsArrayBuffer::new(bytes.len(), ctx)?;
-            if let Some(mut d) = buf.data_mut() {
-                d.copy_from_slice(&bytes);
-            }
-            Ok(buf.into())
-        });
+    let array_buffer_fn = NativeFunction::from_copy_closure(move |this, _, ctx| {
+        let v = with::<T, _>(this, body).and_then(|(b, _)| array_buffer(&b, ctx));
+        Ok(settled(v, ctx))
+    });
+    let bytes = NativeFunction::from_copy_closure(move |this, _, ctx| {
+        let v = with::<T, _>(this, body)
+            .and_then(|(b, _)| array_buffer(&b, ctx))
+            .and_then(|buf| {
+                let ctor = ctx.global_object().get(js_string!("Uint8Array"), ctx)?;
+                let ctor = ctor.as_object().ok_or_else(|| type_error("Uint8Array"))?;
+                Ok(ctor.construct(&[buf], None, ctx)?.into())
+            });
+        Ok(settled(v, ctx))
+    });
+    let blob = NativeFunction::from_copy_closure(move |this, _, ctx| {
+        let v = with::<T, _>(this, body).and_then(|(b, ty)| Ok(new_blob(b, &ty, ctx)?.into()));
         Ok(settled(v, ctx))
     });
     class.method(js_string!("text"), 0, text);
     class.method(js_string!("json"), 0, json);
-    class.method(js_string!("arrayBuffer"), 0, array_buffer);
+    class.method(js_string!("arrayBuffer"), 0, array_buffer_fn);
+    class.method(js_string!("bytes"), 0, bytes);
+    class.method(js_string!("blob"), 0, blob);
 }
 
 // --- Request ------------------------------------------------------------------------------
@@ -659,7 +687,8 @@ impl Request {
                         {
                             r.headers.push(("content-type".to_owned(), ty));
                         }
-                        Some(body)
+                        // Request bodies travel as text for now.
+                        Some(String::from_utf8_lossy(&body).into_owned())
                     }
                     None => None,
                 };
@@ -739,7 +768,12 @@ impl Class for Request {
             None,
             Attribute::CONFIGURABLE,
         );
-        body_methods::<Request>(class, |r| r.body.clone().unwrap_or_default());
+        body_methods::<Request>(class, |r| {
+            (
+                r.body.clone().unwrap_or_default().into_bytes(),
+                content_type(&r.header_list()),
+            )
+        });
         class.method(
             js_string!("clone"),
             0,
@@ -757,7 +791,7 @@ impl Class for Request {
 #[derive(Debug, Trace, Finalize, JsData)]
 pub(crate) struct Response {
     #[unsafe_ignore_trace]
-    body: String,
+    body: Vec<u8>,
     status: u16,
     #[unsafe_ignore_trace]
     status_text: String,
@@ -770,7 +804,7 @@ pub(crate) struct Response {
 
 impl Response {
     fn new(
-        body: String,
+        body: Vec<u8>,
         status: u16,
         kind: &'static str,
         headers: Vec<(String, String)>,
@@ -835,7 +869,14 @@ impl Class for Response {
                 ("bodyUsed", |_| false.into()),
             ],
         );
-        body_methods::<Response>(class, |r| r.body.clone());
+        body_methods::<Response>(class, |r| {
+            let ty = r
+                .headers
+                .downcast_ref::<Headers>()
+                .map(|h| content_type(&h.list))
+                .unwrap_or_default();
+            (r.body.clone(), ty)
+        });
         class.method(
             js_string!("clone"),
             0,
@@ -882,7 +923,7 @@ impl Class for Response {
             js_string!("error"),
             0,
             NativeFunction::from_fn_ptr(|_, _, ctx| {
-                let r = Response::new(String::new(), 0, "error", Vec::new(), ctx)?;
+                let r = Response::new(Vec::new(), 0, "error", Vec::new(), ctx)?;
                 Ok(Response::from_data(r, ctx)?.into())
             }),
         );
@@ -902,7 +943,7 @@ impl Class for Response {
                         .into());
                 }
                 let headers = vec![("location".to_owned(), url.to_string())];
-                let r = Response::new(String::new(), status, "default", headers, ctx)?;
+                let r = Response::new(Vec::new(), status, "default", headers, ctx)?;
                 Ok(Response::from_data(r, ctx)?.into())
             }),
         );
@@ -922,7 +963,7 @@ pub(crate) fn make_response(ctx: &mut Context, r: &FetchResponse) -> JsResult<Js
         ResponseType::Cors => "cors",
         ResponseType::Opaque => "opaque",
     };
-    let mut resp = Response::new(r.body.clone(), r.status, kind, headers, ctx)?;
+    let mut resp = Response::new(r.body.clone().into_bytes(), r.status, kind, headers, ctx)?;
     resp.url = r.url.clone();
     Response::from_data(resp, ctx)
 }
@@ -970,6 +1011,24 @@ fn fetch(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> 
     let Ok(url) = url::Url::parse(&r.url) else {
         return reject(type_error("fetch: invalid URL"), ctx);
     };
+    if url.scheme() == "blob" {
+        // Object URLs are answered from this realm's store (Fetch §4.2 "scheme fetch").
+        let blob = resolve_object_url(ctx, url.as_str()).filter(|_| r.method == "GET");
+        let Some(blob) = blob else {
+            return reject(type_error("Failed to fetch"), ctx);
+        };
+        let mut headers = vec![("content-length".to_owned(), blob.bytes.len().to_string())];
+        if !blob.ty.is_empty() {
+            headers.push(("content-type".to_owned(), blob.ty.clone()));
+        }
+        let mut resp = Response::new(blob.bytes.to_vec(), 200, "basic", headers, ctx)?;
+        resp.url = url.to_string();
+        let resp = Response::from_data(resp, ctx)?;
+        resolvers
+            .resolve
+            .call(&JsValue::undefined(), &[resp.into()], ctx)?;
+        return Ok(promise.into());
+    }
     if !matches!(url.scheme(), "http" | "https") {
         return reject(
             type_error(&format!(

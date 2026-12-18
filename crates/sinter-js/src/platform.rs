@@ -11,7 +11,9 @@ use boa_engine::{
 
 use sinter_dom::{Mutation, NodeId};
 
-use crate::host::{define_fn, host, js_str, node_of, report, type_error, with_doc, wrap, wrap_opt};
+use crate::host::{
+    define_fn, host, js_str, node_of, report, type_error, with_doc, with_doc_mut, wrap, wrap_opt,
+};
 use crate::webapi::dom_exception;
 
 fn arg(args: &[JsValue], i: usize) -> JsValue {
@@ -99,6 +101,10 @@ impl Cloner {
             .find(|(from, _)| JsObject::equals(from, &o))
         {
             return Ok(copy.clone().into());
+        }
+        // Blobs are immutable: the copy shares their bytes.
+        if let Some(b) = crate::blob::blob_of(v) {
+            return Ok(crate::blob::new_blob(b.bytes.to_vec(), &b.ty, ctx)?.into());
         }
         if o.is_array() {
             let out = JsArray::new(ctx)?;
@@ -1037,6 +1043,45 @@ fn mutation_take_records(this: &JsValue, _: &[JsValue], ctx: &mut Context) -> Js
     Ok(record_list(ctx, records))
 }
 
+// --- DOMParser -------------------------------------------------------------------------------
+
+/// `DOMParser.parseFromString` (HTML §8.5.1). Every supported type is parsed as HTML: there
+/// is no XML parser yet, so XML documents lose case and namespace information.
+fn parse_from_string(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let source = arg(args, 0).to_string(ctx)?.to_std_string_lossy();
+    let ty = arg(args, 1).to_string(ctx)?.to_std_string_lossy();
+    if !matches!(
+        ty.as_str(),
+        "text/html" | "text/xml" | "application/xml" | "application/xhtml+xml" | "image/svg+xml"
+    ) {
+        return Err(type_error(&format!(
+            "Failed to execute 'parseFromString' on 'DOMParser': The provided value '{ty}' is \
+             not a valid enum value of type DOMParserSupportedType."
+        )));
+    }
+    let doc = with_doc_mut(ctx, |d| d.parse_detached(&source));
+    Ok(wrap(ctx, doc))
+}
+
+fn install_dom_parser(ctx: &mut Context) -> JsResult<()> {
+    define_class(
+        ctx,
+        "DOMParser",
+        0,
+        NativeFunction::from_fn_ptr(|this, _, ctx| {
+            let proto = new_target_proto(this, "DOMParser", ctx)?;
+            let obj = JsObject::with_object_proto(ctx.intrinsics());
+            obj.set_prototype(Some(proto));
+            Ok(obj.into())
+        }),
+        vec![(
+            "parseFromString",
+            2,
+            NativeFunction::from_fn_ptr(parse_from_string),
+        )],
+    )
+}
+
 // --- customElements --------------------------------------------------------------------------
 
 #[derive(Debug, Default, Trace, Finalize, JsData)]
@@ -1201,5 +1246,6 @@ pub(crate) fn install(ctx: &mut Context) -> JsResult<()> {
     );
     install_dataset(ctx)?;
     install_observers(ctx)?;
+    install_dom_parser(ctx)?;
     install_custom_elements(ctx)
 }
