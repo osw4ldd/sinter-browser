@@ -427,6 +427,22 @@ fn web_platform_prelude() {
             "q=a%26b&n=1",
         ),
         ("[...new URLSearchParams([['k','v']])].join()", "k,v"),
+        (
+            "const w = new URL('https://e.test/?b=2&a=1&a=3'); w.searchParams.delete('b'); w.searchParams.sort(); w.href",
+            "https://e.test/?a=1&a=3",
+        ),
+        (
+            "let seen2 = []; for (const [k, v] of w.searchParams) seen2.push(k + v); [...w.searchParams.keys()].join() + seen2.join()",
+            "a,aa1,a3",
+        ),
+        (
+            "try { w.href = 'nope'; 'no' } catch (e) { e instanceof TypeError }",
+            "true",
+        ),
+        (
+            "Object.prototype.toString.call(w) + ' ' + JSON.stringify({ w }) + ' ' + URL.parse('x')",
+            "[object URL] {\"w\":\"https://e.test/?a=1&a=3\"} null",
+        ),
         // Text encoding and base64
         (
             "Array.from(new TextEncoder().encode('aü€😀')).join()",
