@@ -56,7 +56,7 @@ fn iterate(items: Vec<JsValue>, ctx: &mut Context) -> JsResult<JsValue> {
 #[derive(Debug, Trace, Finalize, JsData)]
 pub(crate) struct UrlSearchParams {
     #[unsafe_ignore_trace]
-    list: Vec<(String, String)>,
+    pub(crate) list: Vec<(String, String)>,
     /// The `URL` whose query these are; kept in sync both ways.
     url: Option<JsObject>,
 }
@@ -75,7 +75,7 @@ impl UrlSearchParams {
         Ok(())
     }
 
-    fn pairs_from(init: &JsValue, ctx: &mut Context) -> JsResult<Vec<(String, String)>> {
+    pub(crate) fn pairs_from(init: &JsValue, ctx: &mut Context) -> JsResult<Vec<(String, String)>> {
         let Some(obj) = init.as_object() else {
             return Ok(if init.is_undefined() || init.is_null() {
                 Vec::new()

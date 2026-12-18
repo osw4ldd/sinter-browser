@@ -31,8 +31,6 @@ pub(crate) struct Protos {
     pub style: JsObject,
     pub token_list: JsObject,
     pub event: JsObject,
-    pub response: JsObject,
-    pub headers: JsObject,
 }
 
 #[derive(Debug)]

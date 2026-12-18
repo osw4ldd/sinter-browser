@@ -7,11 +7,11 @@ use boa_engine::object::builtins::{JsArray, JsPromise};
 use boa_engine::property::Attribute;
 use boa_engine::{Context, JsArgs, JsObject, JsResult, JsString, JsValue, NativeFunction};
 
+use crate::events;
 use crate::host::{
-    Timer, arg_string, arg_string_or_empty, define_accessor, define_fn, define_hidden,
-    define_value, host, js_str, log, object_with_proto, protos, resolve_url, to_string, type_error,
+    Timer, arg_string, arg_string_or_empty, define_accessor, define_fn, define_value, host, js_str,
+    log, resolve_url, type_error,
 };
-use crate::{FetchRequest, FetchResponse, events};
 
 fn global_value(ctx: &mut Context, name: &str, v: JsValue) {
     let _ = ctx.register_global_property(
@@ -416,166 +416,6 @@ fn install_storage(ctx: &mut Context) {
 // fetch (same-origin only until CORS is implemented)
 // ---------------------------------------------------------------------------
 
-fn fetch(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let input = args.get_or_undefined(0);
-    let href = match input.as_object() {
-        Some(o) if o.has_property(JsString::from("url"), ctx)? => {
-            to_string(&o.get(JsString::from("url"), ctx)?, ctx)?
-        }
-        _ => to_string(input, ctx)?,
-    };
-    let (mut method, mut body, mut headers) = ("GET".to_owned(), None, Vec::new());
-    if let Some(init) = args.get_or_undefined(1).as_object() {
-        let m = init.get(JsString::from("method"), ctx)?;
-        if !m.is_undefined() {
-            method = to_string(&m, ctx)?.to_ascii_uppercase();
-        }
-        let b = init.get(JsString::from("body"), ctx)?;
-        if !b.is_null_or_undefined() {
-            body = Some(to_string(&b, ctx)?);
-        }
-        if let Some(hs) = init.get(JsString::from("headers"), ctx)?.as_object() {
-            for key in hs.own_property_keys(ctx)? {
-                let v = hs.get(key.clone(), ctx)?;
-                headers.push((key.to_string(), to_string(&v, ctx)?));
-            }
-        }
-    }
-    let (promise, resolvers) = JsPromise::new_pending(ctx);
-    let url = resolve_url(ctx, &href);
-    let here = host(ctx).borrow().location.origin();
-    let Some(url) = url else {
-        let err = type_error("fetch: invalid URL").into_opaque(ctx)?;
-        resolvers.reject.call(&JsValue::undefined(), &[err], ctx)?;
-        return Ok(promise.into());
-    };
-    if url.origin() != here {
-        // Without CORS, a cross-origin read with the user's cookies would leak data.
-        let err = type_error("fetch: cross-origin requests are not supported yet (no CORS)")
-            .into_opaque(ctx)?;
-        resolvers.reject.call(&JsValue::undefined(), &[err], ctx)?;
-        return Ok(promise.into());
-    }
-    let h = host(ctx);
-    let mut h = h.borrow_mut();
-    h.next_fetch += 1;
-    let id = h.next_fetch;
-    h.fetches.push(FetchRequest {
-        id,
-        url: url.to_string(),
-        method,
-        body,
-        headers,
-    });
-    h.pending_fetches.insert(
-        id,
-        crate::host::Pending::Promise(resolvers.resolve, resolvers.reject),
-    );
-    Ok(promise.into())
-}
-
-pub(crate) fn response_proto(ctx: &mut Context) -> JsObject {
-    let p = JsObject::with_object_proto(ctx.intrinsics());
-    fn body(this: &JsValue, ctx: &mut Context) -> JsResult<String> {
-        let key = host(ctx).borrow().data_key.clone();
-        let o = this
-            .as_object()
-            .ok_or_else(|| type_error("Illegal invocation"))?;
-        to_string(&o.get(key, ctx)?, ctx)
-    }
-    define_fn(
-        ctx,
-        &p,
-        "text",
-        0,
-        NativeFunction::from_fn_ptr(|this, _, ctx| {
-            let b = body(this, ctx)?;
-            Ok(JsPromise::resolve(js_str(&b), ctx)?.into())
-        }),
-    );
-    define_fn(
-        ctx,
-        &p,
-        "json",
-        0,
-        NativeFunction::from_fn_ptr(|this, _, ctx| {
-            let b = body(this, ctx)?;
-            let json = ctx.global_object().get(JsString::from("JSON"), ctx)?;
-            let parse = json
-                .as_object()
-                .ok_or_else(|| type_error("JSON missing"))?
-                .get(JsString::from("parse"), ctx)?;
-            let parsed = parse
-                .as_callable()
-                .ok_or_else(|| type_error("JSON.parse missing"))?
-                .call(&json, &[js_str(&b)], ctx);
-            Ok(match parsed {
-                Ok(v) => JsPromise::resolve(v, ctx)?.into(),
-                Err(e) => {
-                    let e = e.into_opaque(ctx)?;
-                    JsPromise::reject(boa_engine::JsError::from_opaque(e), ctx)?.into()
-                }
-            })
-        }),
-    );
-    p
-}
-
-pub(crate) fn headers_proto(ctx: &mut Context) -> JsObject {
-    let p = JsObject::with_object_proto(ctx.intrinsics());
-    fn lookup(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-        let name = arg_string(args, 0, ctx)?.to_ascii_lowercase();
-        let key = host(ctx).borrow().data_key.clone();
-        let o = this
-            .as_object()
-            .ok_or_else(|| type_error("Illegal invocation"))?;
-        let map = o.get(key, ctx)?;
-        let v = map
-            .as_object()
-            .map(|m| m.get(JsString::from(name.as_str()), ctx))
-            .transpose()?
-            .unwrap_or_default();
-        Ok(if v.is_undefined() { JsValue::null() } else { v })
-    }
-    define_fn(ctx, &p, "get", 1, NativeFunction::from_fn_ptr(lookup));
-    define_fn(
-        ctx,
-        &p,
-        "has",
-        1,
-        NativeFunction::from_fn_ptr(|this, args, ctx| {
-            Ok((!lookup(this, args, ctx)?.is_null()).into())
-        }),
-    );
-    p
-}
-
-/// Builds a `Response` for a finished fetch.
-pub(crate) fn make_response(ctx: &mut Context, r: &FetchResponse) -> JsResult<JsObject> {
-    let pr = protos(ctx);
-    let key = host(ctx).borrow().data_key.clone();
-    let resp = object_with_proto(ctx, &pr.response);
-    define_value(ctx, &resp, "status", r.status.into());
-    define_value(ctx, &resp, "ok", (200..300).contains(&r.status).into());
-    define_value(ctx, &resp, "statusText", js_str(""));
-    define_value(ctx, &resp, "url", js_str(&r.url));
-    define_value(ctx, &resp, "redirected", false.into());
-    define_hidden(ctx, &resp, key.clone(), js_str(&r.body));
-    let headers = object_with_proto(ctx, &pr.headers);
-    let map = JsObject::with_null_proto();
-    for (k, v) in &r.headers {
-        map.set(
-            JsString::from(k.to_ascii_lowercase().as_str()),
-            js_str(v),
-            false,
-            ctx,
-        )?;
-    }
-    define_hidden(ctx, &headers, key, map.into());
-    define_value(ctx, &resp, "headers", headers.into());
-    Ok(resp)
-}
-
 // ---------------------------------------------------------------------------
 // Everything else
 // ---------------------------------------------------------------------------
@@ -600,7 +440,6 @@ fn install_misc(ctx: &mut Context) {
         log(ctx, format!("prompt (cancelled): {s}"));
         Ok(JsValue::null())
     });
-    global_fn(ctx, "fetch", 1, fetch);
     global_fn(ctx, "addEventListener", 2, events::add_event_listener);
     global_fn(ctx, "removeEventListener", 2, events::remove_event_listener);
     global_fn(ctx, "dispatchEvent", 1, events::dispatch_event_fn);

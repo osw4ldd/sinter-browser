@@ -193,6 +193,60 @@ fn fetch_is_same_origin_and_resolves() {
 }
 
 #[test]
+fn fetch_bodies_requests_and_responses() {
+    let (mut r, mut d) = realm("");
+    r.run_script(
+        &mut d,
+        "const fd = new FormData(); fd.append('a', '1'); \
+         fetch('/form', { method: 'post', body: new URLSearchParams({ q: 'x y' }) }); \
+         fetch(new Request('/multi', { method: 'PUT', body: fd, headers: [['X-B', '2']] })); \
+         fetch('/get', { body: 'no' }).catch(e => window.bad = e instanceof TypeError);",
+    );
+    let reqs = r.take_fetches();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].method, "POST");
+    assert_eq!(reqs[0].body.as_deref(), Some("q=x+y"));
+    assert_eq!(
+        reqs[0].headers,
+        vec![(
+            "content-type".to_owned(),
+            "application/x-www-form-urlencoded;charset=UTF-8".to_owned()
+        )]
+    );
+    assert_eq!(reqs[1].method, "PUT");
+    let body = reqs[1].body.as_deref().unwrap_or("");
+    assert!(body.contains("name=\"a\"\r\n\r\n1\r\n"), "{body}");
+    assert_eq!(reqs[1].headers[0], ("x-b".to_owned(), "2".to_owned()));
+    assert!(
+        reqs[1].headers[1]
+            .1
+            .starts_with("multipart/form-data; boundary=")
+    );
+    assert_eq!(ev(&mut r, &mut d, "String(window.bad)"), "true");
+
+    r.run_script(
+        &mut d,
+        "const res = Response.json({ n: 1 }, { status: 201 }); const c = res.clone(); \
+         Promise.all([c.json(), res.text(), new Response('ab').arrayBuffer()]).then(([j, t, b]) => \
+           window.out = [j.n, t, b.byteLength, res.status, res.ok, res.headers.get('content-type'), \
+             Response.error().type, Response.redirect('/x', 301).headers.get('location')].join());",
+    );
+    assert_eq!(
+        ev(&mut r, &mut d, "window.out"),
+        "1,{\"n\":1},2,201,true,application/json,error,https://example.test/x"
+    );
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "const q = new Request('a?b', { method: 'patch' }); q.headers.set('x', '1'); \
+             [q.url, q.method, q.clone().headers.get('x')].join()"
+        ),
+        "https://example.test/dir/a?b,patch,1"
+    );
+}
+
+#[test]
 fn layout_geometry_and_scrolling() {
     let (mut r, mut d) = realm("<div id=box>hi</div><p id=gone></p>");
     let id = d.element_by_id("box").unwrap();

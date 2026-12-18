@@ -13,6 +13,7 @@
 
 mod dom;
 mod events;
+mod fetch_api;
 mod geometry;
 mod host;
 mod media;
@@ -159,13 +160,12 @@ impl Realm {
             style: dom::style_proto(&mut ctx),
             token_list: dom::token_list_proto(&mut ctx),
             event: events::event_proto(&mut ctx),
-            response: window::response_proto(&mut ctx),
-            headers: window::headers_proto(&mut ctx),
         };
         host.borrow_mut().protos = Some(protos);
         window::install(&mut ctx);
         webapi::install(&mut ctx);
         url_api::install(&mut ctx);
+        fetch_api::install(&mut ctx);
         prelude::install(&mut ctx);
         Realm {
             ctx,
@@ -342,7 +342,7 @@ impl Realm {
                     xhr::finish(ctx, &x, result);
                     Ok(JsValue::undefined())
                 }
-                (host::Pending::Promise(resolve, _), Ok(r)) => window::make_response(ctx, &r)
+                (host::Pending::Promise(resolve, _), Ok(r)) => fetch_api::make_response(ctx, &r)
                     .and_then(|resp| resolve.call(&JsValue::undefined(), &[resp.into()], ctx)),
                 (host::Pending::Promise(_, reject), Err(msg)) => {
                     host::type_error(&format!("fetch failed: {msg}"))
