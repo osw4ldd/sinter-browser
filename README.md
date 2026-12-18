@@ -50,7 +50,7 @@ the reading web: articles, news, Wikipedia, documentation, forums and search.
 | Platform | Windows 10/11 x64 only (the engine crates are platform-neutral; other shells may follow) |
 | Releases | None yet; build from source |
 | Daily use | Not recommended yet |
-| Tests | 169 unit tests; `cargo clippy` and `cargo deny` clean |
+| Tests | 170 unit tests; `cargo clippy` and `cargo deny` clean |
 
 Progress is tracked milestone by milestone in [docs/architecture.md](docs/architecture.md),
 with screenshots in [design/screenshots](design/screenshots).

@@ -131,6 +131,11 @@ pub enum HistoryOp {
 
 /// Script loop-iteration cap: stops runaway `while (true)` loops from freezing the UI.
 const LOOP_LIMIT: u64 = 10_000_000;
+
+/// The VM's value stack limit, in values. boa's default (10 240) is too small for
+/// React's commit phase on deep trees. The stack is a heap vector, so a larger
+/// limit costs no native stack; the recursion limit stays at boa's default.
+const VALUE_STACK_LIMIT: usize = 1 << 20;
 /// Timers run per [`Realm::run_timers`] call before yielding back to the embedder.
 const TIMER_BUDGET: usize = 200;
 
@@ -229,6 +234,8 @@ impl Realm {
             .expect("JavaScript context");
         ctx.runtime_limits_mut()
             .set_loop_iteration_limit(LOOP_LIMIT);
+        ctx.runtime_limits_mut()
+            .set_stack_size_limit(VALUE_STACK_LIMIT);
         ctx.insert_data(HostRef(host.clone()));
         let node = dom::node_proto(&mut ctx);
         let protos = Protos {

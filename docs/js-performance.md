@@ -155,8 +155,26 @@ carry a stack in boa; engine-thrown ones do not): styled-components reads
 `document.styleSheets` to find its `<style>` element's sheet. A minimal CSSOM
 (`style.sheet`, `document.styleSheets`, `CSSStyleSheet` with `cssRules`, `insertRule`,
 `deleteRule`, rules written back into the element's text) lets BBC hydrate with no errors.
-The story images are still grey after hydration: what removes the placeholder is the next
-thing to find (likely lazy loading through `IntersectionObserver`).
+The placeholder is removed by a `useEffect` in BBC's image component
+(`ref.current.complete && setShowPlaceholder(false)`), so the effect has to run. Finding why
+it did not turned up four engine gaps:
+
+1. The headless runner ran timers only until a fixed deadline 1 s after `load`. Network
+   time and slow (debug-build) scripts used it up, so React's scheduler tasks never ran.
+   Each settle round now runs timers due within 250 ms of its own start, for up to 64 rounds.
+2. boa's value stack limit (10 240 values) was too small for React's commit phase:
+   `RuntimeLimitError: reached the maximum stack size`. It is now 2^20 values; the stack is
+   a heap vector, and the recursion limit is unchanged.
+3. `document.createElementNS` and `namespaceURI` were missing. React reads the container's
+   `namespaceURI` and creates SVG through `createElementNS`. Added, with the `*AttributeNS`
+   methods; an element is SVG when it is or sits inside `<svg>`.
+4. boa was built without Annex B, so `String.prototype.substr`, `escape` and friends were
+   missing (BBC's URL parser uses `substr`). The `annex-b` feature is now on.
+
+With these the placeholders are removed, but hydration now reaches a component whose
+`useSubscriptionContext()` returns `undefined` (`Cannot destructure 'undefined' value`),
+Next.js switches to its error page, and BBC renders blank. Next step: find why that
+context has no provider (or why its default is used).
 
 Running inserted scripts also exposed a regression on react.dev: its Next.js chunks now
 loaded, hydration called `Node.isEqualNode`, which was missing, and Next.js replaced the page

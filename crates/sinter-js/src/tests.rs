@@ -1072,3 +1072,20 @@ fn style_sheets_insert_rules() {
         "true|1|true|1|.b{color:green}|p{color:red}\n.b{color:green}|"
     );
 }
+
+#[test]
+fn namespaces_and_annex_b() {
+    let (mut r, mut d) = realm("<div id=a><svg id=s><path id=p></path></svg></div>");
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg:rect'); \
+             svg.setAttributeNS(null, 'width', '4'); \
+             [svg.localName, svg.getAttributeNS(null, 'width'), svg.hasAttributeNS(null, 'width'), \
+              document.getElementById('a').namespaceURI, document.getElementById('p').namespaceURI, \
+              document.namespaceURI, 'abcdef'.substr(1, 2), escape('a b')].join('|')"
+        ),
+        "rect|4|true|http://www.w3.org/1999/xhtml|http://www.w3.org/2000/svg||bc|a%20b"
+    );
+}

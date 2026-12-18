@@ -2872,8 +2872,13 @@ fn run_scripts_headless(
     );
     realm.run_page_scripts(page.document_mut(), scripts);
     realm.document_loaded(page.document_mut());
-    let deadline = Instant::now() + std::time::Duration::from_secs(1);
-    for _ in 0..16 {
+    // Settle the page: fetch what scripts asked for and run timers due within a
+    // short window of each round's end. The window moves with the clock, so slow
+    // script execution or network time does not starve work queued after the
+    // load event (frameworks run effects from 0 ms tasks); long timers are skipped.
+    let window = std::time::Duration::from_millis(250);
+    for _ in 0..64 {
+        let deadline = Instant::now() + window;
         let fetches = realm.take_fetches();
         let timers_due = realm.next_timer().is_some_and(|t| t <= deadline);
         if fetches.is_empty() && !timers_due {

@@ -491,6 +491,13 @@ pub(crate) fn node_proto(ctx: &mut Context) -> JsObject {
     prop(
         ctx,
         &p,
+        "namespaceURI",
+        |ctx, id| Ok(with_doc(ctx, |d| namespace_uri(d, id)).map_or(JsValue::null(), js_str)),
+        None,
+    );
+    prop(
+        ctx,
+        &p,
         "tagName",
         |ctx, id| {
             Ok(
@@ -965,6 +972,27 @@ pub(crate) fn node_proto(ctx: &mut Context) -> JsObject {
     );
 
     // Attributes.
+    // Namespaced attribute variants: the DOM has no attribute namespaces, so
+    // they use the qualified name (`setAttributeNS`) or local name.
+    method(ctx, &p, "getAttributeNS", 2, |ctx, id, args| {
+        let name = arg_string(args, 1, ctx)?;
+        Ok(with_doc(ctx, |d| d.attr(id, &name).map(str::to_owned))
+            .map_or(JsValue::null(), |v| js_str(&v)))
+    });
+    method(ctx, &p, "setAttributeNS", 3, |ctx, id, args| {
+        let (name, v) = (arg_string(args, 1, ctx)?, arg_string(args, 2, ctx)?);
+        with_doc_mut(ctx, |d| d.set_attr(id, &name, &v));
+        Ok(JsValue::undefined())
+    });
+    method(ctx, &p, "removeAttributeNS", 2, |ctx, id, args| {
+        let name = arg_string(args, 1, ctx)?;
+        with_doc_mut(ctx, |d| d.remove_attr(id, &name));
+        Ok(JsValue::undefined())
+    });
+    method(ctx, &p, "hasAttributeNS", 2, |ctx, id, args| {
+        let name = arg_string(args, 1, ctx)?;
+        Ok(with_doc(ctx, |d| d.attr(id, &name).is_some()).into())
+    });
     method(ctx, &p, "getAttribute", 1, |ctx, id, args| {
         let name = arg_string(args, 0, ctx)?.to_ascii_lowercase();
         Ok(with_doc(ctx, |d| d.attr(id, &name).map(str::to_owned))
@@ -1424,6 +1452,17 @@ pub(crate) fn document_proto(ctx: &mut Context, node_proto: &JsObject) -> JsObje
         let id = with_doc_mut(ctx, |d| d.create_element(&name));
         Ok(wrap(ctx, id))
     });
+    // The DOM keeps no namespaces: an element is SVG when it is or sits inside
+    // `<svg>` (see `namespace_uri`), so the namespace argument is not stored.
+    method(ctx, &p, "createElementNS", 2, |ctx, _, args| {
+        let name = arg_string(args, 1, ctx)?;
+        let local = name.rsplit(':').next().unwrap_or_default();
+        if local.is_empty() || local.contains(|c: char| c.is_whitespace() || c == '<' || c == '>') {
+            return Err(syntax_error("InvalidCharacterError: invalid element name"));
+        }
+        let id = with_doc_mut(ctx, |d| d.create_element(local));
+        Ok(wrap(ctx, id))
+    });
     method(ctx, &p, "createTextNode", 1, |ctx, _, args| {
         let s = arg_string(args, 0, ctx)?;
         let id = with_doc_mut(ctx, |d| d.create_text(&s));
@@ -1573,6 +1612,20 @@ fn interface_has_instance(
         return Ok(false);
     };
     Ok(with_doc(ctx, |d| node_is(d, id, name)))
+}
+
+const XHTML_NS: &str = "http://www.w3.org/1999/xhtml";
+const SVG_NS: &str = "http://www.w3.org/2000/svg";
+
+/// `namespaceURI`: SVG for `<svg>` and elements inside it (outside
+/// `<foreignObject>`), XHTML for other elements, `null` for other nodes.
+fn namespace_uri(d: &Document, id: NodeId) -> Option<&'static str> {
+    d.local_name(id)?;
+    Some(if node_is(d, id, "SVGElement") {
+        SVG_NS
+    } else {
+        XHTML_NS
+    })
 }
 
 /// Whether node `id` implements interface `name`.
