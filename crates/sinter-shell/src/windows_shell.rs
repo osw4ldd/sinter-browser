@@ -2854,6 +2854,7 @@ fn run_scripts_headless(
     scripts: &sinter_js::PageScripts,
     viewport: (f32, f32),
     fonts: &Fonts,
+    profile: Option<&std::path::Path>,
 ) {
     let before = page.layout(viewport.0, fonts);
     let mut realm = sinter_js::Realm::new(sinter_js::RealmOptions {
@@ -2861,6 +2862,9 @@ fn run_scripts_headless(
         user_agent: crate::loader::user_agent().to_owned(),
         viewport,
     });
+    if profile.is_some() {
+        realm.enable_profile();
+    }
     realm.set_layout(
         before.boxes.clone(),
         (0.0, 0.0),
@@ -2881,7 +2885,19 @@ fn run_scripts_headless(
         }
         realm.run_timers(page.document_mut(), deadline);
     }
+    if let (Some(path), Some(json)) = (profile, realm.take_profile())
+        && let Err(e) = std::fs::write(path, json)
+    {
+        eprintln!("sinter: {}: {e}", path.display());
+    }
     page.refresh();
+}
+
+/// Options for running scripts in a headless render (`--js`).
+#[derive(Debug, Default)]
+pub struct JsOptions {
+    /// Where to write the script profile (`--js-profile`).
+    pub profile: Option<std::path::PathBuf>,
 }
 
 pub fn screenshot(
@@ -2891,7 +2907,7 @@ pub fn screenshot(
     max_height: f32,
     find: Option<&str>,
     scroll: Option<f32>,
-    js: bool,
+    js: Option<JsOptions>,
 ) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Foundation::{E_FAIL, GENERIC_WRITE};
@@ -2979,7 +2995,7 @@ pub fn screenshot(
                 max_height
             },
         );
-        if js {
+        if let Some(js) = js {
             let height = if scroll.is_some() { WINDOW_H } else { 800.0 };
             run_scripts_headless(
                 &mut page,
@@ -2987,6 +3003,7 @@ pub fn screenshot(
                 &loaded.scripts,
                 (width, height),
                 &fonts,
+                js.profile.as_deref(),
             );
         }
         let list = page.layout(width, &fonts);

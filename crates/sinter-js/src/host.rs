@@ -89,6 +89,8 @@ pub(crate) struct Host {
     pub blob_urls: HashMap<String, crate::blob::Blob>,
     /// A delivery microtask is queued for `mutation_observers`.
     pub mutation_delivery_queued: bool,
+    /// Script profiler; `None` unless enabled.
+    pub profile: Option<Box<crate::profile::Profile>>,
 }
 
 /// Who waits for a request the embedder performs.
@@ -156,7 +158,11 @@ pub(crate) fn log(ctx: &Context, line: String) {
 
 /// Reports an exception that escaped a script, listener or timer.
 pub(crate) fn report(ctx: &Context, err: &JsError) {
-    log(ctx, format!("Uncaught {err}"));
+    let line = format!("Uncaught {err}");
+    if let Some(p) = host(ctx).borrow_mut().profile.as_mut() {
+        p.record_error(&line);
+    }
+    log(ctx, line);
 }
 
 pub(crate) fn js_str(s: &str) -> JsValue {

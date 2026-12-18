@@ -101,6 +101,14 @@ fn overrides_note(saved: &Config, effective: &Config) -> String {
     }
 }
 
+/// Removes `flag` and its value from `args`.
+fn take_flag(args: &mut Vec<String>, flag: &str) -> Option<String> {
+    let i = args.iter().position(|a| a == flag)?;
+    let v = args.get(i + 1).cloned();
+    args.drain(i..(i + 2).min(args.len()));
+    v
+}
+
 fn main() {
     let path = settings::Settings::default_path();
     let saved = path
@@ -117,12 +125,9 @@ fn main() {
         }
         None => false,
     };
-    let mut take = |flag: &str| {
-        let i = args.iter().position(|a| a == flag)?;
-        let v = args.get(i + 1).cloned();
-        args.drain(i..(i + 2).min(args.len()));
-        v
-    };
+    // `--js-profile report.json`: with `--js --screenshot`, write a script profile.
+    let js_profile = take_flag(&mut args, "--js-profile");
+    let mut take = |flag: &str| take_flag(&mut args, flag);
     let shot = take("--screenshot");
     let width = take("--width").and_then(|w| w.parse::<f32>().ok());
     let find = take("--find");
@@ -146,7 +151,9 @@ fn main() {
             6000.0,
             find.as_deref(),
             scroll,
-            js,
+            js.then_some(windows_shell::JsOptions {
+                profile: js_profile.map(std::path::PathBuf::from),
+            }),
         ) {
             eprintln!("sinter: {err}");
             std::process::exit(1);
@@ -154,7 +161,7 @@ fn main() {
         return;
     }
     #[cfg(not(windows))]
-    let _ = (shot, width);
+    let _ = (shot, width, js, js_profile);
     if let Some(dir) = path.as_deref().and_then(std::path::Path::parent) {
         loader::enable_cookie_file(dir.join("cookies.txt"));
     }

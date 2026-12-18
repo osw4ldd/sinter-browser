@@ -15,6 +15,7 @@ use crate::host::{
     js_str, node_of, object_with_proto, protos, resolve_url, syntax_error, this_node, to_string,
     type_error, with_doc, with_doc_mut, wrap, wrap_opt,
 };
+use crate::profile;
 
 type Get = fn(&mut Context, NodeId) -> JsResult<JsValue>;
 type Set = fn(&mut Context, NodeId, &JsValue) -> JsResult<()>;
@@ -23,25 +24,27 @@ type Method = fn(&mut Context, NodeId, &[JsValue]) -> JsResult<JsValue>;
 /// Local name used for `DocumentFragment` stand-ins (never attached themselves).
 const FRAGMENT: &str = "#document-fragment";
 
-fn prop(ctx: &mut Context, obj: &JsObject, name: &str, get: Get, set: Option<Set>) {
+fn prop(ctx: &mut Context, obj: &JsObject, name: &'static str, get: Get, set: Option<Set>) {
     let g = NativeFunction::from_copy_closure(move |this, _, ctx| {
         let id = this_node(ctx, this)?;
-        get(ctx, id)
+        profile::native(ctx, name, ".get", |ctx| get(ctx, id))
     });
     let s = set.map(|set| {
         NativeFunction::from_copy_closure(move |this, args, ctx| {
             let id = this_node(ctx, this)?;
-            set(ctx, id, args.get_or_undefined(0))?;
+            profile::native(ctx, name, ".set", |ctx| {
+                set(ctx, id, args.get_or_undefined(0))
+            })?;
             Ok(JsValue::undefined())
         })
     });
     define_accessor(ctx, obj, name, g, s);
 }
 
-fn method(ctx: &mut Context, obj: &JsObject, name: &str, len: usize, m: Method) {
+fn method(ctx: &mut Context, obj: &JsObject, name: &'static str, len: usize, m: Method) {
     let f = NativeFunction::from_copy_closure(move |this, args, ctx| {
         let id = this_node(ctx, this)?;
-        m(ctx, id, args)
+        profile::native(ctx, name, "", |ctx| m(ctx, id, args))
     });
     define_fn(ctx, obj, name, len, f);
 }

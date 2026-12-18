@@ -21,6 +21,7 @@ mod host;
 mod media;
 pub mod modules;
 mod platform;
+mod profile;
 mod targets;
 mod url_api;
 mod webapi;
@@ -206,6 +207,7 @@ impl Realm {
             mutation_observers: Vec::new(),
             blob_urls: HashMap::new(),
             mutation_delivery_queued: false,
+            profile: None,
         }));
         let modules = Rc::new(modules::PageModules::default());
         *modules.document_url.borrow_mut() = options.url.clone();
@@ -250,9 +252,11 @@ impl Realm {
     /// like every script here, so document order is their execution order).
     pub fn run_page_scripts(&mut self, doc: &mut Document, page: &PageScripts) {
         self.add_modules(page.modules.iter().cloned());
-        for s in &page.scripts {
+        for (i, s) in page.scripts.iter().enumerate() {
             match s {
-                PageScript::Classic(src) => self.run_script(doc, src),
+                PageScript::Classic(src) => {
+                    self.run_classic(doc, src, "classic", &format!("script #{}", i + 1));
+                }
                 PageScript::Module { url, source } => self.run_module(doc, url.as_deref(), source),
             }
         }
@@ -281,11 +285,13 @@ impl Realm {
             }
         };
         let modules = self.modules.clone();
-        let promise = self.enter(doc, |ctx| match modules.record(&url, source, ctx) {
-            Ok(m) => Some(m.load_link_evaluate(ctx)),
-            Err(e) => {
-                report(ctx, &e);
-                None
+        let promise = self.enter_as(doc, Some(("module", &url)), |ctx| {
+            match modules.record(&url, source, ctx) {
+                Ok(m) => Some(m.load_link_evaluate(ctx)),
+                Err(e) => {
+                    report(ctx, &e);
+                    None
+                }
             }
         });
         if let Some(p) = promise
@@ -298,20 +304,72 @@ impl Realm {
 
     /// Runs `f` with `doc` lent to the realm, then drains the microtask queue.
     fn enter<R>(&mut self, doc: &mut Document, f: impl FnOnce(&mut Context) -> R) -> R {
+        self.enter_as(doc, None, f)
+    }
+
+    /// [`Realm::enter`] that, when profiling, records `f` as an entry of the
+    /// given kind and label and the microtask drain as its own `microtasks` entry.
+    fn enter_as<R>(
+        &mut self,
+        doc: &mut Document,
+        what: Option<(&'static str, &str)>,
+        f: impl FnOnce(&mut Context) -> R,
+    ) -> R {
         std::mem::swap(doc, &mut self.host.borrow_mut().doc);
         // Changes made outside the realm (parser, embedder) are not reported to observers.
         self.host.borrow_mut().doc.take_mutations();
+        let profiling = profile::enabled(&self.ctx);
+        let start = profiling.then(Instant::now);
         let r = f(&mut self.ctx);
-        if let Err(e) = self.ctx.run_jobs() {
-            report(&self.ctx, &e);
+        if let (Some(start), Some((kind, label))) = (start, what) {
+            profile::entry(&self.ctx, kind, label, start.elapsed());
         }
+        self.drain_jobs(what.map_or("", |(_, l)| l));
+        self.finish_entry();
         std::mem::swap(doc, &mut self.host.borrow_mut().doc);
         r
     }
 
+    /// Drains the microtask queue, reporting errors and timing it when profiling.
+    fn drain_jobs(&mut self, label: &str) {
+        let start = profile::enabled(&self.ctx).then(Instant::now);
+        if let Err(e) = self.ctx.run_jobs() {
+            report(&self.ctx, &e);
+        }
+        if let Some(start) = start {
+            profile::entry(&self.ctx, "microtasks", label, start.elapsed());
+        }
+    }
+
+    /// Notes the document size while the realm still holds the document.
+    fn finish_entry(&mut self) {
+        let mut h = self.host.borrow_mut();
+        let nodes = h.doc.len();
+        if let Some(p) = h.profile.as_mut() {
+            p.nodes = nodes;
+        }
+    }
+
+    /// Starts recording a script profile (see [`Realm::take_profile`]).
+    pub fn enable_profile(&mut self) {
+        self.host.borrow_mut().profile = Some(Box::default());
+    }
+
+    /// The profile recorded since [`Realm::enable_profile`] as JSON, ending the
+    /// recording. `None` when profiling was off.
+    pub fn take_profile(&mut self) -> Option<String> {
+        let mut h = self.host.borrow_mut();
+        let p = h.profile.take()?;
+        Some(p.to_json(h.wrappers.len()))
+    }
+
     /// Runs a classic script; exceptions go to the console.
     pub fn run_script(&mut self, doc: &mut Document, source: &str) {
-        self.enter(doc, |ctx| {
+        self.run_classic(doc, source, "classic", "eval");
+    }
+
+    fn run_classic(&mut self, doc: &mut Document, source: &str, kind: &'static str, label: &str) {
+        self.enter_as(doc, Some((kind, label)), |ctx| {
             if let Err(e) = ctx.eval(Source::from_bytes(source.as_bytes())) {
                 report(ctx, &e);
             }
@@ -333,7 +391,7 @@ impl Realm {
     /// Parsing finished: `DOMContentLoaded`, then `load` (all subresources are
     /// fetched before scripts run, so both fire together).
     pub fn document_loaded(&mut self, doc: &mut Document) {
-        self.enter(doc, |ctx| {
+        self.enter_as(doc, Some(("load", "DOMContentLoaded+load")), |ctx| {
             host(ctx).borrow_mut().ready_state = "interactive";
             let ev = events::make_event(ctx, "DOMContentLoaded", true, false, true);
             let _ = events::dispatch(ctx, Target::Node(NodeId::ROOT), &ev);
@@ -345,7 +403,9 @@ impl Realm {
 
     /// A user click on `target`. Returns `false` if a listener called `preventDefault()`.
     pub fn click(&mut self, doc: &mut Document, target: NodeId) -> bool {
-        self.enter(doc, |ctx| dispatch_click(ctx, target))
+        self.enter_as(doc, Some(("event", "click")), |ctx| {
+            dispatch_click(ctx, target)
+        })
     }
 
     /// Earliest pending timer.
@@ -369,7 +429,7 @@ impl Realm {
                         break;
                     };
                     let t = h.timers.remove(&id).expect("present");
-                    let fired = (t.callback.clone(), t.args.clone());
+                    let fired = (t.callback.clone(), t.args.clone(), id);
                     if let Some(every) = t.every {
                         h.timers.insert(
                             id,
@@ -381,9 +441,18 @@ impl Realm {
                     }
                     fired
                 };
+                let start = profile::enabled(ctx).then(Instant::now);
                 window::fire_timer(ctx, &next.0, &next.1);
+                let label = format!("timer #{}", next.2);
+                if let Some(start) = start {
+                    profile::entry(ctx, "timer", &label, start.elapsed());
+                }
+                let start = start.map(|_| Instant::now());
                 if let Err(e) = ctx.run_jobs() {
                     report(ctx, &e);
+                }
+                if let Some(start) = start {
+                    profile::entry(ctx, "microtasks", &label, start.elapsed());
                 }
             }
         });
@@ -403,7 +472,9 @@ impl Realm {
     /// with `pushState`) and fires `popstate`. `false` when there is no such entry,
     /// and the embedder should load the target instead.
     pub fn traverse_history(&mut self, doc: &mut Document, delta: i32) -> bool {
-        self.enter(doc, |ctx| history::traverse(ctx, delta))
+        self.enter_as(doc, Some(("event", "popstate")), |ctx| {
+            history::traverse(ctx, delta)
+        })
     }
 
     /// `fetch()` calls waiting for the embedder.
@@ -421,7 +492,8 @@ impl Realm {
         let Some(pending) = self.host.borrow_mut().pending_fetches.remove(&id) else {
             return;
         };
-        self.enter(doc, |ctx| {
+        let label = format!("fetch #{id}");
+        self.enter_as(doc, Some(("fetch", &label)), |ctx| {
             let outcome = match (pending, result) {
                 (host::Pending::Xhr(x), result) => {
                     xhr::finish(ctx, &x, result);
@@ -461,7 +533,7 @@ impl Realm {
             }
             h.viewport = (width, height);
         }
-        self.enter(doc, |ctx| {
+        self.enter_as(doc, Some(("event", "resize")), |ctx| {
             media::viewport_changed(ctx);
             let ev = events::make_event(ctx, "resize", false, false, true);
             if let Err(e) = events::dispatch(ctx, Target::Window, &ev) {
@@ -490,7 +562,7 @@ impl Realm {
     /// Returns `false` if a listener called `preventDefault()`.
     pub fn fire(&mut self, doc: &mut Document, target: NodeId, ty: &str, cancelable: bool) -> bool {
         let bubbles = !matches!(ty, "focus" | "blur" | "load" | "error");
-        self.enter(doc, |ctx| {
+        self.enter_as(doc, Some(("event", ty)), |ctx| {
             let ev = events::make_event(ctx, ty, bubbles, cancelable, true);
             match events::dispatch(ctx, Target::Node(target), &ev) {
                 Ok(v) => v,

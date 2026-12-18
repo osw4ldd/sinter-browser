@@ -847,3 +847,30 @@ fn dom_parser_makes_separate_documents() {
     );
     assert_eq!(ev(&mut r, &mut d, "err"), "TypeError");
 }
+
+#[test]
+fn profile_records_entries_native_calls_and_errors() {
+    let (mut r, mut d) = realm("<ul><li>a</li><li>b</li></ul>");
+    r.enable_profile();
+    let page = PageScripts {
+        scripts: vec![
+            PageScript::Classic("for (let i = 0; i < 3; i++) document.querySelector('li');".into()),
+            PageScript::Classic("missingApi();".into()),
+        ],
+        modules: Vec::new(),
+    };
+    r.run_page_scripts(&mut d, &page);
+    let json = r.take_profile().expect("profile enabled");
+    assert!(json.contains("\"label\": \"script #1\""), "{json}");
+    assert!(json.contains("\"kind\": \"classic\""), "{json}");
+    assert!(
+        json.contains("\"name\": \"querySelector\", \"calls\": 3"),
+        "{json}"
+    );
+    assert!(
+        json.contains("Uncaught ReferenceError: missingApi is not defined"),
+        "{json}"
+    );
+    assert!(json.contains("\"exceptions\": 1"), "{json}");
+    assert!(r.take_profile().is_none(), "recording ends with take");
+}
