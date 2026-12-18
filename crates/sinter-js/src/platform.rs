@@ -216,7 +216,12 @@ impl Cloner {
 }
 
 fn structured_clone(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    Cloner { seen: Vec::new() }.clone(&arg(args, 0), ctx)
+    clone_value(&arg(args, 0), ctx)
+}
+
+/// The structured clone of `v` (`postMessage`, `structuredClone`).
+pub(crate) fn clone_value(v: &JsValue, ctx: &mut Context) -> JsResult<JsValue> {
+    Cloner { seen: Vec::new() }.clone(v, ctx)
 }
 
 // --- dataset -------------------------------------------------------------------------------

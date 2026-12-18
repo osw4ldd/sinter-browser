@@ -1062,6 +1062,7 @@ fn fetch(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> 
         origin,
         mode,
         credentials,
+        script: false,
     });
     h.pending_fetches.insert(
         id,

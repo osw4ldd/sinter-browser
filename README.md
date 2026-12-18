@@ -50,7 +50,7 @@ the reading web: articles, news, Wikipedia, documentation, forums and search.
 | Platform | Windows 10/11 x64 only (the engine crates are platform-neutral; other shells may follow) |
 | Releases | None yet; build from source |
 | Daily use | Not recommended yet |
-| Tests | 159 unit tests; `cargo clippy` and `cargo deny` clean |
+| Tests | 162 unit tests; `cargo clippy` and `cargo deny` clean |
 
 Progress is tracked milestone by milestone in [docs/architecture.md](docs/architecture.md),
 with screenshots in [design/screenshots](design/screenshots).
@@ -80,8 +80,10 @@ with screenshots in [design/screenshots](design/screenshots).
 - Common web APIs: `URL`, `URLSearchParams`, `TextEncoder`/`TextDecoder`, `atob`/`btoa`,
   `crypto.getRandomValues`, `AbortController`, `structuredClone`, `dataset`, `FormData`,
   `Headers`/`Request`/`Response`, `Blob`/`File` with `URL.createObjectURL`, `DOMParser`,
-  `EventTarget`, `DOMException`, event constructors
+  `MessageChannel`, `EventTarget`, `DOMException`, event constructors
   (`MouseEvent`, `KeyboardEvent`, ...) and `customElements`, all implemented natively in Rust.
+- Scripts a page inserts later (`<script src>` and inline), with `document.currentScript`,
+  so bundles that load their chunks on demand (webpack, Turbopack) keep going.
 - DOM reading and mutation, events, timers, `requestAnimationFrame`, `localStorage`,
   `fetch()` and `XMLHttpRequest` with request bodies and custom headers, and cross-origin
   requests under CORS (preflights, credentials modes, `no-cors` opaque responses).

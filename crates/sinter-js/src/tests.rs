@@ -857,7 +857,7 @@ fn profile_records_entries_native_calls_and_errors() {
             PageScript::Classic("for (let i = 0; i < 3; i++) document.querySelector('li');".into()),
             PageScript::Classic("missingApi();".into()),
         ],
-        modules: Vec::new(),
+        ..Default::default()
     };
     r.run_page_scripts(&mut d, &page);
     let json = r.take_profile().expect("profile enabled");
@@ -873,4 +873,98 @@ fn profile_records_entries_native_calls_and_errors() {
     );
     assert!(json.contains("\"exceptions\": 1"), "{json}");
     assert!(r.take_profile().is_none(), "recording ends with take");
+}
+
+#[test]
+fn current_script_and_inserted_scripts() {
+    let (mut r, mut d) = realm("<script id=boot>1</script><p></p>");
+    let boot = d.element_by_id("boot");
+    let page = PageScripts {
+        scripts: vec![PageScript::Classic(
+            "var seen = document.currentScript.id;".into(),
+        )],
+        nodes: vec![boot],
+        ..Default::default()
+    };
+    r.run_page_scripts(&mut d, &page);
+    assert_eq!(ev(&mut r, &mut d, "seen"), "boot");
+    assert_eq!(ev(&mut r, &mut d, "String(document.currentScript)"), "null");
+
+    // Inline scripts run on insertion; innerHTML scripts and moved parser scripts do not.
+    ev(
+        &mut r,
+        &mut d,
+        "var log = []; const s = document.createElement('script'); s.id = 'dyn'; \
+         s.textContent = 'log.push(document.currentScript.id)'; \
+         document.body.appendChild(s); \
+         document.querySelector('p').innerHTML = '<script>log.push(\"inner\")</script>'; \
+         document.body.appendChild(document.getElementById('boot')); \
+         const t = document.createElement('script'); t.type = 'text/plain'; \
+         t.textContent = 'log.push(\"plain\")'; document.body.appendChild(t); \
+         document.body.appendChild(s); 0",
+    );
+    assert_eq!(ev(&mut r, &mut d, "log.join()"), "dyn");
+
+    // External scripts are fetched by the embedder, then run and fire load/error.
+    ev(
+        &mut r,
+        &mut d,
+        "for (const n of ['a.js', 'b.js']) { const e = document.createElement('script'); \
+         e.src = n; e.onload = () => log.push('load ' + n); \
+         e.onerror = () => log.push('error ' + n); document.head.appendChild(e); } 0",
+    );
+    let fetches = r.take_fetches();
+    assert_eq!(fetches.len(), 2);
+    assert_eq!(fetches[0].url, "https://example.test/dir/a.js");
+    assert!(fetches[0].script && fetches[0].mode == crate::FetchMode::NoCors);
+    let ok = crate::FetchResponse {
+        url: String::new(),
+        status: 0,
+        headers: Vec::new(),
+        body: "log.push('ran ' + document.currentScript.src)".into(),
+        kind: crate::ResponseType::Opaque,
+    };
+    r.finish_fetch(&mut d, fetches[0].id, Ok(ok));
+    r.finish_fetch(&mut d, fetches[1].id, Err("offline".into()));
+    assert_eq!(
+        ev(&mut r, &mut d, "log.join()"),
+        "dyn,ran https://example.test/dir/a.js,load a.js,error b.js"
+    );
+}
+
+#[test]
+fn message_channel_delivers_as_tasks() {
+    let (mut r, mut d) = realm("<p></p>");
+    ev(
+        &mut r,
+        &mut d,
+        "var got = []; var c = new MessageChannel(); \
+         c.port1.onmessage = e => got.push(e.data.n); \
+         var obj = { n: 1 }; c.port2.postMessage(obj); obj.n = 2; \
+         var q = new MessageChannel(); \
+         q.port2.addEventListener('message', e => got.push('q' + e.data)); \
+         q.port1.postMessage(5); got.push('sync'); 0",
+    );
+    let later = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    r.run_timers(&mut d, later);
+    assert_eq!(
+        ev(&mut r, &mut d, "got.join()"),
+        "sync,1",
+        "cloned; port2 not started"
+    );
+    ev(
+        &mut r,
+        &mut d,
+        "q.port2.start(); c.port1.close(); c.port2.postMessage({ n: 3 }); 0",
+    );
+    r.run_timers(&mut d, later);
+    assert_eq!(ev(&mut r, &mut d, "got.join()"), "sync,1,q5");
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "(c.port1 instanceof EventTarget) + ' ' + typeof MessagePort"
+        ),
+        "true function"
+    );
 }

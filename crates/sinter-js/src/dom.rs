@@ -810,6 +810,103 @@ pub(crate) fn node_proto(ctx: &mut Context) -> JsObject {
             Ok(())
         }),
     );
+    // Plain string and boolean attributes reflected as properties (HTML §2.6.1).
+    macro_rules! reflect {
+        ($($prop:literal => $attr:literal),* $(,)?) => {$(
+            prop(
+                ctx,
+                &p,
+                $prop,
+                |ctx, id| Ok(js_str(&with_doc(ctx, |d| d.attr(id, $attr).unwrap_or("").to_owned()))),
+                Some(|ctx, id, v| {
+                    let s = to_string(v, ctx)?;
+                    with_doc_mut(ctx, |d| d.set_attr(id, $attr, &s));
+                    Ok(())
+                }),
+            );
+        )*};
+    }
+    macro_rules! reflect_bool {
+        ($($prop:literal => $attr:literal),* $(,)?) => {$(
+            prop(
+                ctx,
+                &p,
+                $prop,
+                |ctx, id| Ok(with_doc(ctx, |d| d.attr(id, $attr).is_some()).into()),
+                Some(|ctx, id, v| {
+                    bool_attr_set(ctx, id, $attr, v);
+                    Ok(())
+                }),
+            );
+        )*};
+    }
+    reflect!(
+        "title" => "title",
+        "lang" => "lang",
+        "dir" => "dir",
+        "name" => "name",
+        "rel" => "rel",
+        "as" => "as",
+        "media" => "media",
+        "charset" => "charset",
+        "integrity" => "integrity",
+        "referrerPolicy" => "referrerpolicy",
+        "alt" => "alt",
+        "placeholder" => "placeholder",
+        "target" => "target",
+        "nonce" => "nonce",
+    );
+    reflect_bool!(
+        "async" => "async",
+        "defer" => "defer",
+        "noModule" => "nomodule",
+        "required" => "required",
+        "readOnly" => "readonly",
+        "multiple" => "multiple",
+        "autofocus" => "autofocus",
+    );
+    prop(
+        ctx,
+        &p,
+        "type",
+        |ctx, id| {
+            let t = with_doc(ctx, |d| match (d.local_name(id), d.attr(id, "type")) {
+                (Some("input"), t) => t
+                    .map(str::to_ascii_lowercase)
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| "text".to_owned()),
+                (Some("button"), t) => match t.map(str::to_ascii_lowercase).as_deref() {
+                    Some("reset") => "reset".to_owned(),
+                    Some("button") => "button".to_owned(),
+                    _ => "submit".to_owned(),
+                },
+                (_, t) => t.unwrap_or("").to_owned(),
+            });
+            Ok(js_str(&t))
+        },
+        Some(|ctx, id, v| {
+            let s = to_string(v, ctx)?;
+            with_doc_mut(ctx, |d| d.set_attr(id, "type", &s));
+            Ok(())
+        }),
+    );
+    prop(
+        ctx,
+        &p,
+        "crossOrigin",
+        |ctx, id| {
+            Ok(with_doc(ctx, |d| d.attr(id, "crossorigin").map(js_str)).unwrap_or(JsValue::null()))
+        },
+        Some(|ctx, id, v| {
+            if v.is_null() {
+                with_doc_mut(ctx, |d| d.remove_attr(id, "crossorigin"));
+            } else {
+                let s = to_string(v, ctx)?;
+                with_doc_mut(ctx, |d| d.set_attr(id, "crossorigin", &s));
+            }
+            Ok(())
+        }),
+    );
     prop(
         ctx,
         &p,
@@ -1147,6 +1244,18 @@ pub(crate) fn document_proto(ctx: &mut Context, node_proto: &JsObject) -> JsObje
     prop(
         ctx,
         &p,
+        "currentScript",
+        |ctx, id| {
+            let n = (id == NodeId::ROOT)
+                .then(|| crate::host::host(ctx).borrow().current_script)
+                .flatten();
+            Ok(wrap_opt(ctx, n))
+        },
+        None,
+    );
+    prop(
+        ctx,
+        &p,
         "title",
         |ctx, id| {
             let t = with_doc(ctx, |d| {
@@ -1281,6 +1390,8 @@ pub(crate) fn document_proto(ctx: &mut Context, node_proto: &JsObject) -> JsObje
 }
 
 /// `Node`, `Element`, `HTMLElement`… constructors so `instanceof` checks work.
+/// They share the node and document prototypes, so `instanceof` tells nodes
+/// from other objects but not one element type from another.
 pub(crate) fn install_interface_objects(ctx: &mut Context) {
     let pr = protos(ctx);
     let realm = ctx.realm().clone();
@@ -1299,6 +1410,66 @@ pub(crate) fn install_interface_objects(ctx: &mut Context) {
         "HTMLFormElement",
         "HTMLImageElement",
         "HTMLScriptElement",
+        "HTMLHtmlElement",
+        "HTMLHeadElement",
+        "HTMLBodyElement",
+        "HTMLTitleElement",
+        "HTMLBaseElement",
+        "HTMLLinkElement",
+        "HTMLMetaElement",
+        "HTMLStyleElement",
+        "HTMLSpanElement",
+        "HTMLParagraphElement",
+        "HTMLHeadingElement",
+        "HTMLPreElement",
+        "HTMLQuoteElement",
+        "HTMLBRElement",
+        "HTMLHRElement",
+        "HTMLUListElement",
+        "HTMLOListElement",
+        "HTMLLIElement",
+        "HTMLDListElement",
+        "HTMLTableElement",
+        "HTMLTableSectionElement",
+        "HTMLTableRowElement",
+        "HTMLTableCellElement",
+        "HTMLTableCaptionElement",
+        "HTMLTableColElement",
+        "HTMLSelectElement",
+        "HTMLOptionElement",
+        "HTMLOptGroupElement",
+        "HTMLDataListElement",
+        "HTMLTextAreaElement",
+        "HTMLLabelElement",
+        "HTMLFieldSetElement",
+        "HTMLLegendElement",
+        "HTMLOutputElement",
+        "HTMLProgressElement",
+        "HTMLMeterElement",
+        "HTMLIFrameElement",
+        "HTMLObjectElement",
+        "HTMLEmbedElement",
+        "HTMLMediaElement",
+        "HTMLVideoElement",
+        "HTMLAudioElement",
+        "HTMLSourceElement",
+        "HTMLTrackElement",
+        "HTMLPictureElement",
+        "HTMLCanvasElement",
+        "HTMLMapElement",
+        "HTMLAreaElement",
+        "HTMLTemplateElement",
+        "HTMLSlotElement",
+        "HTMLDialogElement",
+        "HTMLDetailsElement",
+        "HTMLMenuElement",
+        "HTMLDataElement",
+        "HTMLTimeElement",
+        "HTMLModElement",
+        "HTMLUnknownElement",
+        "SVGElement",
+        "SVGGraphicsElement",
+        "SVGSVGElement",
         "Document",
         "HTMLDocument",
     ] {

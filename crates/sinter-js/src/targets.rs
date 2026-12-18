@@ -152,6 +152,9 @@ fn listeners<R>(this: &JsValue, f: impl FnOnce(&mut Vec<Listener>) -> R) -> Opti
     if let Some(mut s) = o.downcast_mut::<AbortSignal>() {
         return Some(f(&mut s.listeners));
     }
+    if let Some(mut p) = o.downcast_mut::<MessagePort>() {
+        return Some(f(&mut p.listeners));
+    }
     None
 }
 
@@ -286,6 +289,219 @@ impl Class for EventTarget {
 
     fn init(class: &mut ClassBuilder<'_>) -> JsResult<()> {
         target_methods(class);
+        Ok(())
+    }
+}
+
+// --- MessageChannel / MessagePort ------------------------------------------------------
+
+/// One end of a `MessageChannel` (HTML §9.4.4). Messages to a port that is not
+/// started yet (no `onmessage`, no `start()`) wait in its queue.
+#[derive(Debug, Trace, Finalize, JsData)]
+pub(crate) struct MessagePort {
+    listeners: Vec<Listener>,
+    other: Option<JsObject>,
+    handler: JsValue,
+    queue: Vec<JsValue>,
+    #[unsafe_ignore_trace]
+    started: bool,
+    #[unsafe_ignore_trace]
+    closed: bool,
+}
+
+impl MessagePort {
+    fn create(ctx: &mut Context) -> JsResult<JsObject> {
+        MessagePort::from_data(
+            MessagePort {
+                listeners: Vec::new(),
+                other: None,
+                handler: JsValue::null(),
+                queue: Vec::new(),
+                started: false,
+                closed: false,
+            },
+            ctx,
+        )
+    }
+
+    fn this(this: &JsValue) -> JsResult<JsObject> {
+        this.as_object()
+            .filter(|o| o.downcast_ref::<MessagePort>().is_some())
+            .ok_or_else(|| type_error("Illegal invocation"))
+    }
+
+    /// Queues a task that fires `message` with `data` at `port`.
+    fn deliver(port: &JsObject, data: JsValue, ctx: &mut Context) {
+        let task = NativeFunction::from_copy_closure_with_captures(
+            |_, _, (port, data): &(JsObject, JsValue), ctx| {
+                if port.downcast_ref::<MessagePort>().is_some_and(|p| p.closed) {
+                    return Ok(JsValue::undefined());
+                }
+                let ev = events::make_event(ctx, "message", false, false, true);
+                ev.set(js_string!("data"), data.clone(), false, ctx)?;
+                ev.set(js_string!("origin"), js_string!(""), false, ctx)?;
+                ev.set(js_string!("lastEventId"), js_string!(""), false, ctx)?;
+                ev.set(js_string!("source"), JsValue::null(), false, ctx)?;
+                let ports = JsArray::new(ctx)?;
+                ev.set(js_string!("ports"), ports, false, ctx)?;
+                dispatch_at(&port.clone().into(), &ev, ctx)?;
+                Ok(JsValue::undefined())
+            },
+            (port.clone(), data),
+        )
+        .to_js_function(ctx.realm());
+        crate::window::queue_task(ctx, task.into());
+    }
+
+    /// Starts `port`: queued messages are delivered.
+    fn start(port: &JsObject, ctx: &mut Context) {
+        let queued = match port.downcast_mut::<MessagePort>() {
+            Some(mut p) if !p.started => {
+                p.started = true;
+                std::mem::take(&mut p.queue)
+            }
+            _ => return,
+        };
+        for data in queued {
+            MessagePort::deliver(port, data, ctx);
+        }
+    }
+}
+
+impl Class for MessagePort {
+    const NAME: &'static str = "MessagePort";
+
+    fn data_constructor(_: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<Self> {
+        Err(type_error("Illegal constructor"))
+    }
+
+    fn init(class: &mut ClassBuilder<'_>) -> JsResult<()> {
+        target_methods(class);
+        class.method(
+            js_string!("postMessage"),
+            1,
+            NativeFunction::from_fn_ptr(|this, args, ctx| {
+                let port = MessagePort::this(this)?;
+                let data = crate::platform::clone_value(&arg(args, 0), ctx)?;
+                let other = port
+                    .downcast_ref::<MessagePort>()
+                    .and_then(|p| if p.closed { None } else { p.other.clone() });
+                let Some(other) = other else {
+                    return Ok(JsValue::undefined());
+                };
+                let started = match other.downcast_mut::<MessagePort>() {
+                    Some(mut o) if !o.closed => {
+                        if !o.started {
+                            o.queue.push(data.clone());
+                        }
+                        o.started
+                    }
+                    _ => return Ok(JsValue::undefined()),
+                };
+                if started {
+                    MessagePort::deliver(&other, data, ctx);
+                }
+                Ok(JsValue::undefined())
+            }),
+        );
+        class.method(
+            js_string!("start"),
+            0,
+            NativeFunction::from_fn_ptr(|this, _, ctx| {
+                MessagePort::start(&MessagePort::this(this)?, ctx);
+                Ok(JsValue::undefined())
+            }),
+        );
+        class.method(
+            js_string!("close"),
+            0,
+            NativeFunction::from_fn_ptr(|this, _, _| {
+                let port = MessagePort::this(this)?;
+                let other = port.downcast_mut::<MessagePort>().and_then(|mut p| {
+                    p.closed = true;
+                    p.queue.clear();
+                    p.other.take()
+                });
+                if let Some(other) = other
+                    && let Some(mut o) = other.downcast_mut::<MessagePort>()
+                {
+                    o.other = None;
+                }
+                Ok(JsValue::undefined())
+            }),
+        );
+        let realm = class.context().realm().clone();
+        let get = NativeFunction::from_fn_ptr(|this, _, _| {
+            let port = MessagePort::this(this)?;
+            Ok(port
+                .downcast_ref::<MessagePort>()
+                .map(|p| p.handler.clone())
+                .unwrap_or_default())
+        })
+        .to_js_function(&realm);
+        // Setting `onmessage` starts the port (HTML §9.4.4).
+        let set = NativeFunction::from_fn_ptr(|this, args, ctx| {
+            let port = MessagePort::this(this)?;
+            let v = arg(args, 0);
+            let handler = if v.is_callable() { v } else { JsValue::null() };
+            if let Some(mut p) = port.downcast_mut::<MessagePort>() {
+                p.handler = handler;
+            }
+            MessagePort::start(&port, ctx);
+            Ok(JsValue::undefined())
+        })
+        .to_js_function(&realm);
+        class.accessor(
+            js_string!("onmessage"),
+            Some(get),
+            Some(set),
+            Attribute::CONFIGURABLE,
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Trace, Finalize, JsData)]
+struct MessageChannel {
+    port1: JsObject,
+    port2: JsObject,
+}
+
+impl MessageChannel {
+    fn port(this: &JsValue, second: bool) -> JsResult<JsValue> {
+        let o = this
+            .as_object()
+            .ok_or_else(|| type_error("Illegal invocation"))?;
+        let c = o
+            .downcast_ref::<MessageChannel>()
+            .ok_or_else(|| type_error("Illegal invocation"))?;
+        Ok(if second { &c.port2 } else { &c.port1 }.clone().into())
+    }
+}
+
+impl Class for MessageChannel {
+    const NAME: &'static str = "MessageChannel";
+
+    fn data_constructor(_: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<Self> {
+        let port1 = MessagePort::create(ctx)?;
+        let port2 = MessagePort::create(ctx)?;
+        if let Some(mut p) = port1.downcast_mut::<MessagePort>() {
+            p.other = Some(port2.clone());
+        }
+        if let Some(mut p) = port2.downcast_mut::<MessagePort>() {
+            p.other = Some(port1.clone());
+        }
+        Ok(MessageChannel { port1, port2 })
+    }
+
+    fn init(class: &mut ClassBuilder<'_>) -> JsResult<()> {
+        let realm = class.context().realm().clone();
+        let p1 = NativeFunction::from_fn_ptr(|this, _, _| MessageChannel::port(this, false))
+            .to_js_function(&realm);
+        let p2 = NativeFunction::from_fn_ptr(|this, _, _| MessageChannel::port(this, true))
+            .to_js_function(&realm);
+        class.accessor(js_string!("port1"), Some(p1), None, Attribute::CONFIGURABLE);
+        class.accessor(js_string!("port2"), Some(p2), None, Attribute::CONFIGURABLE);
         Ok(())
     }
 }
@@ -777,6 +993,8 @@ pub(crate) fn install(ctx: &mut Context) -> JsResult<()> {
     ctx.register_global_class::<EventTarget>()?;
     ctx.register_global_class::<AbortSignal>()?;
     ctx.register_global_class::<AbortController>()?;
+    ctx.register_global_class::<MessagePort>()?;
+    ctx.register_global_class::<MessageChannel>()?;
     // DOMException.prototype → Error.prototype; AbortSignal → EventTarget.
     let error_proto = ctx.intrinsics().constructors().error().prototype();
     if let Some((_, proto)) = class_objects::<DomException>(ctx) {
@@ -786,8 +1004,12 @@ pub(crate) fn install(ctx: &mut Context) -> JsResult<()> {
         class_objects::<EventTarget>(ctx),
         class_objects::<AbortSignal>(ctx),
     ) {
-        signal.set_prototype(Some(target));
-        signal_proto.set_prototype(Some(target_proto));
+        signal.set_prototype(Some(target.clone()));
+        signal_proto.set_prototype(Some(target_proto.clone()));
+        if let Some((port, port_proto)) = class_objects::<MessagePort>(ctx) {
+            port.set_prototype(Some(target));
+            port_proto.set_prototype(Some(target_proto));
+        }
     }
     install_event_classes(ctx)?;
     Ok(())

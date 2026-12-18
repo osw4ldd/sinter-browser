@@ -90,6 +90,12 @@ pub struct Document {
     state: ElementState,
     /// Changes recorded for `MutationObserver` while recording is on.
     mutations: Option<Vec<Mutation>>,
+    /// `<script>` elements that are "already started" (HTML §4.12.1.1): every
+    /// parser-created script, and every script handed out by
+    /// [`Document::take_inserted_scripts`].
+    started_scripts: std::collections::HashSet<NodeId>,
+    /// Scripts that became connected through tree insertion and are not started.
+    inserted_scripts: Vec<NodeId>,
 }
 
 /// One recorded tree change (DOM §4.3.2 mutation records, before observer matching).
@@ -202,6 +208,10 @@ impl Document {
             RcNodeData::ProcessingInstruction { .. } => return,
         };
         let id = self.push(kind);
+        if self.local_name(id) == Some("script") {
+            // Parser-created scripts never run on later insertion.
+            self.started_scripts.insert(id);
+        }
         if let Some(p) = parent {
             self.nodes[id.index()].parent = Some(p);
             self.nodes[p.index()].children.push(id);
@@ -504,8 +514,39 @@ impl Document {
         let prev = at.checked_sub(1).map(|i| siblings[i]);
         self.nodes[child.index()].parent = Some(parent);
         self.record_children(parent, vec![child], Vec::new(), prev, reference);
+        self.note_inserted_scripts(child);
         self.touch();
         Ok(())
+    }
+
+    /// Queues the not-yet-started scripts in the subtree of `node` if it is now
+    /// connected (HTML "prepare the script element" on insertion). Inline
+    /// scripts without text stay unstarted.
+    fn note_inserted_scripts(&mut self, node: NodeId) {
+        if !self.is_connected(node) {
+            return;
+        }
+        let mut stack = vec![node];
+        let mut found = Vec::new();
+        while let Some(id) = stack.pop() {
+            if self.local_name(id) == Some("script")
+                && !self.started_scripts.contains(&id)
+                && (self.attr(id, "src").is_some() || !self.text_content(id).is_empty())
+            {
+                found.push(id);
+            }
+            stack.extend(self.node(id).children.iter().rev());
+        }
+        for id in found {
+            self.started_scripts.insert(id);
+            self.inserted_scripts.push(id);
+        }
+    }
+
+    /// Scripts that became connected by insertion since the last call, in
+    /// tree order per insertion; each is returned once.
+    pub fn take_inserted_scripts(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.inserted_scripts)
     }
 
     /// Appends `child` as the last child of `parent`.

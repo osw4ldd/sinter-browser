@@ -635,7 +635,7 @@ mod tests {
                  history.back()"
                     .into(),
             )],
-            modules: Vec::new(),
+            ..Default::default()
         };
         let fx = b
             .tab_mut()

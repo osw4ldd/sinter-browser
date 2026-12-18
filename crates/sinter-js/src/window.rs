@@ -118,6 +118,11 @@ fn add_timer(ctx: &mut Context, args: &[JsValue], repeat: bool, min_ms: f64) -> 
     Ok(id.into())
 }
 
+/// Queues `callback` as a task (a zero-delay timer), as `postMessage` does.
+pub(crate) fn queue_task(ctx: &mut Context, callback: JsValue) {
+    let _ = add_timer(ctx, &[callback, 0.into()], false, 0.0);
+}
+
 fn install_timers(ctx: &mut Context) {
     global_fn(ctx, "setTimeout", 1, |_, args, ctx| {
         add_timer(ctx, args, false, 0.0)

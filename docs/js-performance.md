@@ -105,5 +105,23 @@ and the screenshot.
    upstream boa work; otherwise invest in boa.
 5. A JIT stays out of scope until the interpreter gap to `node --jitless` is closed.
 
+## 7. After the first fixes (same day)
+
+Added `document.currentScript`, execution of scripts inserted by scripts, `MessageChannel`,
+reflected attribute properties and more interface objects. Same sites, one run each:
+
+| Site | Errors before | Errors after | Inserted scripts run | Remaining errors |
+|---|---:|---:|---:|---|
+| BBC News | 15 | 2 | 8 | CSS-in-JS: "Couldn't find a style target"; one `not a callable function` |
+| The Verge | 13 | 2 | 4 | two `not a callable function` |
+| react.dev | 1 | 0 | 8 | – |
+| YouTube | 5 | 5 | 0 | `MessageChannel` gone; `not a callable function` ×4, null-to-object ×1 |
+| docs.rs | 2 | 0 | 0 | still exits with 0x80070057 before the screenshot |
+| GitHub | 5 | 5 | 0 | import maps |
+
+The Turbopack chunk-loader error is gone. BBC now loads its chunks but still renders without
+its styles: the next step is the style insertion its CSS-in-JS library expects. Inserted
+module scripts and import maps are still missing.
+
 Raw data from this run (benchmark sources, per-run JSON and screenshots) stays outside the
 repository.

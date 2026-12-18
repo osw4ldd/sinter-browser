@@ -235,6 +235,7 @@ fn send(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue
             } else {
                 Credentials::SameOrigin
             },
+            script: false,
         });
         h.pending_fetches.insert(id, Pending::Xhr(xhr.clone()));
         id

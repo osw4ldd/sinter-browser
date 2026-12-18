@@ -234,7 +234,11 @@ async fn collect_scripts(page: &Page, location: &str) -> PageScripts {
             });
         }
     }
-    let scripts: Vec<PageScript> = out.into_iter().flatten().collect();
+    let (scripts, nodes): (Vec<PageScript>, Vec<Option<sinter_render::NodeId>>) = out
+        .into_iter()
+        .zip(refs.iter().map(|r| Some(r.node)))
+        .filter_map(|(s, n)| s.map(|s| (s, n)))
+        .unzip();
 
     // The module graph, breadth first. Entry modules count as fetched.
     let mut modules: Vec<(String, String)> = Vec::new();
@@ -275,7 +279,11 @@ async fn collect_scripts(page: &Page, location: &str) -> PageScripts {
             }
         }
     }
-    PageScripts { scripts, modules }
+    PageScripts {
+        scripts,
+        modules,
+        nodes,
+    }
 }
 
 /// Maximum image bytes accepted from the network (before decoding).
@@ -611,7 +619,12 @@ where
                 url: String::new(),
                 status: 0,
                 headers: Vec::new(),
-                body: String::new(),
+                // A classic script runs an opaque response; nothing exposes the body.
+                body: if req.script {
+                    resp.text()
+                } else {
+                    String::new()
+                },
                 kind: ResponseType::Opaque,
             }
         } else {
@@ -760,6 +773,7 @@ mod tests {
             origin: "https://example.com".into(),
             mode: FetchMode::Cors,
             credentials: Credentials::SameOrigin,
+            script: false,
         };
         let out = script_request(&req).expect("allowed");
         assert_eq!(out.method, "POST");
@@ -823,6 +837,7 @@ mod tests {
             origin: "https://app.test".into(),
             mode: FetchMode::Cors,
             credentials: Credentials::SameOrigin,
+            script: false,
         }
     }
 

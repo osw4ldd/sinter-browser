@@ -72,6 +72,8 @@ pub(crate) struct Host {
     pub session_storage: Vec<(String, String)>,
     pub fetches: Vec<FetchRequest>,
     pub pending_fetches: HashMap<u32, Pending>,
+    /// The `<script>` element whose code is running (`document.currentScript`).
+    pub current_script: Option<NodeId>,
     pub next_fetch: u32,
     pub console: Vec<String>,
     /// Border boxes from the embedder's last layout, in document px.
@@ -100,6 +102,8 @@ pub(crate) enum Pending {
     Promise(JsFunction, JsFunction),
     /// An `XMLHttpRequest` object.
     Xhr(JsObject),
+    /// An inserted external `<script>` element and its URL.
+    Script(NodeId, String),
 }
 
 impl std::fmt::Debug for Host {
@@ -139,14 +143,17 @@ pub(crate) fn with_doc<R>(ctx: &Context, f: impl FnOnce(&Document) -> R) -> R {
 
 /// Runs `f` on the document, then hands any recorded mutations to `MutationObserver`s.
 pub(crate) fn with_doc_mut<R>(ctx: &mut Context, f: impl FnOnce(&mut Document) -> R) -> R {
-    let (r, mutations) = {
+    let (r, mutations, scripts) = {
         let h = host(ctx);
         let mut h = h.borrow_mut();
         let r = f(&mut h.doc);
-        (r, h.doc.take_mutations())
+        (r, h.doc.take_mutations(), h.doc.take_inserted_scripts())
     };
     if !mutations.is_empty() {
         crate::platform::queue_mutations(ctx, mutations);
+    }
+    if !scripts.is_empty() {
+        crate::script_element::prepare_inserted(ctx, scripts);
     }
     r
 }

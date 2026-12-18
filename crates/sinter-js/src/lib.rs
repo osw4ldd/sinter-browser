@@ -22,6 +22,7 @@ mod media;
 pub mod modules;
 mod platform;
 mod profile;
+mod script_element;
 mod targets;
 mod url_api;
 mod webapi;
@@ -97,6 +98,9 @@ pub struct FetchRequest {
     pub origin: String,
     pub mode: FetchMode,
     pub credentials: Credentials,
+    /// Loads a classic `<script>`: an opaque (no-cors) response keeps its body,
+    /// which the realm runs without exposing it to scripts.
+    pub script: bool,
 }
 
 /// Result of a [`FetchRequest`].
@@ -146,6 +150,9 @@ pub struct PageScripts {
     pub scripts: Vec<PageScript>,
     /// Imported module sources by absolute URL.
     pub modules: Vec<(String, String)>,
+    /// The `<script>` element of each entry of `scripts`, when known
+    /// (`document.currentScript`).
+    pub nodes: Vec<Option<NodeId>>,
 }
 
 pub struct Realm {
@@ -197,6 +204,7 @@ impl Realm {
             session_storage: Vec::new(),
             fetches: Vec::new(),
             pending_fetches: HashMap::new(),
+            current_script: None,
             next_fetch: 0,
             console: Vec::new(),
             boxes: Arc::default(),
@@ -255,7 +263,16 @@ impl Realm {
         for (i, s) in page.scripts.iter().enumerate() {
             match s {
                 PageScript::Classic(src) => {
-                    self.run_classic(doc, src, "classic", &format!("script #{}", i + 1));
+                    let node = page.nodes.get(i).copied().flatten();
+                    let label = format!("script #{}", i + 1);
+                    self.enter_as(doc, Some(("classic", &label)), |ctx| match node {
+                        Some(node) => script_element::run(ctx, node, src),
+                        None => {
+                            if let Err(e) = ctx.eval(Source::from_bytes(src.as_bytes())) {
+                                report(ctx, &e);
+                            }
+                        }
+                    });
                 }
                 PageScript::Module { url, source } => self.run_module(doc, url.as_deref(), source),
             }
@@ -492,6 +509,17 @@ impl Realm {
         let Some(pending) = self.host.borrow_mut().pending_fetches.remove(&id) else {
             return;
         };
+        if let host::Pending::Script(node, url) = pending {
+            let label = format!("script {url}");
+            self.enter_as(doc, Some(("classic", &label)), |ctx| match result {
+                Ok(r) if r.status == 0 || (200..300).contains(&r.status) => {
+                    script_element::run(ctx, node, &r.body);
+                    script_element::fire(ctx, node, "load");
+                }
+                _ => script_element::fire(ctx, node, "error"),
+            });
+            return;
+        }
         let label = format!("fetch #{id}");
         self.enter_as(doc, Some(("fetch", &label)), |ctx| {
             let outcome = match (pending, result) {
@@ -506,6 +534,8 @@ impl Realm {
                         .into_opaque(ctx)
                         .and_then(|e| reject.call(&JsValue::undefined(), &[e], ctx))
                 }
+                // Settled above.
+                (host::Pending::Script(..), _) => Ok(JsValue::undefined()),
             };
             if let Err(e) = outcome {
                 report(ctx, &e);
