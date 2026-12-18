@@ -123,5 +123,30 @@ The Turbopack chunk-loader error is gone. BBC now loads its chunks but still ren
 its styles: the next step is the style insertion its CSS-in-JS library expects. Inserted
 module scripts and import maps are still missing.
 
+## 8. BBC styles
+
+BBC News stayed unstyled after the fixes above, with or without scripts. Three causes, in order
+of impact:
+
+1. **CSS lowercased class selectors.** Every identifier in a selector was lowercased, so
+   `.gUOgcu` looked for `guogcu`. All generated class names with capitals
+   (styled-components, CSS Modules, emotion) failed on every site. Fixed; quirks-mode pages
+   keep case-insensitive class and id matching, as browsers do.
+2. **Shared interface prototypes.** webpack's style-loader asks `target instanceof
+   HTMLIFrameElement`; with one shared prototype `<head>` answered yes and the loader gave up
+   ("Couldn't find a style target"). `instanceof` now checks the node.
+3. **`performance.getEntriesByType`** was missing (BBC's bootstrap measures its load).
+
+After these, BBC renders with its layout: horizontal navigation, the story grid and its
+fonts. Still open: story images show as grey boxes, the logo is missing, `Intl` is not
+available (boa is built without ICU), and Piano's `tinypass.min.js` fails with
+`not a callable function`.
+
+Running inserted scripts also exposed a regression on react.dev: its Next.js chunks now
+loaded, hydration called `Node.isEqualNode`, which was missing, and Next.js replaced the page
+with its (empty) error page. With `isEqualNode`, `compareDocumentPosition`, `isSameNode` and
+`getRootNode`, react.dev hydrates with no errors. The Verge no longer panics: a
+connection-pool index underflowed in `sinter-net` when a host had no idle connection.
+
 Raw data from this run (benchmark sources, per-run JSON and screenshots) stays outside the
 repository.

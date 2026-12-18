@@ -74,6 +74,8 @@ pub(crate) struct Host {
     pub pending_fetches: HashMap<u32, Pending>,
     /// The `<script>` element whose code is running (`document.currentScript`).
     pub current_script: Option<NodeId>,
+    /// User Timing marks and measures.
+    pub perf_entries: Vec<crate::perf::Entry>,
     pub next_fetch: u32,
     pub console: Vec<String>,
     /// Border boxes from the embedder's last layout, in document px.

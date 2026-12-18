@@ -20,6 +20,7 @@ mod history;
 mod host;
 mod media;
 pub mod modules;
+mod perf;
 mod platform;
 mod profile;
 mod script_element;
@@ -205,6 +206,7 @@ impl Realm {
             fetches: Vec::new(),
             pending_fetches: HashMap::new(),
             current_script: None,
+            perf_entries: Vec::new(),
             next_fetch: 0,
             console: Vec::new(),
             boxes: Arc::default(),
@@ -266,7 +268,7 @@ impl Realm {
                     let node = page.nodes.get(i).copied().flatten();
                     let label = format!("script #{}", i + 1);
                     self.enter_as(doc, Some(("classic", &label)), |ctx| match node {
-                        Some(node) => script_element::run(ctx, node, src),
+                        Some(node) => script_element::run(ctx, node, src, None),
                         None => {
                             if let Err(e) = ctx.eval(Source::from_bytes(src.as_bytes())) {
                                 report(ctx, &e);
@@ -513,7 +515,7 @@ impl Realm {
             let label = format!("script {url}");
             self.enter_as(doc, Some(("classic", &label)), |ctx| match result {
                 Ok(r) if r.status == 0 || (200..300).contains(&r.status) => {
-                    script_element::run(ctx, node, &r.body);
+                    script_element::run(ctx, node, &r.body, Some(&url));
                     script_element::fire(ctx, node, "load");
                 }
                 _ => script_element::fire(ctx, node, "error"),

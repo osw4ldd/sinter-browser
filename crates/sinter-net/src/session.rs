@@ -566,7 +566,7 @@ impl Session {
         let found = list
             .iter()
             .position(|p| p.sender.is_h2())
-            .or_else(|| (!list.is_empty()).then_some(list.len() - 1));
+            .or_else(|| list.len().checked_sub(1));
         let out = found.map(|i| {
             if let Some(shared) = list[i].sender.share() {
                 (shared, list[i].diag.clone())

@@ -50,7 +50,7 @@ fn prepare(ctx: &mut Context, id: NodeId) {
         return;
     }
     let Some(src) = src else {
-        run(ctx, id, &text);
+        run(ctx, id, &text, None);
         return;
     };
     let h = host(ctx);
@@ -77,10 +77,15 @@ fn prepare(ctx: &mut Context, id: NodeId) {
     h.pending_fetches.insert(fetch, Pending::Script(id, url));
 }
 
-/// Runs classic script `source` for element `id`, with `document.currentScript` set.
-pub(crate) fn run(ctx: &mut Context, id: NodeId, source: &str) {
+/// Runs classic script `source` for element `id`, with `document.currentScript`
+/// set; `url` names it in error stacks.
+pub(crate) fn run(ctx: &mut Context, id: NodeId, source: &str, url: Option<&str>) {
     let prev = host(ctx).borrow_mut().current_script.replace(id);
-    if let Err(e) = ctx.eval(Source::from_bytes(source.as_bytes())) {
+    let mut src = Source::from_bytes(source.as_bytes());
+    if let Some(url) = url {
+        src = src.with_path(std::path::Path::new(url));
+    }
+    if let Err(e) = ctx.eval(src) {
         report(ctx, &e);
     }
     host(ctx).borrow_mut().current_script = prev;

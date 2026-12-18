@@ -1088,6 +1088,29 @@ pub(crate) fn node_proto(ctx: &mut Context) -> JsObject {
         };
         Ok(with_doc(ctx, |d| d.is_inclusive_descendant(other, id)).into())
     });
+    method(ctx, &p, "isSameNode", 1, |ctx, id, args| {
+        Ok((opt_arg_node(ctx, args, 0) == Some(id)).into())
+    });
+    method(ctx, &p, "isEqualNode", 1, |ctx, id, args| {
+        let Some(other) = opt_arg_node(ctx, args, 0) else {
+            return Ok(false.into());
+        };
+        Ok(with_doc(ctx, |d| nodes_equal(d, id, other)).into())
+    });
+    method(ctx, &p, "compareDocumentPosition", 1, |ctx, id, args| {
+        let other = opt_arg_node(ctx, args, 0)
+            .ok_or_else(|| type_error("compareDocumentPosition: parameter 1 is not a Node"))?;
+        Ok(with_doc(ctx, |d| document_position(d, id, other)).into())
+    });
+    method(ctx, &p, "getRootNode", 0, |ctx, id, _| {
+        let mut root = id;
+        with_doc(ctx, |d| {
+            while let Some(p) = d.node(root).parent {
+                root = p;
+            }
+        });
+        Ok(wrap(ctx, root))
+    });
     method(ctx, &p, "hasChildNodes", 0, |ctx, id, _| {
         Ok(with_doc(ctx, |d| !d.node(id).children.is_empty()).into())
     });
@@ -1309,7 +1332,16 @@ pub(crate) fn document_proto(ctx: &mut Context, node_proto: &JsObject) -> JsObje
     );
     prop(ctx, &p, "referrer", |_, _| Ok(js_str("")), None);
     prop(ctx, &p, "characterSet", |_, _| Ok(js_str("UTF-8")), None);
-    prop(ctx, &p, "compatMode", |_, _| Ok(js_str("CSS1Compat")), None);
+    prop(
+        ctx,
+        &p,
+        "compatMode",
+        |ctx, _| {
+            let quirks = with_doc(ctx, |d| d.is_quirks());
+            Ok(js_str(if quirks { "BackCompat" } else { "CSS1Compat" }))
+        },
+        None,
+    );
     prop(
         ctx,
         &p,
@@ -1389,6 +1421,226 @@ pub(crate) fn document_proto(ctx: &mut Context, node_proto: &JsObject) -> JsObje
     p
 }
 
+/// `Node.isEqualNode` (DOM §4.4): same kind, name, attributes (in any order),
+/// data and equal children.
+fn nodes_equal(d: &Document, a: NodeId, b: NodeId) -> bool {
+    use sinter_dom::NodeKind;
+    let (na, nb) = (d.node(a), d.node(b));
+    let same = match (&na.kind, &nb.kind) {
+        (NodeKind::Document, NodeKind::Document) => true,
+        (NodeKind::Doctype { name: x }, NodeKind::Doctype { name: y }) => x == y,
+        (NodeKind::Text(x), NodeKind::Text(y)) | (NodeKind::Comment(x), NodeKind::Comment(y)) => {
+            x == y
+        }
+        (
+            NodeKind::Element {
+                local_name: x,
+                attrs: xa,
+            },
+            NodeKind::Element {
+                local_name: y,
+                attrs: ya,
+            },
+        ) => {
+            x == y
+                && xa.len() == ya.len()
+                && xa.iter().all(|at| {
+                    ya.iter()
+                        .any(|bt| bt.name == at.name && bt.value == at.value)
+                })
+        }
+        _ => false,
+    };
+    same && na.children.len() == nb.children.len()
+        && na
+            .children
+            .iter()
+            .zip(&nb.children)
+            .all(|(&x, &y)| nodes_equal(d, x, y))
+}
+
+/// `Node.compareDocumentPosition(other)` bits (DOM §4.4) for `this` = `id`.
+fn document_position(d: &Document, id: NodeId, other: NodeId) -> u16 {
+    const DISCONNECTED: u16 = 1;
+    const PRECEDING: u16 = 2;
+    const FOLLOWING: u16 = 4;
+    const CONTAINS: u16 = 8;
+    const CONTAINED_BY: u16 = 16;
+    const IMPLEMENTATION_SPECIFIC: u16 = 32;
+    if id == other {
+        return 0;
+    }
+    let chain = |mut n: NodeId| {
+        let mut v = vec![n];
+        while let Some(p) = d.node(n).parent {
+            v.push(p);
+            n = p;
+        }
+        v.reverse();
+        v
+    };
+    let (mine, theirs) = (chain(id), chain(other));
+    if mine[0] != theirs[0] {
+        let order = if other.raw() < id.raw() {
+            PRECEDING
+        } else {
+            FOLLOWING
+        };
+        return DISCONNECTED | IMPLEMENTATION_SPECIFIC | order;
+    }
+    if mine.contains(&other) {
+        return CONTAINS | PRECEDING;
+    }
+    if theirs.contains(&id) {
+        return CONTAINED_BY | FOLLOWING;
+    }
+    // First differing ancestors share a parent: their sibling order decides.
+    let i = mine.iter().zip(&theirs).take_while(|(a, b)| a == b).count();
+    let parent = mine[i - 1];
+    let siblings = &d.node(parent).children;
+    let pos = |n: NodeId| siblings.iter().position(|&s| s == n);
+    if pos(theirs[i]) < pos(mine[i]) {
+        PRECEDING
+    } else {
+        FOLLOWING
+    }
+}
+
+/// `v instanceof <interface>` (via `Symbol.hasInstance`). The interfaces share
+/// the node and document prototypes, so the node itself decides: `<head>` is no
+/// `HTMLIFrameElement`. Subclasses (custom elements) keep the ordinary check.
+fn interface_has_instance(
+    name: &str,
+    this: &JsValue,
+    v: &JsValue,
+    ctx: &mut Context,
+) -> JsResult<bool> {
+    if !JsValue::ordinary_has_instance(this, v, ctx)? {
+        return Ok(false);
+    }
+    let pr = protos(ctx);
+    let own = match this.as_object() {
+        Some(o) => o.get(JsString::from("prototype"), ctx)?,
+        None => return Ok(false),
+    };
+    let builtin = own
+        .as_object()
+        .is_some_and(|p| p == pr.node || p == pr.document);
+    if !builtin {
+        return Ok(true);
+    }
+    let Some(id) = crate::host::node_of(ctx, v) else {
+        return Ok(false);
+    };
+    Ok(with_doc(ctx, |d| node_is(d, id, name)))
+}
+
+/// Whether node `id` implements interface `name`.
+fn node_is(d: &Document, id: NodeId, name: &str) -> bool {
+    use sinter_dom::NodeKind;
+    let kind = &d.node(id).kind;
+    let tag = d.local_name(id).unwrap_or("");
+    let fragment = tag == FRAGMENT;
+    let element = matches!(kind, NodeKind::Element { .. }) && !fragment;
+    // SVG elements: `<svg>` and its descendants outside `<foreignObject>`.
+    let svg = element && {
+        let mut at = Some(id);
+        let mut found = false;
+        while let Some(n) = at {
+            match d.local_name(n) {
+                Some("svg") => {
+                    found = true;
+                    break;
+                }
+                Some("foreignobject") => break,
+                _ => {}
+            }
+            at = d.node(n).parent;
+        }
+        found
+    };
+    let html = element && !svg;
+    let tags: &[&str] = match name {
+        "Node" => return true,
+        "Element" => return element,
+        "HTMLElement" => return html,
+        "SVGElement" | "SVGGraphicsElement" => return svg,
+        "SVGSVGElement" => return svg && tag == "svg",
+        "Text" => return matches!(kind, NodeKind::Text(_)),
+        "Comment" => return matches!(kind, NodeKind::Comment(_)),
+        "DocumentType" => return matches!(kind, NodeKind::Doctype { .. }),
+        "CharacterData" => return matches!(kind, NodeKind::Text(_) | NodeKind::Comment(_)),
+        "DocumentFragment" => return fragment,
+        "Document" | "HTMLDocument" => return matches!(kind, NodeKind::Document),
+        "HTMLUnknownElement" => return false,
+        "HTMLDivElement" => &["div"],
+        "HTMLAnchorElement" => &["a"],
+        "HTMLInputElement" => &["input"],
+        "HTMLButtonElement" => &["button"],
+        "HTMLFormElement" => &["form"],
+        "HTMLImageElement" => &["img"],
+        "HTMLScriptElement" => &["script"],
+        "HTMLHtmlElement" => &["html"],
+        "HTMLHeadElement" => &["head"],
+        "HTMLBodyElement" => &["body"],
+        "HTMLTitleElement" => &["title"],
+        "HTMLBaseElement" => &["base"],
+        "HTMLLinkElement" => &["link"],
+        "HTMLMetaElement" => &["meta"],
+        "HTMLStyleElement" => &["style"],
+        "HTMLSpanElement" => &["span"],
+        "HTMLParagraphElement" => &["p"],
+        "HTMLHeadingElement" => &["h1", "h2", "h3", "h4", "h5", "h6"],
+        "HTMLPreElement" => &["pre", "listing", "xmp"],
+        "HTMLQuoteElement" => &["q", "blockquote"],
+        "HTMLBRElement" => &["br"],
+        "HTMLHRElement" => &["hr"],
+        "HTMLUListElement" => &["ul"],
+        "HTMLOListElement" => &["ol"],
+        "HTMLLIElement" => &["li"],
+        "HTMLDListElement" => &["dl"],
+        "HTMLTableElement" => &["table"],
+        "HTMLTableSectionElement" => &["thead", "tbody", "tfoot"],
+        "HTMLTableRowElement" => &["tr"],
+        "HTMLTableCellElement" => &["td", "th"],
+        "HTMLTableCaptionElement" => &["caption"],
+        "HTMLTableColElement" => &["col", "colgroup"],
+        "HTMLSelectElement" => &["select"],
+        "HTMLOptionElement" => &["option"],
+        "HTMLOptGroupElement" => &["optgroup"],
+        "HTMLDataListElement" => &["datalist"],
+        "HTMLTextAreaElement" => &["textarea"],
+        "HTMLLabelElement" => &["label"],
+        "HTMLFieldSetElement" => &["fieldset"],
+        "HTMLLegendElement" => &["legend"],
+        "HTMLOutputElement" => &["output"],
+        "HTMLProgressElement" => &["progress"],
+        "HTMLMeterElement" => &["meter"],
+        "HTMLIFrameElement" => &["iframe"],
+        "HTMLObjectElement" => &["object"],
+        "HTMLEmbedElement" => &["embed"],
+        "HTMLMediaElement" => &["video", "audio"],
+        "HTMLVideoElement" => &["video"],
+        "HTMLAudioElement" => &["audio"],
+        "HTMLSourceElement" => &["source"],
+        "HTMLTrackElement" => &["track"],
+        "HTMLPictureElement" => &["picture"],
+        "HTMLCanvasElement" => &["canvas"],
+        "HTMLMapElement" => &["map"],
+        "HTMLAreaElement" => &["area"],
+        "HTMLTemplateElement" => &["template"],
+        "HTMLSlotElement" => &["slot"],
+        "HTMLDialogElement" => &["dialog"],
+        "HTMLDetailsElement" => &["details"],
+        "HTMLMenuElement" => &["menu"],
+        "HTMLDataElement" => &["data"],
+        "HTMLTimeElement" => &["time"],
+        "HTMLModElement" => &["ins", "del"],
+        _ => return element,
+    };
+    html && tags.contains(&tag)
+}
+
 /// `Node`, `Element`, `HTMLElement`… constructors so `instanceof` checks work.
 /// They share the node and document prototypes, so `instanceof` tells nodes
 /// from other objects but not one element type from another.
@@ -1401,6 +1653,7 @@ pub(crate) fn install_interface_objects(ctx: &mut Context) {
         "HTMLElement",
         "Text",
         "Comment",
+        "DocumentType",
         "CharacterData",
         "DocumentFragment",
         "HTMLDivElement",
@@ -1486,6 +1739,19 @@ pub(crate) fn install_interface_objects(ctx: &mut Context) {
             pr.node.clone()
         };
         let _ = f.set(JsString::from("prototype"), proto, false, ctx);
+        let has_instance = NativeFunction::from_copy_closure(move |this, args, ctx| {
+            interface_has_instance(name, this, args.get_or_undefined(0), ctx).map(JsValue::from)
+        })
+        .to_js_function(&realm);
+        let _ = f.define_property_or_throw(
+            boa_engine::JsSymbol::has_instance(),
+            boa_engine::property::PropertyDescriptor::builder()
+                .value(has_instance)
+                .writable(false)
+                .enumerable(false)
+                .configurable(true),
+            ctx,
+        );
         let _ = ctx.register_global_property(
             JsString::from(name),
             f,

@@ -96,6 +96,8 @@ pub struct Document {
     started_scripts: std::collections::HashSet<NodeId>,
     /// Scripts that became connected through tree insertion and are not started.
     inserted_scripts: Vec<NodeId>,
+    /// The parser put the page in quirks mode (no or a legacy doctype).
+    quirks: bool,
 }
 
 /// One recorded tree change (DOM §4.3.2 mutation records, before observer matching).
@@ -149,9 +151,18 @@ impl Document {
     /// Parses an HTML string using the HTML5 parsing algorithm.
     pub fn parse_html(source: &str) -> Self {
         let rc = html5ever::parse_document(RcDom::default(), Default::default()).one(source);
-        let mut doc = Document::default();
+        let mut doc = Document {
+            quirks: rc.quirks_mode.get() == html5ever::tree_builder::QuirksMode::Quirks,
+            ..Document::default()
+        };
         doc.import(&rc.document, None);
         doc
+    }
+
+    /// Whether the page is in quirks mode: class and id selectors then match
+    /// ASCII case-insensitively (Selectors §6.6, HTML quirks).
+    pub fn is_quirks(&self) -> bool {
+        self.quirks
     }
 
     /// Parses `source` as a separate HTML document whose nodes live in this arena,

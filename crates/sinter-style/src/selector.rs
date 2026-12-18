@@ -243,8 +243,16 @@ fn matches_compound(doc: &Document, el: NodeId, c: &Compound) -> bool {
     {
         return false;
     }
+    let quirks = doc.is_quirks();
+    let same = |a: &str, b: &str| {
+        if quirks {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
     if let Some(id) = &c.id
-        && doc.attr(el, "id") != Some(id.as_str())
+        && !doc.attr(el, "id").is_some_and(|v| same(v, id))
     {
         return false;
     }
@@ -255,7 +263,7 @@ fn matches_compound(doc: &Document, el: NodeId, c: &Compound) -> bool {
         if !c
             .classes
             .iter()
-            .all(|cl| class_attr.split_ascii_whitespace().any(|x| x == cl))
+            .all(|cl| class_attr.split_ascii_whitespace().any(|x| same(x, cl)))
         {
             return false;
         }
@@ -510,5 +518,34 @@ mod tests {
         assert_eq!(sel("a:first-child[x]").specificity(), (2 << 10) | 1);
         assert_eq!(sel(":where(#a) b").specificity(), 1);
         assert_eq!(sel(":is(#a, b) c").specificity(), (1 << 20) | 1);
+    }
+
+    #[test]
+    fn class_names_keep_their_case() {
+        let doc = Document::parse_html(
+            r#"<!doctype html><nav class="gUOgcu"><a href="/" class=Main>x</a></nav><p class=guogcu>y</p>"#,
+        );
+        let nav = doc.find_element("nav").unwrap();
+        let a = doc.find_element("a").unwrap();
+        let p = doc.find_element("p").unwrap();
+        assert!(sel(".gUOgcu").matches(&doc, nav));
+        assert!(
+            !sel(".gUOgcu").matches(&doc, p),
+            "class names are case-sensitive"
+        );
+        assert!(sel("NAV.gUOgcu > A.Main:LINK").matches(&doc, a));
+        assert!(sel(":NOT(.guogcu)").matches(&doc, nav));
+        assert!(!sel(".main").matches(&doc, a));
+    }
+
+    #[test]
+    fn quirks_mode_classes_ignore_case() {
+        let doc = Document::parse_html(r#"<p class=Foo id=Bar>x</p>"#);
+        assert!(doc.is_quirks());
+        let p = doc.find_element("p").unwrap();
+        assert!(sel(".foo#bar").matches(&doc, p));
+        let doc = Document::parse_html(r#"<!doctype html><p class=Foo>x</p>"#);
+        let p = doc.find_element("p").unwrap();
+        assert!(!doc.is_quirks() && !sel(".foo").matches(&doc, p));
     }
 }

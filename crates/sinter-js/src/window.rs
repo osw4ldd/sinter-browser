@@ -35,14 +35,71 @@ fn format_args(args: &[JsValue], ctx: &mut Context) -> String {
     args.iter()
         .map(|a| match a.as_string() {
             Some(s) => s.to_std_string_escaped(),
+            // Errors print as `Name: message` and their stack, as consoles do.
+            None if a
+                .as_object()
+                .is_some_and(|o| o.is::<boa_engine::builtins::error::Error>()) =>
+            {
+                let o = a.as_object().expect("checked");
+                let text = |k: &str, ctx: &mut Context| {
+                    o.get(JsString::from(k), ctx)
+                        .ok()
+                        .filter(|v| !v.is_undefined())
+                        .and_then(|v| v.to_string(ctx).ok())
+                        .map(|s| s.to_std_string_escaped())
+                        .unwrap_or_default()
+                };
+                let head = format!("{}: {}", text("name", ctx), text("message", ctx));
+                match text("stack", ctx) {
+                    s if s.is_empty() => head,
+                    s if s.starts_with(&head) => s,
+                    s => format!("{head}\n{s}"),
+                }
+            }
             None if a.is_object() && a.as_callable().is_none() => {
-                // Plain objects: JSON when possible, like browser consoles' collapsed view.
-                json_stringify(a, ctx).unwrap_or_else(|| a.display().to_string())
+                // Plain objects: JSON when possible, like browser consoles' collapsed view;
+                // objects without enumerable data show their class and property names.
+                match json_stringify(a, ctx) {
+                    Some(j) if j == "{}" => describe(a, ctx),
+                    Some(j) => j,
+                    None => a.display().to_string(),
+                }
             }
             None => a.display().to_string(),
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// `Class {a, b}` for an object whose JSON is empty (events, class instances).
+fn describe(v: &JsValue, ctx: &mut Context) -> String {
+    let Some(o) = v.as_object() else {
+        return v.display().to_string();
+    };
+    let class = o
+        .get(JsString::from("constructor"), ctx)
+        .ok()
+        .and_then(|c| c.as_object())
+        .and_then(|c| c.get(JsString::from("name"), ctx).ok())
+        .and_then(|n| n.as_string().map(|s| s.to_std_string_escaped()))
+        .unwrap_or_else(|| "Object".to_owned());
+    let keys = o
+        .own_property_keys(ctx)
+        .map(|ks| {
+            ks.iter()
+                .map(|k| k.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    let msg = o
+        .get(JsString::from("message"), ctx)
+        .ok()
+        .and_then(|m| m.as_string().map(|s| s.to_std_string_escaped()));
+    match msg {
+        Some(m) => format!("{class} {{{keys}}}: {m}"),
+        None => format!("{class} {{{keys}}}"),
+    }
 }
 
 fn json_stringify(v: &JsValue, ctx: &mut Context) -> Option<String> {
@@ -478,25 +535,7 @@ fn install_misc(ctx: &mut Context) {
         js_str(&host(ctx).borrow().location.origin().ascii_serialization()),
     );
 
-    let perf = JsObject::with_object_proto(ctx.intrinsics());
-    define_fn(
-        ctx,
-        &perf,
-        "now",
-        0,
-        NativeFunction::from_fn_ptr(|_, _, ctx| {
-            Ok((host(ctx).borrow().started.elapsed().as_secs_f64() * 1000.0).into())
-        }),
-    );
-    for name in ["mark", "measure"] {
-        define_fn(
-            ctx,
-            &perf,
-            name,
-            0,
-            NativeFunction::from_fn_ptr(|_, _, _| Ok(JsValue::undefined())),
-        );
-    }
+    let perf = crate::perf::object(ctx);
     global_value(ctx, "performance", perf.into());
 
     global_fn(ctx, "matchMedia", 1, crate::media::match_media);

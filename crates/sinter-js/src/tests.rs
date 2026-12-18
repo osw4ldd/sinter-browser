@@ -968,3 +968,64 @@ fn message_channel_delivers_as_tasks() {
         "true function"
     );
 }
+
+#[test]
+fn instanceof_checks_the_element_type() {
+    let (mut r, mut d) = realm("<p>t</p><svg><path></path></svg><iframe></iframe>");
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "const h = document.head, p = document.querySelector('p'), \
+             path = document.querySelector('path'); \
+             [h instanceof HTMLIFrameElement, h instanceof HTMLHeadElement, \
+              document.querySelector('iframe') instanceof HTMLIFrameElement, \
+              p instanceof HTMLElement, p instanceof HTMLParagraphElement, p instanceof HTMLDivElement, \
+              path instanceof SVGElement, path instanceof HTMLElement, path instanceof Element, \
+              p.firstChild instanceof Text, p.firstChild instanceof Element, \
+              document instanceof Document, document instanceof Node, ({}) instanceof Node].join()"
+        ),
+        "false,true,true,true,true,false,true,false,true,true,false,true,true,false"
+    );
+}
+
+#[test]
+fn performance_user_timing() {
+    let (mut r, mut d) = realm("<p></p>");
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "performance.mark('a'); performance.mark('b', { detail: { x: 1 } }); \
+             const m = performance.measure('a-b', 'a', 'b'); performance.measure('nav', 'navigationStart'); \
+             let bad = ''; try { performance.measure('x', 'nope') } catch (e) { bad = e.name } \
+             [performance.getEntriesByType('mark').map(e => e.name).join('+'), \
+              m.entryType, m.duration >= 0, performance.getEntriesByName('b')[0].detail.x, bad, \
+              typeof performance.timeOrigin, typeof DocumentType].join()"
+        ),
+        "a+b,measure,true,1,SyntaxError,number,function"
+    );
+    ev(&mut r, &mut d, "performance.clearMarks(); 0");
+    assert_eq!(ev(&mut r, &mut d, "performance.getEntries().length"), "2");
+}
+
+#[test]
+fn node_equality_and_position() {
+    let (mut r, mut d) = realm(
+        "<div id=a><p class=x title=t>hi</p><p title=t class=x>hi</p><p>other</p></div><span id=s></span>",
+    );
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "const [p1, p2, p3] = document.querySelectorAll('p'); const a = document.getElementById('a'); \
+             const s = document.getElementById('s'); const loose = document.createElement('i'); \
+             [p1.isEqualNode(p2), p1.isEqualNode(p3), p1.isSameNode(p1), p1.isEqualNode(null), \
+              a.compareDocumentPosition(p1), p1.compareDocumentPosition(a), \
+              p1.compareDocumentPosition(s), s.compareDocumentPosition(p3), \
+              (p1.compareDocumentPosition(loose) & 1) === 1, \
+              p1.getRootNode() === document, loose.getRootNode() === loose].join()"
+        ),
+        "true,false,true,false,20,10,4,2,true,true,true"
+    );
+}

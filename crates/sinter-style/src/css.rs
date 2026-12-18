@@ -100,7 +100,9 @@ fn parse_rule_list(p: &mut Parser<'_>, out: &mut Vec<Rule>) {
             }
             Token::CDO | Token::CDC => {}
             Token::WhiteSpace(_) => prelude.push(PreludeTok::Ws),
-            Token::Ident(s) => prelude.push(PreludeTok::Ident(s.to_ascii_lowercase())),
+            // Case is kept: class names are case-sensitive; type selectors and
+            // pseudo-class names are lowercased where they are read.
+            Token::Ident(s) => prelude.push(PreludeTok::Ident(s.to_string())),
             Token::IDHash(s) => prelude.push(PreludeTok::IdHash(s.to_string())),
             Token::Delim(c) => prelude.push(PreludeTok::Delim(c)),
             Token::Colon => prelude.push(PreludeTok::Colon),
@@ -262,7 +264,7 @@ fn parse_selector(toks: &[PreludeTok]) -> Option<Selector> {
                 if has_cur {
                     return None; // type selector must come first
                 }
-                cur.tag = Some(name.clone());
+                cur.tag = Some(name.to_ascii_lowercase());
                 has_cur = true;
             }
             PreludeTok::Delim('*') => has_cur = true,
@@ -288,24 +290,24 @@ fn parse_selector(toks: &[PreludeTok]) -> Option<Selector> {
                 let element = match (toks.get(i + 1), toks.get(i + 2)) {
                     (Some(PreludeTok::Colon), Some(PreludeTok::Ident(n))) => {
                         i += 1;
-                        Some(n.as_str())
+                        Some(n.to_ascii_lowercase())
                     }
                     (Some(PreludeTok::Ident(n)), _)
                         if matches!(
-                            n.as_str(),
+                            n.to_ascii_lowercase().as_str(),
                             "before" | "after" | "first-line" | "first-letter"
                         ) =>
                     {
-                        Some(n.as_str())
+                        Some(n.to_ascii_lowercase())
                     }
                     (Some(PreludeTok::Colon), _) => {
                         i += 1;
-                        Some("")
+                        Some(String::new())
                     }
                     _ => None,
                 };
                 if let Some(name) = element {
-                    match name {
+                    match name.as_str() {
                         "before" => cur.element = Some(PseudoElement::Before),
                         "after" => cur.element = Some(PseudoElement::After),
                         // Other pseudo-elements never match.
@@ -321,7 +323,7 @@ fn parse_selector(toks: &[PreludeTok]) -> Option<Selector> {
                     continue;
                 }
                 let pseudo = match toks.get(i + 1) {
-                    Some(PreludeTok::Ident(name)) => match name.as_str() {
+                    Some(PreludeTok::Ident(name)) => match name.to_ascii_lowercase().as_str() {
                         "link" | "any-link" => Pseudo::AnyLink,
                         "root" => Pseudo::Root,
                         "first-child" => Pseudo::nth(0, 1, false, false),
