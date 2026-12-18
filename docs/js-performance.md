@@ -1,0 +1,109 @@
+# JavaScript performance: first measurement (2026-12-18)
+
+Where script time goes in Sinter, and what to fix first. Measured with the headless
+profiler (`sinter --js --js-profile out.json --screenshot out.png <url>`, commit f5c0c72),
+release builds, on one Windows 11 desktop. Numbers are indicative, not a benchmark suite:
+one machine, live sites, and some runs overlapped with a parallel build.
+
+## 1. Microbenchmarks: boa against V8
+
+The same JavaScript ran in Sinter (boa 0.22, interpreter), `node --jitless` (V8's
+interpreter only) and `node` (V8 with its JIT). Median of 3 runs, in ms. All 11 shared
+benchmarks produced the same checksum in all three engines.
+
+| Benchmark | Sinter | node --jitless | node | Sinter / jitless | Sinter / node |
+|---|---:|---:|---:|---:|---:|
+| Property access, one shape | 124 | 17 | 2.9 | 7.2× | 43× |
+| Property access, 4 shapes | 359 | 34 | 6.6 | 10.5× | 54× |
+| Function and method calls | 412 | 62 | 7.6 | 6.7× | 54× |
+| Arrays (push, index, map/filter/reduce) | 406 | 48 | 24 | 8.5× | 17× |
+| Strings | 915 | 221 | 212 | 4.1× | 4.3× |
+| `JSON.parse` / `stringify` (50 KB) | 415 | 16 | 15 | 25.9× | 28× |
+| Regex | 649 | 47 | 12 | 13.7× | 56× |
+| Allocation churn (GC) | 1256 | 95 | 14 | 13.2× | 90× |
+| `Map` / `Set` | 792 | 115 | 71 | 6.9× | 11× |
+| Classes and getters | 749 | 31 | 6.1 | 24.2× | 123× |
+| Exceptions | 75 | 117 | 266 | 0.6× | 0.3× |
+| DOM (2,000 nodes, queries, `innerHTML`) | 291 | – | – | – | – |
+
+The fair target is `node --jitless`: a well-built interpreter without a JIT. boa is 7–13×
+behind it on the core paths (properties, calls, arrays, regex, allocation) and 24–26×
+behind on classes/getters and JSON. JSON is native code in both engines, so that gap is
+in boa's JSON implementation, not in its interpreter loop.
+
+## 2. Real sites
+
+Better of two runs. "Wall" is the whole process: network, parse, style, layout, scripts
+and the screenshot.
+
+| Site | Wall s | Script ms | DOM binding ms | Largest entry | Errors | Result |
+|---|---:|---:|---:|---|---:|---|
+| Wikipedia article | 17.5 | 72 | 0 | script #3, 63 ms | 0 | usable |
+| GitHub repository | 10.5 | 2,267 | 0 | microtasks after `code-view.js`, 870 ms | 5 | partial |
+| BBC News | 7.3 | 2,965 | 0 | script #8, 778 ms | 15 | partial, mostly unstyled |
+| docs.rs | 1.7 | 26 | 0 | script #4, 16 ms | 2 | crashed before the screenshot |
+| MDN | 2.2 | 63 | 0 | module, 26 ms | 1 | partial |
+| old.reddit.com | 3.1 | 12 | 0 | script #7, 4 ms | 0 | blank |
+| react.dev | 10.8 | 2,616 | 1 | script #1, 1,684 ms | 1 | usable |
+| YouTube | 11.9 | 5,794 | 1 | script #30, 5,358 ms | 5 | skeleton placeholders only |
+| The Verge | 23.4–45.4 | 7,879 | 16 | script #11, 1,778 ms | 13 | partial |
+| Stack Overflow | 0.8 | 1 | 0 | – | 0 | blank (22 nodes) |
+
+## 3. Findings
+
+1. **Script time is boa executing large bundles.** One or two scripts account for most of
+   each site's script time (YouTube: one script is 5.4 of 5.8 s; react.dev: 1.7 of 2.6 s).
+2. **DOM bindings are not a cost.** At most 16 ms per page in Node/Element/Document
+   bindings. Optimizing our binding layer first would not pay off. (Window, fetch and event
+   APIs are not timed yet.)
+3. **Microtasks matter on module-based pages**: GitHub spends 1.6 s in microtask drains
+   against 0.6 s in module bodies. Timers are negligible (at most 40 ms).
+4. **Much of the wall time is not script.** Wikipedia takes 17.5 s with 72 ms of script;
+   The Verge's wall time varies 23–45 s. Network, style, layout and painting need their own
+   profile before any JS work is judged by page load time.
+5. **Blank and partial pages are mostly not about speed.** old.reddit and Stack Overflow
+   are blank with almost no script time; several partial pages fail on missing APIs (below)
+   or render unstyled.
+
+## 4. Failing APIs and errors
+
+| Error | Sites | Count | Likely cause |
+|---|---|---:|---|
+| `not a callable function` (no name) | BBC, MDN, YouTube, The Verge | 8 | unknown; needs a stack trace per site |
+| `chunk path empty but not in a worker` | BBC, The Verge | 24 | the Next.js/Turbopack chunk loader finds no script URL; probably `document.currentScript` is missing or null |
+| `Failed to resolve module specifier "react"` | GitHub | 5 | import maps are not supported |
+| `HTMLLinkElement is not defined` | docs.rs | 1 | missing interface object |
+| `settingsDataset is not defined` | docs.rs | 1 | follows from the error above |
+| `MessageChannel is not defined` | YouTube | 1 | missing API (also used by React's scheduler) |
+| `instanceof` with an undefined right-hand side | react.dev | 1 | a missing constructor |
+| `cannot convert null or undefined to object` | YouTube | 1 | unknown |
+
+## 5. Bugs found
+
+- **boa: a throw that crosses a call frame leaks stack depth.** After about 1,500–2,000
+  such throws, the script dies with an uncatchable `RuntimeLimitError: reached the maximum
+  stack size`. Minimal reproduction:
+  `function f() { throw 1 } for (let i = 0; i < 2000; i++) { try { f() } catch (e) {} }`.
+  A throw caught in the same function is fine. To check against boa's latest release and
+  report upstream.
+- **docs.rs: the headless run exits with code 1** ("The parameter is incorrect",
+  0x80070057) after scripts ran, so no screenshot is written; all 18 WOFF2 fonts also
+  logged "not loaded". To investigate in the shell.
+
+## 6. Plan, in order
+
+1. **Missing APIs that block whole sites** (small, high value): `document.currentScript`
+   (check first: it may fix the Turbopack chunk loader on BBC and The Verge),
+   `MessageChannel`, interface objects such as `HTMLLinkElement`, then import maps.
+   Diagnose `not a callable function` with per-site stack traces.
+2. **Non-script page load time**: profile network, style, layout and paint on Wikipedia
+   and The Verge; this is the largest share of wall time on most sites.
+3. **boa performance, upstream first**: JSON (26×), classes and getters (24×), regex and
+   allocation (13×), then property access and calls (7–10×). Report the throw bug.
+4. **Decision on the engine**: add QuickJS(-ng) to the microbenchmarks. If it is at least
+   3× faster than boa on the bundles above, weigh a verified port (rust-anything) against
+   upstream boa work; otherwise invest in boa.
+5. A JIT stays out of scope until the interpreter gap to `node --jitless` is closed.
+
+Raw data from this run (benchmark sources, per-run JSON and screenshots) stays outside the
+repository.
