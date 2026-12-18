@@ -414,6 +414,7 @@ impl Realm {
             host(ctx).borrow_mut().ready_state = "interactive";
             let ev = events::make_event(ctx, "DOMContentLoaded", true, false, true);
             let _ = events::dispatch(ctx, Target::Node(NodeId::ROOT), &ev);
+            script_element::fire_image_loads(ctx);
             host(ctx).borrow_mut().ready_state = "complete";
             let ev = events::make_event(ctx, "load", false, false, true);
             let _ = events::dispatch(ctx, Target::Window, &ev);

@@ -807,8 +807,39 @@ pub(crate) fn node_proto(ctx: &mut Context) -> JsObject {
         Some(|ctx, id, v| {
             let s = to_string(v, ctx)?;
             with_doc_mut(ctx, |d| d.set_attr(id, "src", &s));
+            crate::script_element::queue_image_load(ctx, id, "src");
             Ok(())
         }),
+    );
+    // `<img>` state for scripts: every image counts as loaded (see
+    // `script_element::queue_image_load`); natural size is the laid-out size.
+    prop(ctx, &p, "complete", |_, _| Ok(true.into()), None);
+    prop(
+        ctx,
+        &p,
+        "naturalWidth",
+        |ctx, id| {
+            let b = host(ctx).borrow().boxes.get(&id).copied();
+            Ok(b.map_or(0.0, |b| b[2].round()).into())
+        },
+        None,
+    );
+    prop(
+        ctx,
+        &p,
+        "naturalHeight",
+        |ctx, id| {
+            let b = host(ctx).borrow().boxes.get(&id).copied();
+            Ok(b.map_or(0.0, |b| b[3].round()).into())
+        },
+        None,
+    );
+    prop(
+        ctx,
+        &p,
+        "currentSrc",
+        |ctx, id| Ok(url_prop(ctx, id, "src")),
+        None,
     );
     // Plain string and boolean attributes reflected as properties (HTML §2.6.1).
     macro_rules! reflect {
@@ -941,6 +972,7 @@ pub(crate) fn node_proto(ctx: &mut Context) -> JsObject {
     method(ctx, &p, "setAttribute", 2, |ctx, id, args| {
         let (name, v) = (arg_string(args, 0, ctx)?, arg_string(args, 1, ctx)?);
         with_doc_mut(ctx, |d| d.set_attr(id, &name, &v));
+        crate::script_element::queue_image_load(ctx, id, &name);
         Ok(JsValue::undefined())
     });
     method(ctx, &p, "removeAttribute", 1, |ctx, id, args| {

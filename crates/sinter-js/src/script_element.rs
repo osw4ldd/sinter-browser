@@ -98,3 +98,34 @@ pub(crate) fn fire(ctx: &mut Context, id: NodeId, ty: &str) {
         report(ctx, &e);
     }
 }
+
+/// Queues a `load` event for `<img>` element `id` after its `src` or `srcset`
+/// changed. Images are not decoded for scripts: every request counts as loaded.
+pub(crate) fn queue_image_load(ctx: &mut Context, id: NodeId, attr: &str) {
+    let is_img = with_doc(ctx, |d| d.local_name(id) == Some("img"));
+    if !is_img || !matches!(attr.to_ascii_lowercase().as_str(), "src" | "srcset") {
+        return;
+    }
+    let task = boa_engine::NativeFunction::from_copy_closure(move |_, _, ctx| {
+        fire(ctx, id, "load");
+        Ok(boa_engine::JsValue::undefined())
+    })
+    .to_js_function(ctx.realm());
+    crate::window::queue_task(ctx, task.into());
+}
+
+/// Fires `load` at every connected `<img>` with a source, before the window's
+/// `load` (HTML: images delay the load event).
+pub(crate) fn fire_image_loads(ctx: &mut Context) {
+    let imgs: Vec<NodeId> = with_doc(ctx, |d| {
+        d.descendant_elements(NodeId::ROOT)
+            .filter(|&n| {
+                d.local_name(n) == Some("img")
+                    && (d.attr(n, "src").is_some() || d.attr(n, "srcset").is_some())
+            })
+            .collect()
+    });
+    for id in imgs {
+        fire(ctx, id, "load");
+    }
+}

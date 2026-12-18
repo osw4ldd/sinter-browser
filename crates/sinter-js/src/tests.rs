@@ -1029,3 +1029,29 @@ fn node_equality_and_position() {
         "true,false,true,false,20,10,4,2,true,true,true"
     );
 }
+
+#[test]
+fn images_fire_load() {
+    let (mut r, mut d) = realm("<img id=a src=a.png><img id=b>");
+    ev(
+        &mut r,
+        &mut d,
+        "var got = []; document.getElementById('a').addEventListener('load', () => got.push('a')); \
+         addEventListener('load', () => got.push('window')); 0",
+    );
+    r.document_loaded(&mut d);
+    assert_eq!(
+        ev(&mut r, &mut d, "got.join()"),
+        "a,window",
+        "images before the window"
+    );
+    ev(
+        &mut r,
+        &mut d,
+        "const i = document.createElement('img'); i.onload = () => got.push('new'); \
+         i.setAttribute('src', 'x.png'); got.push(String(i.complete)); 0",
+    );
+    let later = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    r.run_timers(&mut d, later);
+    assert_eq!(ev(&mut r, &mut d, "got.join()"), "a,window,true,new");
+}

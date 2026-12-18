@@ -142,6 +142,15 @@ fonts. Still open: story images show as grey boxes, the logo is missing, `Intl` 
 available (boa is built without ICU), and Piano's `tinypass.min.js` fails with
 `not a callable function`.
 
+**Story images stay grey.** Each story has an absolutely positioned
+`grey-placeholder.png` over the real image; BBC's React code removes it once the image has
+loaded. Images now fire `load` (before the window's `load`, and as a task when a script sets
+`src`/`srcset`) and report `complete`, `naturalWidth`/`naturalHeight` and `currentSrc`, but the
+placeholder stays because Next.js's hydration still fails with `TypeError: cannot convert
+'null' or 'undefined' to object` before that code runs. A real browser would show the same
+grey boxes after that error. Next step: locate the throw (boa `Error` objects carry no
+`stack`, so this needs the throw site from the engine).
+
 Running inserted scripts also exposed a regression on react.dev: its Next.js chunks now
 loaded, hydration called `Node.isEqualNode`, which was missing, and Next.js replaced the page
 with its (empty) error page. With `isEqualNode`, `compareDocumentPosition`, `isSameNode` and
