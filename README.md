@@ -50,7 +50,7 @@ the reading web: articles, news, Wikipedia, documentation, forums and search.
 | Platform | Windows 10/11 x64 only (the engine crates are platform-neutral; other shells may follow) |
 | Releases | None yet; build from source |
 | Daily use | Not recommended yet |
-| Tests | 146 unit tests; `cargo clippy` and `cargo deny` clean |
+| Tests | 152 unit tests; `cargo clippy` and `cargo deny` clean |
 
 Progress is tracked milestone by milestone in [docs/architecture.md](docs/architecture.md),
 with screenshots in [design/screenshots](design/screenshots).
@@ -82,7 +82,8 @@ with screenshots in [design/screenshots](design/screenshots).
   `Headers`/`Request`/`Response`, `EventTarget`, `DOMException`, event constructors
   (`MouseEvent`, `KeyboardEvent`, ...) and `customElements`, all implemented natively in Rust.
 - DOM reading and mutation, events, timers, `requestAnimationFrame`, `localStorage`,
-  same-origin `fetch()` and `XMLHttpRequest` with request bodies and custom headers.
+  `fetch()` and `XMLHttpRequest` with request bodies and custom headers, and cross-origin
+  requests under CORS (preflights, credentials modes, `no-cors` opaque responses).
 - Layout geometry (`getBoundingClientRect`, `offset*`, scrolling APIs), `matchMedia`.
 
 **Browser**
@@ -102,12 +103,12 @@ Being honest about the gaps matters more than a long feature list:
 
 - **Modern web applications.** Many browser APIs that frameworks rely on
   (`MutationObserver`, `IntersectionObserver`, `history.pushState`, Web Workers, IndexedDB,
-  WebSocket, Canvas, WebGL) and cross-origin requests (CORS) are missing, so sites built on
+  WebSocket, Canvas, WebGL) are missing, so sites built on
   large JavaScript frameworks usually fail or show an empty page.
 - **Speed of heavy scripts.** boa is an interpreter without a JIT; script-heavy pages are slow.
 - **Video and audio** are not supported. Protected streaming (DRM) is not planned.
 - **Logins on modern sites.** POST forms and saved cookies work, but many sign-in pages are
-  built with JavaScript Sinter cannot run yet, or need CORS, captchas or file uploads.
+  built with JavaScript Sinter cannot run yet, or need captchas or file uploads.
 - **Some search engines.** Google and Yandex result pages need more JavaScript than Sinter
   runs today, and some sites show bot checks; they are marked "may need JavaScript".
 - **CSS gaps.** Transforms, transitions and animations, shadows,
@@ -128,7 +129,7 @@ Next, roughly in this order:
 1. **Network:** a disk cache, cookie controls in settings (clear, block third-party),
    the Public Suffix List.
 2. **Interactivity:** incremental restyling, `outline`, keyboard focus for links and buttons.
-3. **Script compatibility:** the browser APIs frameworks need most, CORS, import maps.
+3. **Script compatibility:** the browser APIs frameworks need most, import maps.
 4. **Memory benchmarks:** a published comparison with mainstream browsers on a fixed set of
    sites, tracked per release.
 5. **Accessibility:** UI Automation provider (Narrator), high-contrast themes.
@@ -198,7 +199,7 @@ Headless rendering, for testing without a window:
 sinter --screenshot page.png --width 1200 [--js] [--find TEXT] [--scroll Y] https://example.com/
 ```
 
-`--js` runs the page's scripts first (load events, same-origin requests and timers due in the
+`--js` runs the page's scripts first (load events, script requests and timers due in the
 first second); `--scroll` renders one 800 px tall viewport at that scroll position.
 
 ## Architecture

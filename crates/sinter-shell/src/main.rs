@@ -14,6 +14,7 @@
 
 mod browser;
 mod chrome;
+mod cors;
 mod loader;
 mod scroll;
 mod settings;

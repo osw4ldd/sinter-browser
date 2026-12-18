@@ -204,6 +204,12 @@ pub struct Request {
     pub headers: Vec<(String, String)>,
     pub body: Option<Vec<u8>>,
     pub dest: Destination,
+    /// Send the cookie jar's cookies and store the response's `Set-Cookie`
+    /// (`false` for credentialless fetches and CORS preflights).
+    pub credentials: bool,
+    /// Follow redirects; when `false`, [`Session::send`] returns the `3xx`
+    /// response and the caller continues with [`Request::redirect`].
+    pub follow_redirects: bool,
 }
 
 impl Request {
@@ -214,6 +220,24 @@ impl Request {
             headers: Vec::new(),
             body: None,
             dest,
+            credentials: true,
+            follow_redirects: true,
+        }
+    }
+
+    /// Applies the method and body rules of a `status` redirect to `url`:
+    /// `303`, and `301`/`302` after a `POST`, continue as a `GET` without a
+    /// body; `307`/`308` repeat the method and body (Fetch §4.4).
+    pub fn redirect(&mut self, status: u16, url: &str) {
+        self.url = url.to_owned();
+        if status == 303 || (matches!(status, 301 | 302) && self.method == "POST") {
+            if self.method != "HEAD" {
+                self.method = "GET".to_owned();
+            }
+            self.body = None;
+            self.headers.retain(|(k, _)| {
+                !k.eq_ignore_ascii_case("content-type") && !k.eq_ignore_ascii_case("origin")
+            });
         }
     }
 
@@ -445,23 +469,15 @@ impl Session {
         let mut url = https_url(Url::parse(&req.url).map_err(|e| NetError::Url(e.to_string()))?)?;
         for _ in 0..=MAX_REDIRECTS {
             let resp = self.one(&url, &req).await?;
-            if matches!(resp.status, 301 | 302 | 303 | 307 | 308)
+            if req.follow_redirects
+                && matches!(resp.status, 301 | 302 | 303 | 307 | 308)
                 && let Some(location) = resp.header("location")
             {
                 url = https_url(
                     url.join(location)
                         .map_err(|e| NetError::Url(e.to_string()))?,
                 )?;
-                if resp.status == 303 || (matches!(resp.status, 301 | 302) && req.method == "POST")
-                {
-                    if req.method != "HEAD" {
-                        req.method = "GET".to_owned();
-                    }
-                    req.body = None;
-                    req.headers.retain(|(k, _)| {
-                        !k.eq_ignore_ascii_case("content-type") && !k.eq_ignore_ascii_case("origin")
-                    });
-                }
+                req.redirect(resp.status, url.as_str());
                 continue;
             }
             return Ok(resp);
@@ -513,9 +529,10 @@ impl Session {
             headers: &conditional,
             dest: req.dest,
             reuse: req.is_get(),
+            cookies: req.credentials,
         };
         let mut resp = self.exchange(url, &out).await?;
-        {
+        if req.credentials {
             let mut jar = lock(&self.cookies);
             let now = SystemTime::now();
             for (_, v) in resp.headers.iter().filter(|(k, _)| k == "set-cookie") {
@@ -745,7 +762,9 @@ impl Session {
             )
             .header("accept-language", &self.config.accept_language)
             .header("accept-encoding", "gzip, deflate, br");
-        if let Some(c) = lock(&self.cookies).header_for(url, SystemTime::now()) {
+        if out.cookies
+            && let Some(c) = lock(&self.cookies).header_for(url, SystemTime::now())
+        {
             b = b.header("cookie", c);
         }
         for (k, v) in out.headers {
@@ -896,6 +915,8 @@ struct Outgoing<'a> {
     dest: Destination,
     /// May use a pooled connection (idempotent requests only).
     reuse: bool,
+    /// Send the jar's cookies.
+    cookies: bool,
 }
 
 #[cfg(test)]

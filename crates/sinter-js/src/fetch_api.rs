@@ -11,7 +11,7 @@ use boa_engine::{
 
 use crate::host::{define_fn, host, js_str, node_of, resolve_url, type_error, with_doc};
 use crate::url_api::UrlSearchParams;
-use crate::{FetchRequest, FetchResponse};
+use crate::{Credentials, FetchMode, FetchRequest, FetchResponse, ResponseType};
 
 fn usv(v: &JsValue, ctx: &mut Context) -> JsResult<String> {
     Ok(v.to_string(ctx)?.to_std_string_lossy())
@@ -677,6 +677,24 @@ impl Request {
         if r.body.is_some() && matches!(r.method.as_str(), "GET" | "HEAD") {
             return Err(type_error("Request with GET/HEAD method cannot have body."));
         }
+        if !matches!(r.mode.as_str(), "cors" | "no-cors" | "same-origin") {
+            return Err(type_error(&format!(
+                "Failed to construct 'Request': '{}' is not a valid request mode",
+                r.mode
+            )));
+        }
+        if !matches!(r.credentials.as_str(), "omit" | "same-origin" | "include") {
+            return Err(type_error(&format!(
+                "Failed to construct 'Request': '{}' is not a valid credentials mode",
+                r.credentials
+            )));
+        }
+        if r.mode == "no-cors" && !matches!(r.method.as_str(), "GET" | "HEAD" | "POST") {
+            return Err(type_error(&format!(
+                "'{}' is unsupported in no-cors mode.",
+                r.method
+            )));
+        }
         Ok(r)
     }
 }
@@ -899,7 +917,12 @@ pub(crate) fn make_response(ctx: &mut Context, r: &FetchResponse) -> JsResult<Js
         .iter()
         .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
         .collect();
-    let mut resp = Response::new(r.body.clone(), r.status, "basic", headers, ctx)?;
+    let kind = match r.kind {
+        ResponseType::Basic => "basic",
+        ResponseType::Cors => "cors",
+        ResponseType::Opaque => "opaque",
+    };
+    let mut resp = Response::new(r.body.clone(), r.status, kind, headers, ctx)?;
     resp.url = r.url.clone();
     Response::from_data(resp, ctx)
 }
@@ -947,14 +970,26 @@ fn fetch(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> 
     let Ok(url) = url::Url::parse(&r.url) else {
         return reject(type_error("fetch: invalid URL"), ctx);
     };
-    let here = host(ctx).borrow().location.origin();
-    if url.origin() != here {
-        // Without CORS, a cross-origin read with the user's cookies would leak data.
+    if !matches!(url.scheme(), "http" | "https") {
         return reject(
-            type_error("fetch: cross-origin requests are not supported yet (no CORS)"),
+            type_error(&format!(
+                "fetch: the URL scheme '{}' is not supported",
+                url.scheme()
+            )),
             ctx,
         );
     }
+    let origin = host(ctx).borrow().location.origin().ascii_serialization();
+    let mode = match r.mode.as_str() {
+        "same-origin" => FetchMode::SameOrigin,
+        "no-cors" => FetchMode::NoCors,
+        _ => FetchMode::Cors,
+    };
+    let credentials = match r.credentials.as_str() {
+        "omit" => Credentials::Omit,
+        "include" => Credentials::Include,
+        _ => Credentials::SameOrigin,
+    };
     let h = host(ctx);
     let mut h = h.borrow_mut();
     h.next_fetch += 1;
@@ -965,6 +1000,9 @@ fn fetch(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> 
         method: std::mem::take(&mut r.method),
         body: r.body.take(),
         headers: std::mem::take(&mut r.headers),
+        origin,
+        mode,
+        credentials,
     });
     h.pending_fetches.insert(
         id,

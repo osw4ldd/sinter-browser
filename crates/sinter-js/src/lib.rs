@@ -47,7 +47,42 @@ pub struct RealmOptions {
     pub viewport: (f32, f32),
 }
 
-/// A `fetch()` the embedder should perform and report with [`Realm::finish_fetch`].
+/// Who may read a script request's response (Fetch "request mode").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FetchMode {
+    /// Cross-origin URLs are a network error.
+    SameOrigin,
+    /// Cross-origin responses must pass the CORS check.
+    #[default]
+    Cors,
+    /// Cross-origin responses come back opaque (no status, headers or body).
+    NoCors,
+}
+
+/// When a script request carries cookies (Fetch "credentials mode").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Credentials {
+    Omit,
+    /// Only to the document's own origin.
+    #[default]
+    SameOrigin,
+    Include,
+}
+
+/// How much of a response a script may see (Fetch "response type").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ResponseType {
+    /// Same-origin: every header but `Set-Cookie`.
+    #[default]
+    Basic,
+    /// Cross-origin, CORS-approved: safelisted and exposed headers only.
+    Cors,
+    /// Cross-origin `no-cors`: nothing readable.
+    Opaque,
+}
+
+/// A `fetch()` or XHR the embedder should perform (enforcing CORS) and
+/// report with [`Realm::finish_fetch`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchRequest {
     pub id: u32,
@@ -55,6 +90,10 @@ pub struct FetchRequest {
     pub method: String,
     pub body: Option<String>,
     pub headers: Vec<(String, String)>,
+    /// ASCII serialization of the document's origin (`"null"` when opaque).
+    pub origin: String,
+    pub mode: FetchMode,
+    pub credentials: Credentials,
 }
 
 /// Result of a [`FetchRequest`].
@@ -64,6 +103,7 @@ pub struct FetchResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: String,
+    pub kind: ResponseType,
 }
 
 /// Element border boxes in document CSS px (`[x, y, width, height]`), from layout.

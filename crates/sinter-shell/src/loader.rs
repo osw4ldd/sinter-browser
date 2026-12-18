@@ -5,15 +5,20 @@
 //! the per-host circumvention memory live there).
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
+use std::time::Instant;
 
-use sinter_js::{FetchRequest, FetchResponse, PageScript, PageScripts};
+use sinter_js::{
+    Credentials, FetchMode, FetchRequest, FetchResponse, PageScript, PageScripts, ResponseType,
+};
 use sinter_net::session::{Destination, Diagnostics};
 use sinter_net::{Config, NetError, Session, Url};
 use sinter_render::Page;
 
 use crate::browser::{Submission, WELCOME_URL};
+use crate::cors;
 
 /// Built-in start page.
 const WELCOME: &str = include_str!("../pages/welcome.html");
@@ -403,8 +408,9 @@ fn forbidden_header(name: &str) -> bool {
         || n.starts_with("sec-")
 }
 
-/// The network request for a script `fetch()`/XHR. Scripts only reach their
-/// own origin (checked in the realm), so `Origin` is the target's origin.
+/// The network request for a script `fetch()`/XHR: allowed method, no
+/// forbidden headers, a body with a content type. [`cors_fetch`] adds `Origin`,
+/// cookies and the CORS rules per redirect hop.
 fn script_request(req: &FetchRequest) -> Result<sinter_net::Request, String> {
     let method = req.method.to_ascii_uppercase();
     if !matches!(
@@ -434,32 +440,212 @@ fn script_request(req: &FetchRequest) -> Result<sinter_net::Request, String> {
         } else {
             out.body = Some(Vec::new());
         }
-        if let Ok(u) = Url::parse(&req.url) {
-            out.headers
-                .push(("origin".to_owned(), u.origin().ascii_serialization()));
-        }
     }
     out.method = method;
     Ok(out)
 }
 
+/// Redirect hops a script request may take.
+const MAX_SCRIPT_REDIRECTS: usize = 20;
+
+/// Successful CORS preflights, shared by every tab.
+static PREFLIGHTS: LazyLock<Mutex<cors::PreflightCache>> = LazyLock::new(Default::default);
+
+fn lock_preflights(
+    cache: &Mutex<cors::PreflightCache>,
+) -> std::sync::MutexGuard<'_, cors::PreflightCache> {
+    cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `http:` becomes `https:` (the session is HTTPS-only).
+fn upgraded(mut url: Url) -> Url {
+    if url.scheme() == "http" {
+        let _ = url.set_scheme("https");
+        if url.port() == Some(80) {
+            let _ = url.set_port(None);
+        }
+    }
+    url
+}
+
+/// Whether `url` has the document origin `origin` (an opaque `"null"` never matches).
+fn same_origin(url: &Url, origin: &str) -> bool {
+    origin != "null" && url.origin().ascii_serialization() == origin
+}
+
+/// Sends a CORS preflight (`OPTIONS`) unless a cached one covers the request.
+async fn preflight<S, F>(
+    url: &Url,
+    origin: &str,
+    method: &str,
+    names: &[String],
+    credentials: bool,
+    cache: &Mutex<cors::PreflightCache>,
+    send: &S,
+) -> Result<(), String>
+where
+    S: Fn(sinter_net::Request) -> F,
+    F: Future<Output = Result<sinter_net::Response, String>>,
+{
+    let key = (origin.to_owned(), url.to_string(), credentials);
+    let cached = lock_preflights(cache).allows(&key, method, names, Instant::now());
+    if cached {
+        return Ok(());
+    }
+    let mut req = sinter_net::Request::get(url.as_str(), Destination::Other);
+    req.method = "OPTIONS".to_owned();
+    req.credentials = false;
+    req.follow_redirects = false;
+    req.headers = vec![
+        ("origin".to_owned(), origin.to_owned()),
+        (
+            "access-control-request-method".to_owned(),
+            method.to_owned(),
+        ),
+    ];
+    if !names.is_empty() {
+        req.headers
+            .push(("access-control-request-headers".to_owned(), names.join(",")));
+    }
+    let resp = send(req).await?;
+    cors::check(&resp.headers, origin, credentials).map_err(|e| format!("preflight: {e}"))?;
+    if !(200..300).contains(&resp.status) {
+        return Err(format!(
+            "CORS preflight for {url} failed with status {}",
+            resp.status
+        ));
+    }
+    let grant = cors::Grant::from_response(&resp.headers);
+    grant.allows(method, names, credentials)?;
+    lock_preflights(cache).insert(key, grant, Instant::now());
+    Ok(())
+}
+
+/// A script `fetch()`/XHR under the Fetch standard's origin rules: the
+/// request mode, CORS preflights and checks on every cross-origin hop,
+/// cookies by credentials mode, and the response filtered by its type.
+async fn cors_fetch<S, F>(
+    req: &FetchRequest,
+    cache: &Mutex<cors::PreflightCache>,
+    send: S,
+) -> Result<FetchResponse, String>
+where
+    S: Fn(sinter_net::Request) -> F,
+    F: Future<Output = Result<sinter_net::Response, String>>,
+{
+    let mut request = script_request(req)?;
+    request.follow_redirects = false;
+    let mut url = upgraded(Url::parse(&req.url).map_err(|e| e.to_string())?);
+    let doc = req.origin.as_str();
+    let include = req.credentials == Credentials::Include;
+    // The `Origin` sent; "null" once a redirect chain leaves and changes origin.
+    let mut origin = doc.to_owned();
+    // Response tainting: CORS once a hop was cross-origin; opaque for no-cors.
+    let (mut tainted, mut opaque) = (false, false);
+    for _ in 0..=MAX_SCRIPT_REDIRECTS {
+        // The previous hop's `Origin` is set again below, not a script header.
+        request.headers.retain(|(k, _)| k != "origin");
+        let cross = !same_origin(&url, doc);
+        if cross {
+            match req.mode {
+                FetchMode::SameOrigin => {
+                    return Err(format!(
+                        "{url} is cross-origin and the request mode is 'same-origin'"
+                    ));
+                }
+                FetchMode::NoCors => {
+                    opaque = true;
+                    request
+                        .headers
+                        .retain(|(k, v)| cors::safelisted_request_header(k, v));
+                }
+                FetchMode::Cors => {
+                    tainted = true;
+                    if !url.username().is_empty() || url.password().is_some() {
+                        return Err(format!("CORS: {url} includes credentials"));
+                    }
+                    let names = cors::unsafe_header_names(&request.headers);
+                    if !cors::simple_method(&request.method) || !names.is_empty() {
+                        preflight(
+                            &url,
+                            &origin,
+                            &request.method,
+                            &names,
+                            include,
+                            cache,
+                            &send,
+                        )
+                        .await?;
+                    }
+                }
+            }
+        }
+        if tainted || !matches!(request.method.as_str(), "GET" | "HEAD") {
+            request.headers.push(("origin".to_owned(), origin.clone()));
+        }
+        request.credentials = match req.credentials {
+            Credentials::Omit => false,
+            Credentials::SameOrigin => !cross,
+            Credentials::Include => true,
+        };
+        request.url = url.to_string();
+        let resp = send(request.clone()).await?;
+        if tainted {
+            cors::check(&resp.headers, &origin, include)?;
+        }
+        if matches!(resp.status, 301 | 302 | 303 | 307 | 308)
+            && let Some(location) = resp.header("location")
+        {
+            let next = upgraded(url.join(location).map_err(|e| e.to_string())?);
+            if next.origin() != url.origin() && !same_origin(&url, doc) {
+                origin = "null".to_owned();
+            }
+            request.redirect(resp.status, next.as_str());
+            url = next;
+            continue;
+        }
+        return Ok(if opaque {
+            FetchResponse {
+                url: String::new(),
+                status: 0,
+                headers: Vec::new(),
+                body: String::new(),
+                kind: ResponseType::Opaque,
+            }
+        } else {
+            let (headers, kind) = if tainted {
+                (
+                    cors::exposed_headers(&resp.headers, include),
+                    ResponseType::Cors,
+                )
+            } else {
+                let h = resp
+                    .headers
+                    .iter()
+                    .filter(|(k, _)| k != "set-cookie" && k != "set-cookie2")
+                    .cloned()
+                    .collect();
+                (h, ResponseType::Basic)
+            };
+            FetchResponse {
+                url: resp.url.to_string(),
+                status: resp.status,
+                headers,
+                body: resp.text(),
+                kind,
+            }
+        });
+    }
+    Err("too many redirects".to_owned())
+}
+
 /// Performs a script `fetch()` or XHR (blocking).
 pub fn script_fetch(req: &FetchRequest) -> Result<FetchResponse, String> {
-    let request = script_request(req)?;
-    let result = runtime().block_on(async {
-        let resp = session().send(request).await.map_err(|e| e.to_string())?;
-        Ok(FetchResponse {
-            url: resp.url.to_string(),
-            status: resp.status,
-            headers: resp
-                .headers
-                .iter()
-                .filter(|(k, _)| k != "set-cookie" && k != "set-cookie2")
-                .cloned()
-                .collect(),
-            body: resp.text(),
-        })
-    });
+    let result = runtime().block_on(cors_fetch(req, &PREFLIGHTS, |r| async move {
+        session().send(r).await.map_err(|e| e.to_string())
+    }));
     save_cookies();
     result
 }
@@ -548,12 +734,18 @@ fn load_inner(url: &str, post: Option<&Submission>) -> Loaded {
 
 #[cfg(test)]
 mod tests {
-    use super::{FetchRequest, decode_data_url, document_request, script_request};
+    use super::{
+        Credentials, FetchMode, FetchRequest, FetchResponse, ResponseType, cors, cors_fetch,
+        decode_data_url, document_request, script_request,
+    };
     use crate::browser::Submission;
+    use sinter_net::{Response, Url};
     use sinter_render::forms::Post;
+    use std::cell::RefCell;
+    use std::sync::Mutex;
 
     #[test]
-    fn script_requests_drop_forbidden_headers_and_set_origin() {
+    fn script_requests_drop_forbidden_headers() {
         let req = FetchRequest {
             id: 1,
             url: "https://example.com/api/x".into(),
@@ -565,6 +757,9 @@ mod tests {
                 ("X-Token".into(), "t".into()),
                 ("X-Bad".into(), "a\r\nHost: evil".into()),
             ],
+            origin: "https://example.com".into(),
+            mode: FetchMode::Cors,
+            credentials: Credentials::SameOrigin,
         };
         let out = script_request(&req).expect("allowed");
         assert_eq!(out.method, "POST");
@@ -577,7 +772,6 @@ mod tests {
                     "content-type".to_owned(),
                     "text/plain;charset=UTF-8".to_owned()
                 ),
-                ("origin".to_owned(), "https://example.com".to_owned()),
             ]
         );
         let trace = FetchRequest {
@@ -585,6 +779,195 @@ mod tests {
             ..req
         };
         assert!(script_request(&trace).is_err());
+    }
+
+    /// A fake network: records each request and answers with `respond`.
+    fn run(
+        req: &FetchRequest,
+        cache: &Mutex<cors::PreflightCache>,
+        respond: impl Fn(&sinter_net::Request) -> (u16, Vec<(&'static str, &'static str)>),
+    ) -> (Result<FetchResponse, String>, Vec<sinter_net::Request>) {
+        let log = RefCell::new(Vec::new());
+        let send = |r: sinter_net::Request| {
+            let (status, headers) = respond(&r);
+            let resp = Response {
+                url: Url::parse(&r.url).expect("url"),
+                status,
+                headers: headers
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                body: b"body".to_vec(),
+                diag: Default::default(),
+            };
+            log.borrow_mut().push(r);
+            async move { Ok(resp) }
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let out = rt.block_on(cors_fetch(req, cache, send));
+        (out, log.into_inner())
+    }
+
+    fn fetch(url: &str, method: &str, headers: &[(&str, &str)]) -> FetchRequest {
+        FetchRequest {
+            id: 1,
+            url: url.into(),
+            method: method.into(),
+            body: None,
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            origin: "https://app.test".into(),
+            mode: FetchMode::Cors,
+            credentials: Credentials::SameOrigin,
+        }
+    }
+
+    fn header<'a>(r: &'a sinter_net::Request, name: &str) -> Option<&'a str> {
+        r.headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn cors_simple_requests() {
+        let cache = Mutex::new(cors::PreflightCache::default());
+        // Same-origin: cookies, no Origin on GET, every header but Set-Cookie.
+        let (out, log) = run(&fetch("https://app.test/a", "GET", &[]), &cache, |_| {
+            (200, vec![("x-own", "1"), ("set-cookie", "a=b")])
+        });
+        let out = out.expect("same-origin");
+        assert_eq!(out.kind, ResponseType::Basic);
+        assert_eq!(out.headers, vec![("x-own".to_owned(), "1".to_owned())]);
+        assert!(log[0].credentials && header(&log[0], "origin").is_none());
+
+        // Cross-origin without Access-Control-Allow-Origin: a network error.
+        let (out, log) = run(&fetch("https://api.test/a", "GET", &[]), &cache, |_| {
+            (200, vec![])
+        });
+        assert!(out.unwrap_err().contains("Access-Control-Allow-Origin"));
+        assert_eq!(header(&log[0], "origin"), Some("https://app.test"));
+        assert!(!log[0].credentials, "no cookies cross-origin by default");
+
+        // Allowed: only safelisted and exposed headers are readable.
+        let (out, _) = run(&fetch("https://api.test/a", "GET", &[]), &cache, |_| {
+            (
+                200,
+                vec![
+                    ("access-control-allow-origin", "*"),
+                    ("content-type", "text/plain"),
+                    ("x-hidden", "1"),
+                ],
+            )
+        });
+        let out = out.expect("allowed");
+        assert_eq!(out.kind, ResponseType::Cors);
+        assert_eq!(
+            out.headers,
+            vec![("content-type".to_owned(), "text/plain".to_owned())]
+        );
+
+        // Credentials need an exact origin and Allow-Credentials.
+        let mut with = fetch("https://api.test/a", "GET", &[]);
+        with.credentials = Credentials::Include;
+        let (out, log) = run(&with, &cache, |_| {
+            (200, vec![("access-control-allow-origin", "*")])
+        });
+        assert!(out.is_err() && log[0].credentials);
+        let (out, _) = run(&with, &cache, |_| {
+            (
+                200,
+                vec![
+                    ("access-control-allow-origin", "https://app.test"),
+                    ("access-control-allow-credentials", "true"),
+                ],
+            )
+        });
+        assert!(out.is_ok());
+
+        // no-cors: opaque, unsafe headers dropped; same-origin mode refuses.
+        let mut nc = fetch("https://cdn.test/i.png", "GET", &[("x-token", "1")]);
+        nc.mode = FetchMode::NoCors;
+        let (out, log) = run(&nc, &cache, |_| (200, vec![("content-type", "image/png")]));
+        let out = out.expect("opaque");
+        assert_eq!(
+            (out.kind, out.status, out.body.as_str()),
+            (ResponseType::Opaque, 0, "")
+        );
+        assert!(header(&log[0], "x-token").is_none());
+        let mut so = fetch("https://cdn.test/", "GET", &[]);
+        so.mode = FetchMode::SameOrigin;
+        assert!(run(&so, &cache, |_| (200, vec![])).0.is_err());
+    }
+
+    #[test]
+    fn cors_preflights_and_redirects() {
+        let cache = Mutex::new(cors::PreflightCache::default());
+        let put = fetch("https://api.test/x", "PUT", &[("X-Token", "t")]);
+        let grant = |r: &sinter_net::Request| {
+            if r.method == "OPTIONS" {
+                (
+                    204,
+                    vec![
+                        ("access-control-allow-origin", "https://app.test"),
+                        ("access-control-allow-methods", "PUT"),
+                        ("access-control-allow-headers", "x-token"),
+                        ("access-control-max-age", "600"),
+                    ],
+                )
+            } else {
+                (
+                    200,
+                    vec![("access-control-allow-origin", "https://app.test")],
+                )
+            }
+        };
+        let (out, log) = run(&put, &cache, grant);
+        assert!(out.is_ok());
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0].method, "OPTIONS");
+        assert_eq!(
+            header(&log[0], "access-control-request-method"),
+            Some("PUT")
+        );
+        assert_eq!(
+            header(&log[0], "access-control-request-headers"),
+            Some("x-token")
+        );
+        assert!(!log[0].credentials);
+        assert_eq!(log[1].method, "PUT");
+        // Cached: the next request skips the preflight.
+        let (out, log) = run(&put, &cache, grant);
+        assert!(out.is_ok() && log.len() == 1);
+        // A header the preflight did not grant fails before the real request.
+        let other = fetch("https://api.test/x", "PUT", &[("X-Other", "1")]);
+        let (out, log) = run(&other, &cache, grant);
+        assert!(out.unwrap_err().contains("x-other"));
+        assert_eq!(log.len(), 1);
+
+        // Same-origin redirect to another origin: checked there; a further
+        // cross-origin hop sends `Origin: null`.
+        let get = fetch("https://app.test/start", "GET", &[]);
+        let (out, log) = run(&get, &cache, |r| match r.url.as_str() {
+            "https://app.test/start" => (302, vec![("location", "https://a.test/1")]),
+            "https://a.test/1" => (
+                302,
+                vec![
+                    ("location", "http://b.test/2"),
+                    ("access-control-allow-origin", "*"),
+                ],
+            ),
+            _ => (200, vec![("access-control-allow-origin", "null")]),
+        });
+        let out = out.expect("redirected");
+        assert_eq!(out.url, "https://b.test/2");
+        assert_eq!(out.kind, ResponseType::Cors);
+        assert_eq!(header(&log[1], "origin"), Some("https://app.test"));
+        assert_eq!(header(&log[2], "origin"), Some("null"));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! `XMLHttpRequest` (XHR Living Standard, asynchronous subset).
 //!
-//! Requests go through the same embedder queue as `fetch()` and follow the same
-//! policy: same-origin only until CORS is implemented. Synchronous requests
+//! Requests go through the same embedder queue as `fetch()`, as CORS requests
+//! (cookies cross-origin only with `withCredentials`). Synchronous requests
 //! (`open(…, false)`) throw. Supported: `open`, `setRequestHeader`, `send`,
 //! `abort`, `getResponseHeader`, `getAllResponseHeaders`, `responseType` `""`,
 //! `"text"` and `"json"`, `on…` handlers and `addEventListener` for
@@ -17,7 +17,7 @@ use crate::host::{
     Pending, arg_string, call_reporting, define_fn, define_hidden, define_value, host, js_str, log,
     resolve_url, to_string, type_error,
 };
-use crate::{FetchRequest, FetchResponse};
+use crate::{Credentials, FetchMode, FetchRequest, FetchResponse};
 
 const UNSENT: u8 = 0;
 const OPENED: u8 = 1;
@@ -212,17 +212,10 @@ fn send(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue
             headers.push((k.to_string(), to_string(&v, ctx)?));
         }
     }
-    let here = host(ctx).borrow().location.origin();
-    let same_origin = url::Url::parse(&url).is_ok_and(|u| u.origin() == here);
-    if !same_origin {
-        // Same policy as fetch(): no CORS yet, so no cross-origin reads.
-        log(
-            ctx,
-            format!("warning: XMLHttpRequest to {url} blocked (cross-origin, no CORS yet)"),
-        );
-        fail(ctx, &xhr, &st, "error");
-        return Ok(JsValue::undefined());
-    }
+    let origin = host(ctx).borrow().location.origin().ascii_serialization();
+    let with_credentials = xhr
+        .get(JsString::from("withCredentials"), ctx)?
+        .to_boolean();
     let id = {
         let h = host(ctx);
         let mut h = h.borrow_mut();
@@ -234,6 +227,14 @@ fn send(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue
             method,
             body,
             headers,
+            origin,
+            // XHR is always a CORS request; `withCredentials` sends cookies cross-origin.
+            mode: FetchMode::Cors,
+            credentials: if with_credentials {
+                Credentials::Include
+            } else {
+                Credentials::SameOrigin
+            },
         });
         h.pending_fetches.insert(id, Pending::Xhr(xhr.clone()));
         id

@@ -165,17 +165,48 @@ fn location_storage_and_console() {
 }
 
 #[test]
-fn fetch_is_same_origin_and_resolves() {
+fn fetch_resolves_and_carries_cors_mode() {
     let (mut r, mut d) = realm("");
     r.run_script(
         &mut d,
         "fetch('data.json').then(r => { window.status = r.status + ' ' + r.headers.get('content-type'); return r.json(); }).then(v => window.got = v.answer);\
-         fetch('https://evil.test/').catch(e => window.blocked = e.message);",
+         fetch('https://other.test/', { credentials: 'include' }).catch(e => window.blocked = e.message);\
+         fetch('https://other.test/img', { mode: 'no-cors' }).then(r => window.opaque = [r.type, r.status, r.ok, r.url].join());\
+         fetch('/x', { mode: 'no-cors', method: 'PUT' }).catch(e => window.bad = e.name);\
+         fetch('ftp://other.test/').catch(e => window.bad += e.name);",
     );
     let reqs = r.take_fetches();
-    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs.len(), 3);
     assert_eq!(reqs[0].url, "https://example.test/dir/data.json");
-    assert!(ev(&mut r, &mut d, "blocked").contains("cross-origin"));
+    assert_eq!(reqs[0].origin, "https://example.test");
+    assert_eq!(
+        (reqs[0].mode, reqs[0].credentials),
+        (FetchMode::Cors, Credentials::SameOrigin)
+    );
+    assert_eq!(
+        (reqs[1].mode, reqs[1].credentials),
+        (FetchMode::Cors, Credentials::Include)
+    );
+    assert_eq!(reqs[2].mode, FetchMode::NoCors);
+    assert_eq!(ev(&mut r, &mut d, "window.bad"), "TypeErrorTypeError");
+    r.finish_fetch(
+        &mut d,
+        reqs[1].id,
+        Err("CORS: no Access-Control-Allow-Origin".into()),
+    );
+    assert!(ev(&mut r, &mut d, "blocked").contains("Access-Control-Allow-Origin"));
+    r.finish_fetch(
+        &mut d,
+        reqs[2].id,
+        Ok(FetchResponse {
+            url: String::new(),
+            status: 0,
+            headers: Vec::new(),
+            body: String::new(),
+            kind: ResponseType::Opaque,
+        }),
+    );
+    assert_eq!(ev(&mut r, &mut d, "window.opaque"), "opaque,0,false,");
     r.finish_fetch(
         &mut d,
         reqs[0].id,
@@ -184,6 +215,7 @@ fn fetch_is_same_origin_and_resolves() {
             status: 200,
             headers: vec![("Content-Type".into(), "application/json".into())],
             body: "{\"answer\": 42}".into(),
+            kind: ResponseType::Basic,
         }),
     );
     assert_eq!(
@@ -344,11 +376,14 @@ fn xhr_round_trip_and_policy() {
          x.addEventListener('load', () => log.push('load:' + x.status + ':' + x.response.ok)); \
          x.onloadend = () => log.push('end:' + x.getResponseHeader('Content-Type')); \
          x.send('{}'); \
-         const y = new XMLHttpRequest(); y.open('GET', 'https://other.test/'); \
+         const y = new XMLHttpRequest(); y.open('GET', 'https://other.test/'); y.withCredentials = true; \
          y.onerror = () => log.push('blocked'); y.send();",
     );
     let fetches = r.take_fetches();
-    assert_eq!(fetches.len(), 1);
+    assert_eq!(fetches.len(), 2);
+    assert_eq!(fetches[1].credentials, Credentials::Include);
+    assert_eq!(fetches[0].credentials, Credentials::SameOrigin);
+    r.finish_fetch(&mut d, fetches[1].id, Err("CORS".into()));
     assert_eq!(fetches[0].url, "https://example.test/api");
     assert_eq!(fetches[0].method, "POST");
     assert_eq!(fetches[0].body.as_deref(), Some("{}"));
@@ -361,6 +396,7 @@ fn xhr_round_trip_and_policy() {
             status: 200,
             headers: vec![("Content-Type".into(), "application/json".into())],
             body: "{\"ok\":true}".into(),
+            kind: ResponseType::Basic,
         }),
     );
     assert_eq!(
