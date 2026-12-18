@@ -1,6 +1,6 @@
 //! Web platform APIs written in JavaScript on top of a few native helpers
-//! (`prelude.js`): `AbortController`,
-//! `structuredClone`, `dataset`, event subclasses, observers and `customElements`. Being ported to
+//! (`prelude.js`):
+//! `structuredClone`, `dataset`, observers and `customElements`. Being ported to
 //! Rust ([`crate::webapi`]) piece by piece.
 //!
 //! The helpers are handed to the prelude as one object and are not left on

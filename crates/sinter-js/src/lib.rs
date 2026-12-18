@@ -19,6 +19,7 @@ mod host;
 mod media;
 pub mod modules;
 mod prelude;
+mod targets;
 mod url_api;
 mod webapi;
 mod window;
@@ -163,6 +164,9 @@ impl Realm {
         };
         host.borrow_mut().protos = Some(protos);
         window::install(&mut ctx);
+        if let Err(e) = targets::install(&mut ctx) {
+            host::report(&ctx, &e);
+        }
         webapi::install(&mut ctx);
         url_api::install(&mut ctx);
         fetch_api::install(&mut ctx);

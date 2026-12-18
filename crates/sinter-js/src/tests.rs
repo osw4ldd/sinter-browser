@@ -537,6 +537,28 @@ fn web_platform_prelude() {
             "const c = new AbortController(); let seen = ''; c.signal.addEventListener('abort', () => seen += 'L'); c.signal.onabort = () => seen += 'H'; c.abort(); seen + c.signal.aborted + c.signal.reason.name",
             "HLtrueAbortError",
         ),
+        (
+            "class Bus extends EventTarget { constructor() { super(); this.n = 0; } } const bus = new Bus(); \
+             const busH = { handleEvent(e) { bus.n += 10; e.stopImmediatePropagation(); } }; \
+             bus.addEventListener('x', () => bus.n++, { once: true }); bus.addEventListener('x', busH); bus.addEventListener('x', () => bus.n += 100); \
+             bus.dispatchEvent(new Event('x')); bus.dispatchEvent(new Event('x')); bus.n + ' ' + (bus instanceof EventTarget)",
+            "21 true",
+        ),
+        (
+            "const de = new DOMException('m', 'NotFoundError'); [de instanceof Error, de.code, String(de), Object.prototype.toString.call(de)].join()",
+            "true,8,NotFoundError: m,[object DOMException]",
+        ),
+        (
+            "const a1 = new AbortController(), a2 = new AbortController(); const any = AbortSignal.any([a1.signal, a2.signal]); \
+             a2.abort('why'); [any.aborted, any.reason, AbortSignal.abort().reason.code, typeof AbortSignal.timeout(5).aborted].join()",
+            "true,why,20,boolean",
+        ),
+        (
+            "let threw = ''; try { KeyboardEvent('k') } catch (e) { threw = e.constructor.name } \
+             try { new AbortSignal() } catch (e) { threw += e.constructor.name } \
+             const me = new MouseEvent('click', { clientX: 5 }); [threw, me instanceof UIEvent, me.clientX, me.ctrlKey, MouseEvent.name].join()",
+            "TypeErrorTypeError,true,5,false,MouseEvent",
+        ),
         // structuredClone
         (
             "const o = { d: new Date(5), m: new Map([[1, { z: [1] }]]) }; o.self = o; const k = structuredClone(o); (k !== o) + ' ' + (k.self === k) + ' ' + k.d.getTime() + ' ' + k.m.get(1).z[0]",

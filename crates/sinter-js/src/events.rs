@@ -63,7 +63,7 @@ fn target_value(ctx: &mut Context, t: Target) -> JsValue {
     }
 }
 
-fn listener_options(ctx: &mut Context, v: &JsValue) -> JsResult<(bool, bool)> {
+pub(crate) fn listener_options(ctx: &mut Context, v: &JsValue) -> JsResult<(bool, bool)> {
     if let Some(o) = v.as_object() {
         let capture = o.get(JsString::from("capture"), ctx)?.to_boolean();
         let once = o.get(JsString::from("once"), ctx)?.to_boolean();
@@ -202,7 +202,7 @@ fn set_stop(this: &JsValue, ctx: &mut Context, level: u8) -> JsResult<JsValue> {
     Ok(JsValue::undefined())
 }
 
-fn stop_level(ctx: &mut Context, ev: &JsObject) -> u8 {
+pub(crate) fn stop_level(ctx: &mut Context, ev: &JsObject) -> u8 {
     let key = host(ctx).borrow().stop_key.clone();
     ev.get(key, ctx)
         .ok()
