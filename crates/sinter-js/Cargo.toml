@@ -11,6 +11,8 @@ license.workspace = true
 sinter-dom.workspace = true
 sinter-style.workspace = true
 boa_engine = { version = "0.22", default-features = false }
+# `Trace`/`Finalize` derives for native classes (boa_engine's own GC crate).
+boa_gc = "0.22"
 url = "2"
 # crypto.getRandomValues: the operating system's secure generator.
 getrandom = "0.3"

@@ -18,6 +18,7 @@ mod host;
 mod media;
 pub mod modules;
 mod prelude;
+mod webapi;
 mod window;
 mod xhr;
 
@@ -162,6 +163,7 @@ impl Realm {
         };
         host.borrow_mut().protos = Some(protos);
         window::install(&mut ctx);
+        webapi::install(&mut ctx);
         prelude::install(&mut ctx);
         Realm {
             ctx,

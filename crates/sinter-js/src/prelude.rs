@@ -1,7 +1,8 @@
 //! Web platform APIs written in JavaScript on top of a few native helpers
-//! (`prelude.js`): `URL`, `URLSearchParams`, `TextEncoder`/`TextDecoder`,
-//! `atob`/`btoa`, `crypto`, `AbortController`, `structuredClone`, `dataset`,
-//! event subclasses, `Headers`/`Request`/`Response`, observers and small globals.
+//! (`prelude.js`): `URL`, `URLSearchParams`, `AbortController`,
+//! `structuredClone`, `dataset`, event subclasses, `Headers`/`Request`/
+//! `Response`, `FormData`, observers and `customElements`. Being ported to
+//! Rust ([`crate::webapi`]) piece by piece.
 //!
 //! The helpers are handed to the prelude as one object and are not left on
 //! the global object. Parsing URLs and producing random bytes stay in Rust:

@@ -503,6 +503,15 @@ fn web_platform_prelude() {
             "functionfunctionfunctionobject24",
         ),
         ("new Image(3).tagName", "IMG"),
+        (
+            "const r = new TextEncoder().encodeInto('aü', new Uint8Array(2)); r.read + ',' + r.written",
+            "1,1",
+        ),
+        (
+            "screen.width + 'x' + screen.height + ' ' + (new Image() instanceof HTMLElement)",
+            "800x600 true",
+        ),
+        ("atob(btoa('\\u00ff\\u0000x')).length", "3"),
     ];
     for (src, want) in cases {
         assert_eq!(ev(&mut r, &mut d, src), *want, "{src}");
