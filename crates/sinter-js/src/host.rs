@@ -76,6 +76,8 @@ pub(crate) struct Host {
     pub current_script: Option<NodeId>,
     /// User Timing marks and measures.
     pub perf_entries: Vec<crate::perf::Entry>,
+    /// `CSSStyleSheet` objects of `<style>` elements.
+    pub sheets: HashMap<NodeId, JsObject>,
     pub next_fetch: u32,
     pub console: Vec<String>,
     /// Border boxes from the embedder's last layout, in document px.

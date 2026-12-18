@@ -1055,3 +1055,20 @@ fn images_fire_load() {
     r.run_timers(&mut d, later);
     assert_eq!(ev(&mut r, &mut d, "got.join()"), "a,window,true,new");
 }
+
+#[test]
+fn style_sheets_insert_rules() {
+    let (mut r, mut d) = realm("<head><style id=s>p{color:red}</style></head><p>x</p>");
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "const st = document.getElementById('s'); const sh = st.sheet; \
+             sh.insertRule('.a{color:blue}', 0); sh.insertRule('.b{color:green}', 1); sh.deleteRule(0); \
+             [sh === st.sheet, document.styleSheets.length, document.styleSheets[0].ownerNode === st, \
+              sh.cssRules.length, sh.cssRules[0].cssText, st.textContent, \
+              document.createElement('div').sheet].join('|')"
+        ),
+        "true|1|true|1|.b{color:green}|p{color:red}\n.b{color:green}|"
+    );
+}

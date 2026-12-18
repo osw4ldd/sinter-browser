@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 mod blob;
+mod cssom;
 mod dom;
 mod events;
 mod fetch_api;
@@ -207,6 +208,7 @@ impl Realm {
             pending_fetches: HashMap::new(),
             current_script: None,
             perf_entries: Vec::new(),
+            sheets: HashMap::new(),
             next_fetch: 0,
             console: Vec::new(),
             boxes: Arc::default(),
@@ -243,6 +245,9 @@ impl Realm {
         }
         webapi::install(&mut ctx);
         url_api::install(&mut ctx);
+        if let Err(e) = cssom::install(&mut ctx) {
+            host::report(&ctx, &e);
+        }
         if let Err(e) = blob::install(&mut ctx) {
             host::report(&ctx, &e);
         }

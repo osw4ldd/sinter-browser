@@ -148,8 +148,15 @@ loaded. Images now fire `load` (before the window's `load`, and as a task when a
 `src`/`srcset`) and report `complete`, `naturalWidth`/`naturalHeight` and `currentSrc`, but the
 placeholder stays because Next.js's hydration still fails with `TypeError: cannot convert
 'null' or 'undefined' to object` before that code runs. A real browser would show the same
-grey boxes after that error. Next step: locate the throw (boa `Error` objects carry no
-`stack`, so this needs the throw site from the engine).
+grey boxes after that error.
+
+The throw was found by wrapping `Object.*` on a local copy (errors created with `new Error()`
+carry a stack in boa; engine-thrown ones do not): styled-components reads
+`document.styleSheets` to find its `<style>` element's sheet. A minimal CSSOM
+(`style.sheet`, `document.styleSheets`, `CSSStyleSheet` with `cssRules`, `insertRule`,
+`deleteRule`, rules written back into the element's text) lets BBC hydrate with no errors.
+The story images are still grey after hydration: what removes the placeholder is the next
+thing to find (likely lazy loading through `IntersectionObserver`).
 
 Running inserted scripts also exposed a regression on react.dev: its Next.js chunks now
 loaded, hydration called `Node.isEqualNode`, which was missing, and Next.js replaced the page

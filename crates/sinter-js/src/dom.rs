@@ -814,6 +814,7 @@ pub(crate) fn node_proto(ctx: &mut Context) -> JsObject {
     // `<img>` state for scripts: every image counts as loaded (see
     // `script_element::queue_image_load`); natural size is the laid-out size.
     prop(ctx, &p, "complete", |_, _| Ok(true.into()), None);
+    prop(ctx, &p, "sheet", crate::cssom::sheet, None);
     prop(
         ctx,
         &p,
@@ -1294,6 +1295,13 @@ pub(crate) fn document_proto(ctx: &mut Context, node_proto: &JsObject) -> JsObje
             let n = with_doc(ctx, |d| head_or_body(d, id, "body"));
             Ok(wrap_opt(ctx, n))
         },
+        None,
+    );
+    prop(
+        ctx,
+        &p,
+        "styleSheets",
+        |ctx, _| crate::cssom::style_sheets(ctx),
         None,
     );
     prop(
