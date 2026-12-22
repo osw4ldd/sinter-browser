@@ -479,6 +479,10 @@ pub fn interpret_input_with(input: &str, search_prefix: &str) -> String {
     if s.starts_with("sinter:") {
         return s.to_owned();
     }
+    // `://settings` is short for `sinter://settings`.
+    if s.len() > 3 && s.starts_with("://") {
+        return format!("sinter{s}");
+    }
     if let Ok(u) = Url::parse(s)
         && matches!(u.scheme(), "https" | "http" | "file")
     {
@@ -724,6 +728,7 @@ mod tests {
             "https://html.duckduckgo.com/html/?q=c%2B%2B"
         );
         assert_eq!(interpret_input("sinter://welcome"), "sinter://welcome");
+        assert_eq!(interpret_input(" ://settings "), "sinter://settings");
         assert!(interpret_input(r"C:\pages\a.html").starts_with("file:///C:/pages/a.html"));
     }
 

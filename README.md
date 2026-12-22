@@ -50,7 +50,7 @@ the reading web: articles, news, Wikipedia, documentation, forums and search.
 | Platform | Windows 10/11 x64 only (the engine crates are platform-neutral; other shells may follow) |
 | Releases | None yet; build from source |
 | Daily use | Not recommended yet |
-| Tests | 174 unit tests; `cargo clippy` and `cargo deny` clean |
+| Tests | 175 unit tests; `cargo clippy` and `cargo deny` clean |
 
 Progress is tracked milestone by milestone in [docs/architecture.md](docs/architecture.md),
 with screenshots in [design/screenshots](design/screenshots).
@@ -183,8 +183,9 @@ Network options:
 | `--no-ech` | Do not use Encrypted Client Hello even when the site publishes a key |
 
 Click the shield in the address field to see how the current page was reached.
-Settings are kept in `%APPDATA%\Sinter\settings.txt` and can be changed at `sinter://settings`
-(Ctrl+,) or from the start page's Edit button.
+Settings are kept in `%APPDATA%\Sinter\settings.txt` and can be changed at `sinter://settings`:
+the gear button in the toolbar, Ctrl+, or `://settings` in the address field. The start page's
+Edit button has its own options. The theme can follow Windows or stay light or dark.
 
 Shortcuts:
 

@@ -116,6 +116,77 @@ h1 {
   font-weight: 600;
 }
 
+.stacked {
+  display: block;
+}
+
+.stacked .control {
+  display: block;
+  margin-top: 12px;
+}
+
+.choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.choices .seg {
+  padding: 7px 16px;
+  background-color: Canvas;
+  border: 1px solid ButtonBorder;
+  border-radius: 8px;
+}
+
+.choices .on {
+  background-color: AccentColor;
+  border-color: AccentColor;
+  color: AccentColorText;
+  font-weight: 600;
+}
+
+.wallpapers {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 16px;
+}
+
+.thumb {
+  display: block;
+  color: GrayText;
+  font-size: 13px;
+  line-height: 18px;
+  text-align: center;
+  text-decoration: none;
+}
+
+.swatch {
+  display: block;
+  height: 80px;
+  margin-bottom: 8px;
+  background-color: Canvas;
+  background-size: cover;
+  background-position: center;
+  border: 1px solid ButtonBorder;
+  border-radius: 8px;
+  color: GrayText;
+  font-size: 24px;
+  line-height: 76px;
+}
+
+.caption {
+  display: block;
+}
+
+.wallpapers .on {
+  color: CanvasText;
+  font-weight: 600;
+}
+
+.wallpapers .on .swatch {
+  border: 3px solid AccentColor;
+}
+
 .action {
   display: inline-block;
   padding: 8px 0;

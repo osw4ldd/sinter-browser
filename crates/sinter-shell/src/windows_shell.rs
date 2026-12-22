@@ -117,6 +117,7 @@ const ICON_FONT: &str = "Segoe Fluent Icons";
 const ICON_SHIELD: &str = "\u{EA18}";
 const ICON_RELOAD: &str = "\u{E72C}";
 const ICON_STOP: &str = "\u{E711}";
+const ICON_SETTINGS: &str = "\u{E713}";
 
 /// Safari window-control colors (close, minimize, zoom). These are Safari's
 /// identity colors and intentionally not theme-derived.
@@ -201,14 +202,25 @@ fn alpha(c: D2D1_COLOR_F, a: f32) -> D2D1_COLOR_F {
 }
 
 impl Theme {
-    fn load() -> Result<Self> {
+    fn load(appearance: settings::Appearance) -> Result<Self> {
         let s = UISettings::new()?;
-        let fg = s.GetColorValue(UIColorType::Foreground)?;
-        let dark = u32::from(fg.R) + u32::from(fg.G) + u32::from(fg.B) > 382;
+        let mut foreground = s.GetColorValue(UIColorType::Foreground)?;
+        let mut background = s.GetColorValue(UIColorType::Background)?;
+        let is_light =
+            |c: windows::UI::Color| u32::from(c.R) + u32::from(c.G) + u32::from(c.B) > 382;
+        let dark = match appearance {
+            settings::Appearance::System => is_light(foreground),
+            settings::Appearance::Light => false,
+            settings::Appearance::Dark => true,
+        };
+        // Windows' light and dark palettes are each other's foreground and background.
+        if dark != is_light(foreground) {
+            std::mem::swap(&mut foreground, &mut background);
+        }
         Ok(Theme {
             dark,
-            foreground: winrt_color(fg),
-            background: winrt_color(s.GetColorValue(UIColorType::Background)?),
+            foreground: winrt_color(foreground),
+            background: winrt_color(background),
             accent: winrt_color(s.GetColorValue(if dark {
                 UIColorType::AccentLight2
             } else {
@@ -1036,8 +1048,12 @@ impl App {
     fn navigate(&mut self, url: String) {
         // Settings links act in place and reload the built-in page that sent them.
         if url.starts_with("sinter://settings/") {
+            let appearance = self.settings.appearance;
             if self.settings.apply(&url) == settings::Action::Changed {
                 self.save_settings();
+                if self.settings.appearance != appearance {
+                    self.load_theme();
+                }
                 self.reload();
             }
             return;
@@ -1576,8 +1592,20 @@ impl App {
     }
 
     fn open_settings(&mut self) {
-        if self.browser.tab().url() != settings::SETTINGS_PAGE {
+        let is_settings = |t: &browser::Tab| t.url() == settings::SETTINGS_PAGE;
+        if is_settings(self.browser.tab()) {
+            return;
+        }
+        if let Some(i) = self.browser.tabs.iter().position(is_settings) {
+            self.browser.select(i);
+            self.switched_tab();
+        } else if self.browser.tab().url().starts_with("sinter:") {
             self.navigate(settings::SETTINGS_PAGE.to_owned());
+        } else {
+            // Keep the web page the user is on.
+            let req = self.browser.new_tab(settings::SETTINGS_PAGE.to_owned());
+            self.switched_tab();
+            self.start_load(req);
         }
     }
 
@@ -1768,6 +1796,7 @@ impl App {
             }
             Hit::CloseTab(i) => self.close_tab(i),
             Hit::NewTab => self.new_tab(),
+            Hit::Settings => self.open_settings(),
             Hit::Content => {
                 // Resolve the link before scripts can change the page under the pointer.
                 let link = self.link_at(&chrome, x, y);
@@ -2040,6 +2069,15 @@ impl App {
     }
 
     // --- rendering ---------------------------------------------------------
+
+    /// Re-reads the system colors under the chosen appearance.
+    fn load_theme(&mut self) {
+        if let Ok(theme) = Theme::load(self.settings.appearance) {
+            self.theme = theme;
+            self.apply_window_theme();
+            self.invalidate();
+        }
+    }
 
     fn apply_window_theme(&self) {
         let dark = BOOL::from(self.theme.dark);
@@ -2608,6 +2646,17 @@ impl App {
         let (cx, cy) = nt.center();
         p.line(cx - 7.0, cy, cx + 7.0, cy, 1.8, t.secondary());
         p.line(cx, cy - 7.0, cx, cy + 7.0, 1.8, t.secondary());
+
+        let gear = chrome.settings;
+        hover_fill(gear, Hit::Settings, true);
+        p.text(
+            ICON_SETTINGS,
+            gear,
+            ICON_FONT,
+            ui_font(16.0, 400),
+            t.secondary(),
+            true,
+        )?;
         Ok(())
     }
 
@@ -2935,22 +2984,21 @@ pub fn screenshot(
     };
     use windows::core::PCWSTR;
 
+    let saved = settings::Settings::default_path().map_or_else(settings::Settings::default, |p| {
+        settings::Settings::load(&p)
+    });
+    let built_in = |html: &str| crate::loader::Loaded {
+        location: url.to_owned(),
+        page: sinter_render::Page::new(html),
+        diag: None,
+        scripts: sinter_js::PageScripts::default(),
+    };
     let loaded = match url {
-        // Built-in start page, from the saved settings (seed 0 when random).
+        // Built-in pages, from the saved settings (seed 0 when random).
         settings::START_PAGE | settings::START_CUSTOMIZE => {
-            let saved = settings::Settings::default_path()
-                .map_or_else(settings::Settings::default, |p| {
-                    settings::Settings::load(&p)
-                });
-            crate::loader::Loaded {
-                location: url.to_owned(),
-                page: sinter_render::Page::new(
-                    &saved.start_page(url == settings::START_CUSTOMIZE, 0),
-                ),
-                diag: None,
-                scripts: sinter_js::PageScripts::default(),
-            }
+            built_in(&saved.start_page(url == settings::START_CUSTOMIZE, 0))
         }
+        settings::SETTINGS_PAGE => built_in(&saved.settings_page("")),
         _ => crate::loader::load(url, None),
     };
     let mut page = loaded.page;
@@ -3044,7 +3092,7 @@ pub fn screenshot(
         };
         let target = d2d.CreateWicBitmapRenderTarget(&bitmap, &props)?;
         let stroke = d2d.CreateStrokeStyle(&D2D1_STROKE_STYLE_PROPERTIES::default(), None)?;
-        let theme = Theme::load()?;
+        let theme = Theme::load(saved.appearance)?;
         let colors = ContentColors::for_page(Some(&page), &theme);
         let brush = target.CreateSolidColorBrush(&theme.foreground, None)?;
         let bitmaps: BitmapCache = RefCell::new(HashMap::new());
@@ -3463,10 +3511,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
             WM_SETTINGCHANGE => {
                 if let Some(app) = app_of(hwnd) {
-                    if let Ok(theme) = Theme::load() {
-                        app.theme = theme;
-                        app.apply_window_theme();
-                    }
+                    app.load_theme();
                     app.reduce_motion = reduce_motion_enabled();
                     app.invalidate();
                 }
@@ -3715,6 +3760,7 @@ pub fn run(
             reduce_motion: reduce_motion_enabled(),
             animation_tick: 0,
             smooth: None,
+            theme: Theme::load(settings.appearance)?,
             settings,
             settings_path,
             overrides,
@@ -3727,7 +3773,6 @@ pub fn run(
                 web: crate::web_fonts::Registry::default(),
             },
             target: None,
-            theme: Theme::load()?,
             cache: None,
             bitmaps: RefCell::new(HashMap::new()),
             viewport_h: 0.0,

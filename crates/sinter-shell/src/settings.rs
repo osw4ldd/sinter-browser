@@ -152,10 +152,40 @@ pub struct Favorite {
     pub title: String,
 }
 
+/// Window and built-in page appearance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Appearance {
+    /// Follow the Windows setting.
+    System,
+    Light,
+    Dark,
+}
+
+impl Appearance {
+    const ALL: [(Appearance, &'static str, &'static str); 3] = [
+        (Self::System, "system", "System"),
+        (Self::Light, "light", "Light"),
+        (Self::Dark, "dark", "Dark"),
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    fn from_key(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|a| a.1 == s).map(|a| a.0)
+    }
+}
+
 /// Persistent user settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     pub favorites: Vec<Favorite>,
+    pub appearance: Appearance,
     pub search: SearchEngine,
     /// ClientHello fragmentation (applies from the next launch).
     pub fragment: FragmentPolicy,
@@ -186,6 +216,7 @@ impl Default for Settings {
                     title: "ECH check".into(),
                 },
             ],
+            appearance: Appearance::System,
             search: SearchEngine::DuckDuckGo,
             fragment: FragmentPolicy::Auto,
             ech: true,
@@ -254,6 +285,9 @@ impl Settings {
                 continue;
             };
             match key.trim() {
+                "appearance" => {
+                    s.appearance = Appearance::from_key(value.trim()).unwrap_or(s.appearance);
+                }
                 "search" => s.search = SearchEngine::from_key(value.trim()).unwrap_or(s.search),
                 "fragment" => s.fragment = fragment_from_key(value.trim()).unwrap_or(s.fragment),
                 "ech" => s.ech = value.trim() != "off",
@@ -288,6 +322,7 @@ impl Settings {
     /// The `key=value` form read by [`Settings::parse`].
     pub fn serialize(&self) -> String {
         let mut out = String::from("# Sinter settings\n");
+        let _ = writeln!(out, "appearance={}", self.appearance.key());
         let _ = writeln!(out, "search={}", self.search.key());
         let _ = writeln!(out, "fragment={}", fragment_key(self.fragment));
         let on = |b: bool| if b { "on" } else { "off" };
@@ -347,6 +382,12 @@ impl Settings {
             "/set" => {
                 for (k, v) in &pairs {
                     match k.as_str() {
+                        "appearance" => {
+                            if let Some(a) = Appearance::from_key(v) {
+                                self.appearance = a;
+                                changed = true;
+                            }
+                        }
                         "search" => {
                             if let Some(e) = SearchEngine::from_key(v) {
                                 self.search = e;
@@ -587,18 +628,54 @@ impl Settings {
         };
         let segmented =
             |items: Vec<String>| format!("<span class=\"segmented\">{}</span>", items.concat());
-        let search = segmented(
-            SearchEngine::ALL
+        let on_off = |key: &str, on: bool| {
+            segmented(vec![
+                seg(on, format!("{SETTINGS_PAGE}/set?{key}=on"), "On"),
+                seg(!on, format!("{SETTINGS_PAGE}/set?{key}=off"), "Off"),
+            ])
+        };
+        let appearance = segmented(
+            Appearance::ALL
                 .into_iter()
-                .map(|e| {
+                .map(|(a, key, label)| {
                     seg(
-                        e == self.search,
-                        format!("{SETTINGS_PAGE}/set?search={}", e.key()),
-                        e.label(),
+                        a == self.appearance,
+                        format!("{SETTINGS_PAGE}/set?appearance={key}"),
+                        label,
                     )
                 })
                 .collect(),
         );
+        let search: String = SearchEngine::ALL
+            .into_iter()
+            .map(|e| {
+                seg(
+                    e == self.search,
+                    format!("{SETTINGS_PAGE}/set?search={}", e.key()),
+                    e.label(),
+                )
+            })
+            .collect();
+        let mut wallpapers = String::new();
+        for (key, label, image) in std::iter::once((RANDOM, "Random", None))
+            .chain(WALLPAPERS.into_iter().map(|w| (w.0, w.1, Some(w.2))))
+        {
+            let on = self.background && self.wallpaper == key;
+            let style = image.map_or_else(String::new, |svg| {
+                format!(
+                    "background-image: url('{}')",
+                    wallpaper_url(svg, Some((240, 150)))
+                )
+            });
+            let _ = write!(
+                wallpapers,
+                "<a class=\"thumb{}\" href=\"{SETTINGS_PAGE}/set?wallpaper={key}\"><span class=\"swatch\" style=\"{}\">{}</span><span class=\"caption\">{}</span></a>",
+                if on { " on" } else { "" },
+                esc(&style),
+                if image.is_none() { "\u{2928}" } else { "" },
+                esc(label)
+            );
+        }
         let fragment = segmented(
             [
                 (FragmentPolicy::Auto, "Auto"),
@@ -615,18 +692,47 @@ impl Settings {
             })
             .collect(),
         );
-        let ech = segmented(vec![
-            seg(self.ech, format!("{SETTINGS_PAGE}/set?ech=on"), "On"),
-            seg(!self.ech, format!("{SETTINGS_PAGE}/set?ech=off"), "Off"),
-        ]);
         let mut sections = String::new();
         sections.push_str(&group(
-            "General",
+            "Appearance",
             &[row(
+                "Theme",
+                "Colors of the window, built-in pages and sites that support dark mode.",
+                &appearance,
+            )],
+        ));
+        sections.push_str(&group(
+            "Search",
+            &[stacked_row(
                 "Search engine",
                 "Used when the address field holds words instead of an address.",
-                &search,
+                &format!("<div class=\"choices\">{search}</div>"),
             )],
+        ));
+        sections.push_str(&group(
+            "Start page",
+            &[
+                row(
+                    "Favorites",
+                    "Show your favorites when a new tab opens.",
+                    &on_off("start-favorites", self.show_favorites),
+                ),
+                row(
+                    "Privacy Report",
+                    "Show how Sinter protects your connections.",
+                    &on_off("start-privacy", self.show_privacy),
+                ),
+                row(
+                    "Background image",
+                    "Show a wallpaper behind the start page.",
+                    &on_off("background", self.background),
+                ),
+                stacked_row(
+                    "Wallpaper",
+                    "Random picks a different one each time.",
+                    &format!("<div class=\"wallpapers\">{wallpapers}</div>"),
+                ),
+            ],
         ));
         sections.push_str(&group(
             "Connection",
@@ -634,7 +740,7 @@ impl Settings {
                 row(
                     "Encrypted Client Hello",
                     "Hide the site name in the TLS handshake when the site publishes a key.",
-                    &ech,
+                    &on_off("ech", self.ech),
                 ),
                 row(
                     "ClientHello fragmentation",
@@ -660,6 +766,17 @@ impl Settings {
         if !favorites.is_empty() {
             sections.push_str(&group("Favorites", &favorites));
         }
+        sections.push_str(&group(
+            "About",
+            &[
+                row("Version", "Sinter for Windows", env!("CARGO_PKG_VERSION")),
+                row(
+                    "Source code",
+                    "Sinter is open source under the MIT and Apache 2.0 licenses.",
+                    "<a class=\"action\" href=\"https://github.com/osw4ldd/sinter-browser\">GitHub</a>",
+                ),
+            ],
+        ));
         let mut note = String::from("Connection settings apply the next time Sinter starts.");
         if !effective.is_empty() {
             let _ = write!(note, " {effective}");
@@ -703,6 +820,11 @@ fn row(title: &str, hint: &str, control: &str) -> String {
         esc(title),
         esc(hint)
     )
+}
+
+/// A row whose control sits below its label, for wide controls.
+fn stacked_row(title: &str, hint: &str, control: &str) -> String {
+    row(title, hint, control).replacen("class=\"row\"", "class=\"row stacked\"", 1)
 }
 
 fn group(title: &str, rows: &[String]) -> String {
@@ -886,5 +1008,28 @@ mod tests {
             SearchEngine::Yandex.query_prefix(),
             "https://yandex.com/search/?text="
         );
+    }
+
+    #[test]
+    fn settings_page_covers_appearance_and_start_page() {
+        let mut s = Settings::default();
+        assert_eq!(
+            s.apply("sinter://settings/set?appearance=dark"),
+            Action::Changed
+        );
+        assert_eq!(s.apply("sinter://settings/set?appearance=x"), Action::None);
+        assert_eq!(s.appearance, Appearance::Dark);
+        assert_eq!(Settings::parse(&s.serialize()), s);
+        s.apply("sinter://settings/set?wallpaper=tide");
+        let page = s.settings_page("");
+        for on in [
+            "seg on\" href=\"sinter://settings/set?appearance=dark\"",
+            "seg on\" href=\"sinter://settings/set?start-favorites=on\"",
+            "seg on\" href=\"sinter://settings/set?ech=on\"",
+            "thumb on\" href=\"sinter://settings/set?wallpaper=tide\"",
+        ] {
+            assert!(page.contains(on), "{on}");
+        }
+        assert!(page.contains(env!("CARGO_PKG_VERSION")));
     }
 }

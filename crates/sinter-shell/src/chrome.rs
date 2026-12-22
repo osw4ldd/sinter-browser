@@ -64,6 +64,7 @@ pub enum Hit {
     Tab(usize),
     CloseTab(usize),
     NewTab,
+    Settings,
     Content,
 }
 
@@ -92,6 +93,7 @@ pub struct Chrome {
     pub forward: R,
     pub tabs: Vec<TabSlot>,
     pub new_tab: R,
+    pub settings: R,
     pub sidebar: Option<R>,
     pub content: R,
 }
@@ -128,7 +130,8 @@ impl Chrome {
         };
         let back = button_at(nav_x);
         let forward = button_at(nav_x + BUTTON + 4.0);
-        let new_tab = button_at(width - 16.0 - BUTTON);
+        let settings = button_at(width - 16.0 - BUTTON);
+        let new_tab = button_at(settings.x - 4.0 - BUTTON);
 
         let region_x = forward.right() + 16.0;
         let region_w = (new_tab.x - 12.0 - region_x).max(0.0);
@@ -190,6 +193,7 @@ impl Chrome {
             forward,
             tabs: slots,
             new_tab,
+            settings,
             sidebar: sidebar_r,
             content: R::new(
                 content_x,
@@ -236,6 +240,7 @@ impl Chrome {
                 (self.back, Hit::Back),
                 (self.forward, Hit::Forward),
                 (self.new_tab, Hit::NewTab),
+                (self.settings, Hit::Settings),
             ] {
                 if r.contains(x, y) {
                     return h;
@@ -295,6 +300,8 @@ mod tests {
         assert_eq!(c.hit(c.lights[2].center().0, y), Hit::Zoom);
         assert_eq!(c.hit(c.back.center().0, y), Hit::Back);
         assert_eq!(c.hit(c.new_tab.center().0, y), Hit::NewTab);
+        assert_eq!(c.hit(c.settings.center().0, y), Hit::Settings);
+        assert!(c.settings.right() < c.width);
         assert_eq!(c.hit(400.0, 2.0), Hit::Caption);
         assert_eq!(c.hit(300.0, 400.0), Hit::Content);
         assert_eq!(c.hit(100.0, 400.0), Hit::None, "sidebar");
