@@ -96,7 +96,7 @@ Details are in [What works today](#what-works-today) and
 | Platform | Windows 10/11 x64 only (the engine crates are platform-neutral; other shells may follow) |
 | Releases | None yet; build from source |
 | Daily use | Not recommended yet |
-| Tests | 179 unit tests; `cargo clippy` and `cargo deny` clean |
+| Tests | 180 unit tests; `cargo clippy` and `cargo deny` clean |
 
 Progress is tracked milestone by milestone in [docs/architecture.md](docs/architecture.md),
 with screenshots in [design/screenshots](design/screenshots).
@@ -156,7 +156,9 @@ Being honest about the gaps matters more than a long feature list:
   (a live `IntersectionObserver` and `ResizeObserver`, `FileReader`, Web Workers, IndexedDB,
   WebSocket, Canvas, WebGL) are missing, so sites built on
   large JavaScript frameworks usually fail or show an empty page.
-- **Speed of heavy scripts.** boa is an interpreter without a JIT; script-heavy pages are slow.
+- **Speed of heavy scripts.** boa is an interpreter without a JIT, and it compiles every function
+  of a script up front; script-heavy pages are slow. Measurements and plans are in
+  [docs/js-performance.md](docs/js-performance.md).
 - **Video and audio** are not supported. Protected streaming (DRM) is not planned.
 - **Logins on modern sites.** POST forms and saved cookies work, but many sign-in pages are
   built with JavaScript Sinter cannot run yet, or need captchas or file uploads.
@@ -308,7 +310,8 @@ Unless you state otherwise, any contribution you submit for inclusion is dual-li
 same way, without additional terms.
 
 Third-party dependencies keep their own licenses; see
-[THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md). The user-agent stylesheet follows the
+[THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md). `vendor/boa_ast` is a patched copy of boa's
+syntax tree crate ([what changed](vendor/boa_ast/SINTER.md)). The user-agent stylesheet follows the
 WHATWG HTML Living Standard's rendering section, available under
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The Rust logo is by the Rust
 Foundation, also under CC BY 4.0. The site logos in `crates/sinter-shell/pages/icons` belong to

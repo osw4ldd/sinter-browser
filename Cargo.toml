@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -37,6 +38,10 @@ missing_debug_implementations = "warn"
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "deny"
 all = { level = "warn", priority = -1 }
+
+# See vendor/boa_ast/SINTER.md: indexed scope lookups for large scripts.
+[patch.crates-io]
+boa_ast = { path = "vendor/boa_ast" }
 
 [profile.dev]
 # Full debug info for boa_engine and friends made PDBs huge (GBs under target/);

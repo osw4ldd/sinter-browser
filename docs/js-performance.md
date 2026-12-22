@@ -197,3 +197,43 @@ connection-pool index underflowed in `sinter-net` when a host had no idle connec
 
 Raw data from this run (benchmark sources, per-run JSON and screenshots) stays outside the
 repository.
+
+## 9. Loading a bundle: preparation, not execution (2026-12-22)
+
+A JIT speeds up code that runs for a long time. To see what it could give page loads, YouTube's
+bundles were timed in three phases with boa 0.22 (release build without LTO, one run each):
+
+| File | Parse + scopes | Compile to bytecode | Run (stops at the first missing DOM global) |
+|---|---:|---:|---:|
+| YouTube base module, 8.64 MB | 21,602 ms | 13,351 ms | 1 ms |
+| YouTube second module, 1.07 MB | 952 ms | 747 ms | 10 ms |
+
+V8 without its JIT prepares the same files in 202 ms and 32 ms, because it compiles functions
+only when they are first called. The run column does not include the work a complete DOM would
+allow, but preparation alone was 35 s. A JIT would not have changed it.
+
+Sampling showed the cause: `boa_ast::Scope` searched its bindings linearly, comparing strings.
+Bundles declare thousands of names in one function, so the cost was quadratic: 42 % of parsing
+and 71 % of compiling the second module. `vendor/boa_ast` adds a hash index to scopes with more
+than 8 bindings:
+
+| File | Parse + scopes | Compile | Total before → after |
+|---|---:|---:|---:|
+| 8.64 MB | 3,159 ms | 2,173 ms | 35.0 s → 5.3 s |
+| 1.07 MB | 417 ms | 168 ms | 1.70 s → 0.59 s |
+
+On the live site (debug build with optimized dependencies, one run each, a build running at the
+same time), script time on youtube.com fell from 48.8 s to 2.8 s and the whole headless run from
+80 s to 17 s. The page still shows only its skeleton: the errors in section 4 remain.
+
+A faster allocator (mimalloc, tried outside the repository) made no difference.
+
+Next, in this order:
+
+1. **Lazy compilation:** compile a function's bytecode on its first call. Parsing and early
+   errors stay eager. Removes most of the remaining compile time. Also discussed upstream in
+   boa issue 5522.
+2. **Parser allocations and character classification**, the top entries of the new profile.
+3. **Object allocation and classes**, the slowest part of execution in the microbenchmarks.
+4. **A baseline JIT** only after that, and only if profiles show time in hot loops. It needs
+   generated machine code, which means `unsafe` and a larger attack surface.

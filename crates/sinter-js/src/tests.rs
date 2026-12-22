@@ -1113,3 +1113,21 @@ fn slow_timers_yield_to_the_embedder() {
         "the rest run later"
     );
 }
+
+/// Scopes with many names use the hash index of the vendored `boa_ast`.
+#[test]
+fn large_scopes_resolve_names() {
+    let (mut r, mut d) = realm("<p>x</p>");
+    let names: String = (0..200).map(|i| format!("var v{i} = {i};")).collect();
+    let src = format!(
+        "(function () {{ {names} let l = 'let'; const c = 'const'; var v7 = 70; \
+           function inner(v3) {{ v9 = 'set'; {{ let v5 = 'block'; var s = v5; }} \
+             return [v3, v5, s, v7, v9, v199, l, c, typeof v200]; }} \
+           let err = ''; try {{ c = 1 }} catch (e) {{ err = e.name }} \
+           return inner('arg').concat(err, eval('v42')).join('|'); }})()"
+    );
+    assert_eq!(
+        ev(&mut r, &mut d, &src),
+        "arg|5|block|70|set|199|let|const|undefined|TypeError|42"
+    );
+}
