@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <title>Sinter</title>
+  <defs>
+    <linearGradient id="bg" x1="16" y1="16" x2="496" y2="496" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2C2623"/>
+      <stop offset="100%" stop-color="#1A1715"/>
+    </linearGradient>
+    <radialGradient id="glowHalf" cx="288" cy="224" r="216" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E85A10"/>
+      <stop offset="48%" stop-color="#B4330E"/>
+      <stop offset="85%" stop-color="#6B1B08"/>
+      <stop offset="100%" stop-color="#4D1306"/>
+    </radialGradient>
+    <linearGradient id="band" x1="311" y1="201" x2="366" y2="146" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FCAC48"/>
+      <stop offset="55%" stop-color="#FECB76"/>
+      <stop offset="100%" stop-color="#FFE3A3"/>
+    </linearGradient>
+    <linearGradient id="molten" x1="112" y1="368" x2="404" y2="144" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#B4330E"/>
+      <stop offset="35%" stop-color="#F97316"/>
+      <stop offset="72%" stop-color="#FCB54E"/>
+      <stop offset="100%" stop-color="#FFE3A3"/>
+    </linearGradient>
+    <clipPath id="ring"><circle cx="256" cy="256" r="208"/></clipPath>
+  </defs>
+
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#bg)"/>
+  <rect x="18" y="18" width="476" height="476" rx="110" fill="none" stroke="#453C37" stroke-width="4"/>
+
+  <circle cx="256" cy="256" r="208" fill="#120F0D"/>
+  <g clip-path="url(#ring)">
+    <path d="M 104 372 C 212 372 292 316 256 256 C 220 196 300 140 408 140 L 480 140 L 480 480 L 104 480 Z" fill="url(#glowHalf)"/>
+    <path d="M 40 372 L 104 372 C 212 372 292 316 256 256 C 220 196 300 140 408 140 L 480 140" fill="none" stroke="url(#molten)" stroke-width="72"/>
+  </g>
+</svg>

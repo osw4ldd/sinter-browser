@@ -66,8 +66,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
     DispatchMessageW, GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW, IDC_ARROW,
-    IDC_HAND, IDC_IBEAM, IsZoomed, KillTimer, LoadCursorW, MSG, NCCALCSIZE_PARAMS, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SM_CXPADDEDBORDER, SM_CYSIZEFRAME,
+    IDC_HAND, IDC_IBEAM, IsZoomed, KillTimer, LoadCursorW, LoadIconW, MSG, NCCALCSIZE_PARAMS,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXPADDEDBORDER, SM_CYSIZEFRAME,
     SPI_GETCLIENTAREAANIMATION, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
@@ -77,7 +77,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_PAINT, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW,
     WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_VISIBLE,
 };
-use windows::core::{BOOL, HSTRING, Result, w};
+use windows::core::{BOOL, HSTRING, PCWSTR, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::browser::{self, Browser, LoadRequest};
@@ -118,6 +118,8 @@ const ICON_FONT: &str = "Segoe Fluent Icons";
 const ICON_SHIELD: &str = "\u{EA18}";
 const ICON_RELOAD: &str = "\u{E72C}";
 const ICON_STOP: &str = "\u{E711}";
+/// Resource id of the application icon (see `build.rs`).
+const ICON_RESOURCE: usize = 1;
 const ICON_SETTINGS: &str = "\u{E713}";
 
 /// Safari window-control colors (close, minimize, zoom). These are Safari's
@@ -3828,6 +3830,9 @@ pub fn run(
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wndproc),
             hInstance: instance.into(),
+            // The icon build.rs embeds; Windows picks the small size from the same group.
+            hIcon: LoadIconW(Some(instance.into()), PCWSTR(ICON_RESOURCE as *const u16))
+                .unwrap_or_default(),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             lpszClassName: class,
             ..Default::default()

@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <title>Sinter</title>
+  <defs>
+    <linearGradient id="bg" x1="16" y1="16" x2="496" y2="496" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2C2623"/>
+      <stop offset="100%" stop-color="#1A1715"/>
+    </linearGradient>
+    <radialGradient id="glowHalf" cx="288" cy="224" r="216" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E85A10"/>
+      <stop offset="48%" stop-color="#B4330E"/>
+      <stop offset="85%" stop-color="#6B1B08"/>
+      <stop offset="100%" stop-color="#4D1306"/>
+    </radialGradient>
+    <linearGradient id="band" x1="311" y1="201" x2="366" y2="146" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FCAC48"/>
+      <stop offset="55%" stop-color="#FECB76"/>
+      <stop offset="100%" stop-color="#FFE3A3"/>
+    </linearGradient>
+    <linearGradient id="molten" x1="112" y1="368" x2="404" y2="144" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#B4330E"/>
+      <stop offset="35%" stop-color="#F97316"/>
+      <stop offset="72%" stop-color="#FCB54E"/>
+      <stop offset="100%" stop-color="#FFE3A3"/>
+    </linearGradient>
+    <clipPath id="ring"><circle cx="256" cy="256" r="166"/></clipPath>
+  </defs>
+
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#bg)"/>
+  <rect x="18" y="18" width="476" height="476" rx="110" fill="none" stroke="#453C37" stroke-width="4"/>
+
+  <circle cx="256" cy="256" r="184" fill="#171412"/>
+  <path d="M 108.1 365.5 C 196 374 306 316 256 256 C 206 196 316 138 403.9 146.6 A 184 184 0 0 1 108.1 365.5 Z" fill="url(#glowHalf)" clip-path="url(#ring)"/>
+  <circle cx="256" cy="256" r="184" fill="none" stroke="#3B322D" stroke-width="3"/>
+
+  <g>
+    <circle cx="111.9" cy="315.7" r="4.4" fill="#BC6D47"/>
+    <circle cx="105.3" cy="296.4" r="4.9" fill="#C65526"/>
+    <circle cx="101.3" cy="276.4" r="5.4" fill="#D14A14"/>
+    <circle cx="100.0" cy="256.0" r="6.0" fill="#E05914"/>
+    <circle cx="101.3" cy="235.6" r="6.6" fill="#EE6715"/>
+    <circle cx="105.3" cy="215.6" r="7.2" fill="#F97316"/>
+    <circle cx="111.9" cy="196.3" r="7.8" fill="#FA7B1C"/>
+    <circle cx="120.9" cy="178.0" r="8.4" fill="#FA8323"/>
+    <circle cx="132.2" cy="161.0" r="8.9" fill="#FB8C2B"/>
+    <circle cx="145.7" cy="145.7" r="9.4" fill="#FB9433"/>
+    <circle cx="161.0" cy="132.2" r="9.8" fill="#FC9C3A"/>
+    <circle cx="178.0" cy="120.9" r="10.1" fill="#FCA441"/>
+    <circle cx="196.3" cy="111.9" r="10.3" fill="#FCAC48"/>
+
+    <circle cx="196.3" cy="400.1" r="4.4" fill="#BC6D47"/>
+    <circle cx="215.6" cy="406.7" r="4.9" fill="#C65526"/>
+    <circle cx="235.6" cy="410.7" r="5.4" fill="#D14A14"/>
+    <circle cx="256.0" cy="412.0" r="6.0" fill="#E05914"/>
+    <circle cx="276.4" cy="410.7" r="6.6" fill="#EE6715"/>
+    <circle cx="296.4" cy="406.7" r="7.2" fill="#F97316"/>
+    <circle cx="315.7" cy="400.1" r="7.8" fill="#FA7B1C"/>
+    <circle cx="334.0" cy="391.1" r="8.4" fill="#FA8323"/>
+    <circle cx="351.0" cy="379.8" r="8.9" fill="#FB8C2B"/>
+    <circle cx="366.3" cy="366.3" r="9.4" fill="#FB9433"/>
+    <circle cx="379.8" cy="351.0" r="9.8" fill="#FC9C3A"/>
+    <circle cx="391.1" cy="334.0" r="10.1" fill="#FCA441"/>
+    <circle cx="400.1" cy="315.7" r="10.3" fill="#FCAC48"/>
+
+    <path d="M 215.6 105.3 A 156 156 0 0 1 406.7 296.4" fill="none" stroke="url(#band)" stroke-width="20" stroke-linecap="round"/>
+  </g>
+
+  <path d="M 104.4 360.2 C 184 362 267 306.7 237.6 271.4 C 171 191.5 302 122 394.4 134.8 A 184 184 0 0 1 412.4 159.0 C 330 156 243.7 203.8 274.4 240.6 C 341 320.5 208 386 112.0 370.5 A 184 184 0 0 1 104.4 360.2 Z" fill="url(#molten)" clip-path="url(#ring)"/>
+</svg>
