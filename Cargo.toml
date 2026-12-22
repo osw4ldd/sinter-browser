@@ -46,6 +46,11 @@ debug = "line-tables-only"
 # full rebuilds of the workspace crates are fast enough without them.
 incremental = false
 
+# Optimized dependencies: the JavaScript engine and the image, font and TLS code
+# are too slow for real pages without it. Workspace crates stay unoptimized.
+[profile.dev.package."*"]
+opt-level = 2
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

@@ -50,7 +50,7 @@ the reading web: articles, news, Wikipedia, documentation, forums and search.
 | Platform | Windows 10/11 x64 only (the engine crates are platform-neutral; other shells may follow) |
 | Releases | None yet; build from source |
 | Daily use | Not recommended yet |
-| Tests | 170 unit tests; `cargo clippy` and `cargo deny` clean |
+| Tests | 174 unit tests; `cargo clippy` and `cargo deny` clean |
 
 Progress is tracked milestone by milestone in [docs/architecture.md](docs/architecture.md),
 with screenshots in [design/screenshots](design/screenshots).
@@ -73,7 +73,7 @@ with screenshots in [design/screenshots](design/screenshots).
   grid (via taffy), tables, `overflow` clipping and scroll containers, `z-index`.
 - Media queries, web fonts (`@font-face` with WOFF2/WOFF/TTF/OTF) and installed fonts,
   backgrounds (colors, images, linear gradients), rounded corners.
-- Images: PNG, JPEG, GIF, WebP and SVG.
+- Images: PNG, JPEG, GIF, WebP and SVG, including inline `<svg>` with CSS `fill` and `stroke`.
 
 **Scripting** (boa, a JavaScript engine written in Rust)
 - Classic scripts and ES modules (`import`/`export`).

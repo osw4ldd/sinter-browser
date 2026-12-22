@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod forms;
+mod inline_svg;
 pub mod text_index;
 pub mod webfont;
 
@@ -765,6 +766,10 @@ pub struct Page {
     base: Option<url::Url>,
     /// Images by absolute URL.
     images: HashMap<String, ImageEntry>,
+    /// Inline `<svg>` drawings by element, and the decoded ones by document
+    /// (icons repeat, and restyling usually leaves them unchanged).
+    drawings: HashMap<NodeId, ImageRef>,
+    decoded_svgs: HashMap<String, Option<ImageRef>>,
     /// Web font files by URL: `None` while loading or after failing.
     fonts: HashMap<String, FontEntry>,
 }
@@ -783,7 +788,7 @@ impl Page {
     pub fn new(html: &str) -> Self {
         let doc = Document::parse_html(html);
         let styled = sinter_style::resolve(&doc);
-        Page {
+        let mut page = Page {
             styled_generation: doc.generation(),
             doc,
             styled,
@@ -791,7 +796,33 @@ impl Page {
             sheets: HashMap::new(),
             base: None,
             images: HashMap::new(),
+            drawings: HashMap::new(),
+            decoded_svgs: HashMap::new(),
             fonts: HashMap::new(),
+        };
+        page.draw_inline_svgs();
+        page
+    }
+
+    /// Rasterizes the inline `<svg>` elements of the current styled tree.
+    fn draw_inline_svgs(&mut self) {
+        let mut old = std::mem::take(&mut self.decoded_svgs);
+        self.drawings.clear();
+        for (node, xml) in inline_svg::collect(&self.doc, &self.styled.root) {
+            let image = match self.decoded_svgs.get(&xml) {
+                Some(i) => i.clone(),
+                None => {
+                    let i = old.remove(&xml).unwrap_or_else(|| {
+                        let decoded = sinter_image::decode(xml.as_bytes()).ok()?;
+                        Some(ImageRef(Arc::new(decoded)))
+                    });
+                    self.decoded_svgs.insert(xml, i.clone());
+                    i
+                }
+            };
+            if let Some(i) = image {
+                self.drawings.insert(node, i);
+            }
         }
     }
 
@@ -917,6 +948,9 @@ impl Page {
     }
 
     fn image_for(&self, node: NodeId) -> Option<ImageRef> {
+        if let Some(i) = self.drawings.get(&node) {
+            return Some(i.clone());
+        }
         self.ready_image(&self.image_url(node)?)
     }
 
@@ -1058,6 +1092,7 @@ impl Page {
         let (w, h) = self.viewport;
         self.styled = sinter_style::resolve_with_sheets(&self.doc, w, h, &self.sheets);
         self.styled_generation = self.doc.generation();
+        self.draw_inline_svgs();
     }
 
     /// Updates the viewport used for `vw`/`vh`; re-resolves styles when it changed.

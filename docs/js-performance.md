@@ -171,10 +171,23 @@ it did not turned up four engine gaps:
 4. boa was built without Annex B, so `String.prototype.substr`, `escape` and friends were
    missing (BBC's URL parser uses `substr`). The `annex-b` feature is now on.
 
-With these the placeholders are removed, but hydration now reaches a component whose
-`useSubscriptionContext()` returns `undefined` (`Cannot destructure 'undefined' value`),
-Next.js switches to its error page, and BBC renders blank. Next step: find why that
-context has no provider (or why its default is used).
+With these BBC hydrates and shows its story images. (A blank page with `Cannot destructure
+'undefined' value`, noted here earlier, came from the test setup: BBC looks up its page data by
+URL, and the local copy ran from a `file:` address. The live site was not affected.)
+
+Settling is also capped at 30 s, and `Realm::run_timers` starts no further timer after 1 s, so
+pages with slow or endless timers finish. Dependencies are now optimized in debug builds.
+
+**Logo and icons.** Inline `<svg>` was laid out but never painted. Each outermost element is
+now serialized with the page's computed `fill`, `stroke` and `color` and drawn as an image.
+BBC's logo also needed the CSS-wide keywords `unset` and `initial` (`a { color: unset }`).
+
+**GitHub and docs.rs** ended with 0x80070057 because DirectWrite rejects `font-size: 0`; such
+text is now skipped, and both render.
+
+Still open: a debug build does not finish The Verge with scripts within 100 s. Its hydration
+fails on the missing `Intl`, and Next.js then renders its error path. What takes the time after
+that has not been measured.
 
 Running inserted scripts also exposed a regression on react.dev: its Next.js chunks now
 loaded, hydration called `Node.isEqualNode`, which was missing, and Next.js replaced the page

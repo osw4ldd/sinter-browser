@@ -169,6 +169,7 @@ async fn fetch_sheet(base: &Url, href: &str) -> Option<String> {
             let css = resp.mime().is_none_or(|m| m == "text/css");
             (resp.status == 200 && css).then(|| resp.text())
         }
+        "data" => data_text(url),
         _ => None,
     }
 }
@@ -184,8 +185,16 @@ async fn fetch_script(base: &Url, src: &str) -> Option<String> {
                 .ok()?;
             (resp.status == 200).then(|| resp.text())
         }
+        "data" => data_text(url),
         _ => None,
     }
+}
+
+/// Text of a `data:` stylesheet or script.
+fn data_text(mut url: Url) -> Option<String> {
+    url.set_fragment(None);
+    let bytes = decode_data_url(url.as_str())?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// The page's scripts in document order, external ones fetched concurrently,

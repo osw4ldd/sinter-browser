@@ -146,6 +146,19 @@ pub const RIGHT: usize = 1;
 pub const BOTTOM: usize = 2;
 pub const LEFT: usize = 3;
 
+/// SVG paint (`fill`, `stroke`) of inline drawings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SvgPaint {
+    /// Not set: the SVG default applies.
+    Initial,
+    None,
+    Color(Color),
+    /// The element's own `color`.
+    CurrentColor,
+    /// `url(#…)`: left to the SVG renderer.
+    Reference,
+}
+
 /// Computed values for one element (text nodes share their parent's).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ComputedStyle {
@@ -165,6 +178,9 @@ pub struct ComputedStyle {
     pub visible: bool,
     /// `list-style-type` (inherited).
     pub list_style: ListStyle,
+    /// SVG `fill` and `stroke` (inherited).
+    pub fill: SvgPaint,
+    pub stroke: SvgPaint,
     // Not inherited.
     pub background: Color,
     pub margin: Sides<Length>,
@@ -200,6 +216,8 @@ impl ComputedStyle {
         underline: false,
         visible: true,
         list_style: ListStyle::Disc,
+        fill: SvgPaint::Initial,
+        stroke: SvgPaint::Initial,
         background: Color::TRANSPARENT,
         margin: [Length::Px(0.0); 4],
         padding: [Length::Px(0.0); 4],
@@ -228,6 +246,8 @@ impl ComputedStyle {
             underline: parent.underline,
             visible: parent.visible,
             list_style: parent.list_style,
+            fill: parent.fill,
+            stroke: parent.stroke,
             link: parent.link,
             ..ComputedStyle::INITIAL
         }
@@ -531,10 +551,27 @@ impl Resolver<'_> {
 
     fn apply_presentational_hints(&self, el: NodeId, s: &mut ComputedStyle) {
         // Presentational hints (HTML §15.4.3): lowest author precedence.
+        for (name, paint) in [("fill", &mut s.fill), ("stroke", &mut s.stroke)] {
+            if let Some(v) = self.doc.attr(el, name)
+                && let Some(d) = css::parse_declaration_list(&format!("{name}:{v}")).first()
+                && let Some(p) = svg_paint(&d.value)
+            {
+                *paint = p;
+            }
+        }
         if matches!(
             self.doc.local_name(el),
             Some(
-                "img" | "video" | "canvas" | "iframe" | "embed" | "object" | "table" | "td" | "th"
+                "img"
+                    | "svg"
+                    | "video"
+                    | "canvas"
+                    | "iframe"
+                    | "embed"
+                    | "object"
+                    | "table"
+                    | "td"
+                    | "th"
             )
         ) {
             let dim = |name| {
@@ -542,14 +579,15 @@ impl Resolver<'_> {
                 if let Some(p) = v.strip_suffix('%') {
                     return p.parse::<f32>().ok().map(|p| Length::Percent(p / 100.0));
                 }
+                // SVG lengths may have units.
+                if let Some(e) = v.strip_suffix("em").filter(|_| !v.ends_with("rem")) {
+                    return e.parse::<f32>().ok().map(|e| Length::Px(e * s.font_size));
+                }
                 v.parse::<f32>().ok().filter(|n| *n >= 0.0).map(Length::Px)
             };
-            if let Some(w) = dim("width") {
-                s.width = w;
-            }
-            if let Some(h) = dim("height") {
-                s.height = h;
-            }
+            let (w, h) = (dim("width"), dim("height"));
+            s.width = w.unwrap_or(s.width);
+            s.height = h.unwrap_or(s.height);
         }
     }
 
@@ -951,9 +989,18 @@ fn line_height_from(v: &Value, em: f32, rem: &Units) -> Option<LineHeight> {
 fn apply(s: &mut ComputedStyle, parent: &ComputedStyle, rem: &Units, d: &Declaration) {
     let v = d.value.as_slice();
     let em = s.font_size;
-    if ident(v) == Some("inherit") {
-        inherit_property(s, parent, &d.name);
-        return;
+    // CSS-wide keywords.
+    match ident(v) {
+        Some("inherit") => return copy_property(s, parent, &d.name),
+        Some("unset") => return copy_property(s, &ComputedStyle::inherit(parent), &d.name),
+        Some("initial") => {
+            let initial = ComputedStyle {
+                display: Display::Inline,
+                ..ComputedStyle::INITIAL
+            };
+            return copy_property(s, &initial, &d.name);
+        }
+        _ => {}
     }
     let length = |x: &Value| parse_length(x, em, rem, true);
     let set_side = |arr: &mut Sides<Length>, i: usize, auto: bool| {
@@ -995,6 +1042,8 @@ fn apply(s: &mut ComputedStyle, parent: &ComputedStyle, rem: &Units, d: &Declara
                 };
             }
         }
+        "fill" => s.fill = svg_paint(v).unwrap_or(s.fill),
+        "stroke" => s.stroke = svg_paint(v).unwrap_or(s.stroke),
         "visibility" => match ident(v) {
             Some("visible") => s.visible = true,
             Some("hidden" | "collapse") => s.visible = false,
@@ -1192,9 +1241,45 @@ fn side_index(side: &str) -> usize {
     }
 }
 
-fn inherit_property(s: &mut ComputedStyle, p: &ComputedStyle, name: &str) {
+/// `fill` / `stroke` value; `None` when it is not a paint.
+fn svg_paint(v: &[Value]) -> Option<SvgPaint> {
+    match v {
+        [Value::Ident(k)] if k.eq_ignore_ascii_case("none") => Some(SvgPaint::None),
+        [Value::Function(f, _), ..] if f == "url" => Some(SvgPaint::Reference),
+        [x] => parse_color(x).map(|c| match c {
+            Color::CurrentColor => SvgPaint::CurrentColor,
+            c => SvgPaint::Color(c),
+        }),
+        _ => None,
+    }
+}
+
+/// Sets property `name` of `s` to its value in `p`.
+fn copy_property(s: &mut ComputedStyle, p: &ComputedStyle, name: &str) {
+    if let Some((prop, side)) = name.rsplit_once('-')
+        && matches!(side, "top" | "right" | "bottom" | "left")
+    {
+        let i = side_index(side);
+        match prop {
+            "margin" => s.margin[i] = p.margin[i],
+            "padding" => s.padding[i] = p.padding[i],
+            "border" => s.border_width[i] = p.border_width[i],
+            _ => {}
+        }
+        return;
+    }
     match name {
+        "display" => s.display = p.display,
+        "height" => s.height = p.height,
+        "max-width" => s.max_width = p.max_width,
+        "font-style" => s.italic = p.italic,
+        "visibility" => s.visible = p.visible,
+        "white-space" => s.white_space = p.white_space,
+        "border" | "border-width" => s.border_width = p.border_width,
+        "border-radius" => s.border_radius = p.border_radius,
         "color" => s.color = p.color,
+        "fill" => s.fill = p.fill,
+        "stroke" => s.stroke = p.stroke,
         "font-size" => s.font_size = p.font_size,
         "font-weight" => s.font_weight = p.font_weight,
         "font-family" => s.font_family = p.font_family,
@@ -1425,5 +1510,20 @@ mod tests {
         let a = find(&s.root, &doc, "a").unwrap();
         assert_eq!(a.style.color, Color::LinkText);
         assert!(a.style.underline);
+    }
+
+    #[test]
+    fn css_wide_keywords() {
+        let doc = "<!doctype html><style>div{color:red;padding:4px} \
+                   a{color:unset;display:block;padding:9px;padding-left:unset} \
+                   b{color:initial;padding:inherit;display:initial}</style>\
+                   <div><a href=x>x</a><b>y</b></div>";
+        let (div, a, b) = (style_of(doc, "div"), style_of(doc, "a"), style_of(doc, "b"));
+        assert_eq!(a.color, div.color, "unset inherits an inherited property");
+        assert_eq!(a.padding[TOP], Length::Px(9.0));
+        assert_eq!(a.padding[LEFT], Length::Px(0.0), "unset resets others");
+        assert_eq!(b.color, Color::CanvasText);
+        assert_eq!(b.padding, div.padding);
+        assert_eq!(b.display, Display::Inline);
     }
 }

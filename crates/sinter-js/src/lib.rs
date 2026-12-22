@@ -138,6 +138,9 @@ const LOOP_LIMIT: u64 = 10_000_000;
 const VALUE_STACK_LIMIT: usize = 1 << 20;
 /// Timers run per [`Realm::run_timers`] call before yielding back to the embedder.
 const TIMER_BUDGET: usize = 200;
+/// Time after which [`Realm::run_timers`] starts no further timer, so that a page
+/// with slow timers cannot hold the embedder; the rest run on the next call.
+const TIMER_SLICE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// One page's JavaScript environment.
 /// One script of a page, in document order.
@@ -448,7 +451,11 @@ impl Realm {
     /// Fires timers due at `now` (bounded per call).
     pub fn run_timers(&mut self, doc: &mut Document, now: Instant) {
         self.enter(doc, |ctx| {
+            let started = Instant::now();
             for _ in 0..TIMER_BUDGET {
+                if started.elapsed() >= TIMER_SLICE {
+                    break;
+                }
                 let next = {
                     let h = host(ctx);
                     let mut h = h.borrow_mut();

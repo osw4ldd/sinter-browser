@@ -1089,3 +1089,27 @@ fn namespaces_and_annex_b() {
         "rect|4|true|http://www.w3.org/1999/xhtml|http://www.w3.org/2000/svg||bc|a%20b"
     );
 }
+
+#[test]
+fn slow_timers_yield_to_the_embedder() {
+    let (mut r, mut d) = realm("<p>x</p>");
+    ev(
+        &mut r,
+        &mut d,
+        "var n = 0; const slow = () => { const t = Date.now(); while (Date.now() - t < 600); n++; }; \
+         for (let i = 0; i < 6; i++) setTimeout(slow, 0); 0",
+    );
+    let later = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    r.run_timers(&mut d, later);
+    let first: u32 = ev(&mut r, &mut d, "n").parse().expect("count");
+    assert!(
+        (1..=2).contains(&first),
+        "stops after its time slice: {first}"
+    );
+    r.run_timers(&mut d, later);
+    assert_ne!(
+        ev(&mut r, &mut d, "n"),
+        first.to_string(),
+        "the rest run later"
+    );
+}

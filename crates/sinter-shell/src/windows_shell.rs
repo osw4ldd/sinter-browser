@@ -2380,6 +2380,10 @@ impl App {
                             if oy + r.y > c.bottom() || oy + r.y + r.height < c.y {
                                 continue;
                             }
+                            // `font-size: 0` hides text; DirectWrite rejects that size.
+                            if font.size <= 0.0 {
+                                continue;
+                            }
                             let color = colors.resolve(*color, t);
                             let dst = R::new(ox + r.x, oy + r.y, r.width + font.size, r.height);
                             p.text(text, dst, PAGE_FONT, *font, color, false)?;
@@ -2876,8 +2880,13 @@ fn run_scripts_headless(
     // short window of each round's end. The window moves with the clock, so slow
     // script execution or network time does not starve work queued after the
     // load event (frameworks run effects from 0 ms tasks); long timers are skipped.
+    // Pages that poll never go idle, so the whole phase is capped as well.
     let window = std::time::Duration::from_millis(250);
+    let end = Instant::now() + std::time::Duration::from_secs(30);
     for _ in 0..64 {
+        if Instant::now() >= end {
+            break;
+        }
         let deadline = Instant::now() + window;
         let fetches = realm.take_fetches();
         let timers_due = realm.next_timer().is_some_and(|t| t <= deadline);
