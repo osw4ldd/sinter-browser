@@ -13,12 +13,14 @@
 
 mod blob;
 mod cssom;
+mod custom_elements;
 mod dom;
 mod events;
 mod fetch_api;
 mod geometry;
 mod history;
 mod host;
+mod interfaces;
 mod media;
 pub mod modules;
 mod perf;
@@ -26,6 +28,7 @@ mod platform;
 mod profile;
 mod script_element;
 mod targets;
+mod traversal;
 mod url_api;
 mod webapi;
 mod window;
@@ -192,6 +195,7 @@ impl Realm {
             stop_key: JsSymbol::new(Some(JsString::from("stop"))).expect("symbol"),
             wrappers: HashMap::new(),
             protos: None,
+            custom: custom_elements::State::default(),
             listeners: Vec::new(),
             handlers: HashMap::new(),
             attr_handlers: HashMap::new(),
@@ -210,6 +214,7 @@ impl Realm {
             started: Instant::now(),
             navigation: None,
             ready_state: "loading",
+            loaded_at: [None; 2],
             local_storage: Vec::new(),
             session_storage: Vec::new(),
             fetches: Vec::new(),
@@ -241,9 +246,11 @@ impl Realm {
             .set_stack_size_limit(VALUE_STACK_LIMIT);
         ctx.insert_data(HostRef(host.clone()));
         let node = dom::node_proto(&mut ctx);
+        let document = dom::document_proto(&mut ctx, &node);
+        let interfaces =
+            interfaces::build(&mut ctx, &node, &document).expect("interface prototypes");
         let protos = Protos {
-            document: dom::document_proto(&mut ctx, &node),
-            node,
+            interfaces: Rc::new(interfaces),
             style: dom::style_proto(&mut ctx),
             token_list: dom::token_list_proto(&mut ctx),
             event: events::event_proto(&mut ctx),
@@ -251,6 +258,12 @@ impl Realm {
         host.borrow_mut().protos = Some(protos);
         window::install(&mut ctx);
         if let Err(e) = targets::install(&mut ctx) {
+            host::report(&ctx, &e);
+        }
+        if let Err(e) = interfaces::install(&mut ctx) {
+            host::report(&ctx, &e);
+        }
+        if let Err(e) = traversal::install(&mut ctx) {
             host::report(&ctx, &e);
         }
         webapi::install(&mut ctx);
@@ -429,10 +442,12 @@ impl Realm {
             host(ctx).borrow_mut().ready_state = "interactive";
             let ev = events::make_event(ctx, "DOMContentLoaded", true, false, true);
             let _ = events::dispatch(ctx, Target::Node(NodeId::ROOT), &ev);
+            perf::record_loaded(ctx, 0);
             script_element::fire_image_loads(ctx);
             host(ctx).borrow_mut().ready_state = "complete";
             let ev = events::make_event(ctx, "load", false, false, true);
             let _ = events::dispatch(ctx, Target::Window, &ev);
+            perf::record_loaded(ctx, 1);
         });
     }
 

@@ -5,24 +5,23 @@
 
 use boa_engine::object::builtins::JsArray;
 use boa_engine::{Context, JsArgs, JsObject, JsResult, JsString, JsValue, NativeFunction};
-use sinter_dom::{Document, NodeId, NodeKind};
+use sinter_dom::{Document, FRAGMENT, NodeId, NodeKind};
 use sinter_style::css::parse_selectors;
 use sinter_style::selector::Selector;
 
+use crate::custom_elements;
 use crate::events;
 use crate::host::{
     arg_string, arg_string_or_empty, define_accessor, define_fn, define_hidden, define_value, host,
     js_str, node_of, object_with_proto, protos, resolve_url, syntax_error, this_node, to_string,
     type_error, with_doc, with_doc_mut, wrap, wrap_opt,
 };
+use crate::interfaces::{is_svg, svg_interface};
 use crate::profile;
 
 type Get = fn(&mut Context, NodeId) -> JsResult<JsValue>;
 type Set = fn(&mut Context, NodeId, &JsValue) -> JsResult<()>;
 type Method = fn(&mut Context, NodeId, &[JsValue]) -> JsResult<JsValue>;
-
-/// Local name used for `DocumentFragment` stand-ins (never attached themselves).
-const FRAGMENT: &str = "#document-fragment";
 
 fn prop(ctx: &mut Context, obj: &JsObject, name: &'static str, get: Get, set: Option<Set>) {
     let g = NativeFunction::from_copy_closure(move |this, _, ctx| {
@@ -114,6 +113,18 @@ fn node_name(d: &Document, id: NodeId) -> String {
         NodeKind::Comment(_) => "#comment".into(),
         NodeKind::Document => "#document".into(),
         NodeKind::Doctype { name } => name.clone(),
+    }
+}
+
+/// `Node.nodeType`.
+pub(crate) fn node_type(d: &Document, id: NodeId) -> u8 {
+    match &d.node(id).kind {
+        NodeKind::Element { .. } if is_fragment(d, id) => 11,
+        NodeKind::Element { .. } => 1,
+        NodeKind::Text(_) => 3,
+        NodeKind::Comment(_) => 8,
+        NodeKind::Document => 9,
+        NodeKind::Doctype { .. } => 10,
     }
 }
 
@@ -452,33 +463,11 @@ fn bound(ctx: &mut Context, proto: &JsObject, id: NodeId) -> JsValue {
 pub(crate) fn node_proto(ctx: &mut Context) -> JsObject {
     let p = JsObject::with_object_proto(ctx.intrinsics());
 
-    // Constants.
-    for (name, v) in [
-        ("ELEMENT_NODE", 1),
-        ("TEXT_NODE", 3),
-        ("COMMENT_NODE", 8),
-        ("DOCUMENT_NODE", 9),
-        ("DOCUMENT_TYPE_NODE", 10),
-        ("DOCUMENT_FRAGMENT_NODE", 11),
-    ] {
-        define_value(ctx, &p, name, v.into());
-    }
-
     prop(
         ctx,
         &p,
         "nodeType",
-        |ctx, id| {
-            Ok(with_doc(ctx, |d| match &d.node(id).kind {
-                NodeKind::Element { .. } if is_fragment(d, id) => 11,
-                NodeKind::Element { .. } => 1,
-                NodeKind::Text(_) => 3,
-                NodeKind::Comment(_) => 8,
-                NodeKind::Document => 9,
-                NodeKind::Doctype { .. } => 10,
-            })
-            .into())
-        },
+        |ctx, id| Ok(with_doc(ctx, |d| node_type(d, id)).into()),
         None,
     );
     prop(
@@ -743,6 +732,42 @@ pub(crate) fn node_proto(ctx: &mut Context) -> JsObject {
         &p,
         "outerHTML",
         |ctx, id| Ok(js_str(&with_doc(ctx, |d| d.outer_html(id)))),
+        Some(|ctx, id, v| {
+            let html = if v.is_null() {
+                String::new()
+            } else {
+                to_string(v, ctx)?
+            };
+            if let Some(parent) = with_doc(ctx, |d| d.node(id).parent) {
+                insert_html(ctx, parent, Some(id), &html);
+                with_doc_mut(ctx, |d| d.detach(id));
+            }
+            Ok(())
+        }),
+    );
+    prop(
+        ctx,
+        &p,
+        "content",
+        |ctx, id| {
+            let contents = with_doc(ctx, |d| d.template_contents(id));
+            Ok(wrap_opt(ctx, contents))
+        },
+        None,
+    );
+    prop(ctx, &p, "attributes", attributes, None);
+    prop(
+        ctx,
+        &p,
+        "baseURI",
+        |ctx, _| Ok(js_str(host(ctx).borrow().location.as_str())),
+        None,
+    );
+    prop(
+        ctx,
+        &p,
+        "length",
+        |ctx, id| Ok(with_doc(ctx, |d| d.text_content(id).encode_utf16().count()).into()),
         None,
     );
     prop(
@@ -849,6 +874,9 @@ pub(crate) fn node_proto(ctx: &mut Context) -> JsObject {
         |ctx, id| Ok(url_prop(ctx, id, "src")),
         None,
     );
+    // No canvas support yet: like a browser for a context type it does not know.
+    method(ctx, &p, "getContext", 1, |_, _, _| Ok(JsValue::null()));
+
     // Plain string and boolean attributes reflected as properties (HTML §2.6.1).
     macro_rules! reflect {
         ($($prop:literal => $attr:literal),* $(,)?) => {$(
@@ -894,6 +922,7 @@ pub(crate) fn node_proto(ctx: &mut Context) -> JsObject {
         "placeholder" => "placeholder",
         "target" => "target",
         "nonce" => "nonce",
+        "slot" => "slot",
     );
     reflect_bool!(
         "async" => "async",
@@ -1129,18 +1158,53 @@ pub(crate) fn node_proto(ctx: &mut Context) -> JsObject {
         let Some(parent) = parent else {
             return Err(syntax_error("insertAdjacentHTML: invalid position"));
         };
-        with_doc_mut(ctx, |d| {
-            let tmp = d.create_element("div");
-            d.set_inner_html(tmp, &html);
-            for c in d.node(tmp).children.clone() {
-                let _ = d.insert_before(parent, c, before);
-            }
-        });
+        insert_html(ctx, parent, before, &html);
         Ok(JsValue::undefined())
+    });
+    method(ctx, &p, "insertAdjacentElement", 2, |ctx, id, args| {
+        let pos = arg_string(args, 0, ctx)?;
+        let child = arg_node(ctx, args, 1)?;
+        insert_adjacent(ctx, id, &pos, child)?;
+        Ok(args.get_or_undefined(1).clone())
+    });
+    method(ctx, &p, "insertAdjacentText", 2, |ctx, id, args| {
+        let pos = arg_string(args, 0, ctx)?;
+        let text = arg_string(args, 1, ctx)?;
+        let child = with_doc_mut(ctx, |d| d.create_text(&text));
+        insert_adjacent(ctx, id, &pos, child)?;
+        Ok(JsValue::undefined())
+    });
+    method(ctx, &p, "replaceChildren", 0, |ctx, id, args| {
+        let mut new = Vec::new();
+        for a in args {
+            new.push(node_or_text(ctx, a)?);
+        }
+        with_doc_mut(ctx, |d| d.set_text_content(id, ""));
+        for n in new {
+            insert(ctx, id, n, None)?;
+        }
+        Ok(JsValue::undefined())
+    });
+    method(ctx, &p, "normalize", 0, |ctx, id, _| {
+        with_doc_mut(ctx, |d| normalize(d, id));
+        Ok(JsValue::undefined())
+    });
+    method(ctx, &p, "getAttributeNode", 1, |ctx, id, args| {
+        let name = arg_string(args, 0, ctx)?.to_ascii_lowercase();
+        let value = with_doc(ctx, |d| d.attr(id, &name).map(str::to_owned));
+        Ok(value.map_or(JsValue::null(), |v| attribute(ctx, id, &name, &v)))
+    });
+    method(ctx, &p, "getElementsByTagNameNS", 2, |ctx, id, args| {
+        let tag = arg_string(args, 1, ctx)?.to_ascii_lowercase();
+        by_tag(ctx, id, &tag)
     });
     method(ctx, &p, "cloneNode", 0, |ctx, id, args| {
         let deep = args.get_or_undefined(0).to_boolean();
         let c = with_doc_mut(ctx, |d| d.clone_node(id, deep));
+        // Elements of template contents belong to an inert document.
+        if !with_doc(ctx, |d| d.in_template(id)) {
+            custom_elements::upgrade_subtree(ctx, c);
+        }
         Ok(wrap(ctx, c))
     });
     method(ctx, &p, "contains", 1, |ctx, id, args| {
@@ -1198,12 +1262,7 @@ pub(crate) fn node_proto(ctx: &mut Context) -> JsObject {
     });
     method(ctx, &p, "getElementsByTagName", 1, |ctx, id, args| {
         let tag = arg_string(args, 0, ctx)?.to_ascii_lowercase();
-        let ids = with_doc(ctx, |d| {
-            d.descendant_elements(id)
-                .filter(|&e| tag == "*" || d.local_name(e) == Some(tag.as_str()))
-                .collect()
-        });
-        Ok(array(ctx, ids))
+        by_tag(ctx, id, &tag)
     });
     method(ctx, &p, "getElementsByClassName", 1, |ctx, id, args| {
         let names = arg_string(args, 0, ctx)?;
@@ -1242,27 +1301,6 @@ pub(crate) fn node_proto(ctx: &mut Context) -> JsObject {
     });
 
     // Events and interaction.
-    define_fn(
-        ctx,
-        &p,
-        "addEventListener",
-        2,
-        NativeFunction::from_fn_ptr(events::add_event_listener),
-    );
-    define_fn(
-        ctx,
-        &p,
-        "removeEventListener",
-        2,
-        NativeFunction::from_fn_ptr(events::remove_event_listener),
-    );
-    define_fn(
-        ctx,
-        &p,
-        "dispatchEvent",
-        1,
-        NativeFunction::from_fn_ptr(events::dispatch_event_fn),
-    );
     events::define_handler_props(ctx, &p);
     method(ctx, &p, "click", 0, |ctx, id, _| {
         crate::click(ctx, id);
@@ -1281,6 +1319,147 @@ pub(crate) fn node_proto(ctx: &mut Context) -> JsObject {
 /// `head`/`body`/`title` of the document `root` (the page's own or a parsed one).
 fn head_or_body(d: &Document, root: NodeId, tag: &str) -> Option<NodeId> {
     d.find_element_in(root, tag)
+}
+
+/// Elements named `tag` below `root`, in tree order.
+fn by_tag(ctx: &mut Context, root: NodeId, tag: &str) -> JsResult<JsValue> {
+    let ids = with_doc(ctx, |d| {
+        d.descendant_elements(root)
+            .filter(|&e| tag == "*" || d.local_name(e) == Some(tag))
+            .collect()
+    });
+    Ok(array(ctx, ids))
+}
+
+/// Parses `html` and inserts its nodes into `parent` before `before`.
+fn insert_html(ctx: &mut Context, parent: NodeId, before: Option<NodeId>, html: &str) {
+    with_doc_mut(ctx, |d| {
+        let tmp = d.create_element("div");
+        d.set_inner_html(tmp, html);
+        for c in d.node(tmp).children.clone() {
+            let _ = d.insert_before(parent, c, before);
+        }
+    });
+}
+
+/// `insertAdjacentElement`/`insertAdjacentText`; no-op beside a detached element.
+fn insert_adjacent(ctx: &mut Context, id: NodeId, pos: &str, child: NodeId) -> JsResult<()> {
+    let (parent, before) = with_doc(ctx, |d| {
+        Ok(match pos.to_ascii_lowercase().as_str() {
+            "beforebegin" => (d.node(id).parent, Some(id)),
+            "afterbegin" => (Some(id), d.node(id).children.first().copied()),
+            "beforeend" => (Some(id), None),
+            "afterend" => (d.node(id).parent, d.next_sibling(id)),
+            _ => return Err(syntax_error("insertAdjacent: invalid position")),
+        })
+    })?;
+    match parent {
+        Some(parent) => insert(ctx, parent, child, before),
+        None => Ok(()),
+    }
+}
+
+/// `Node.normalize`: joins adjacent text nodes and drops empty ones.
+fn normalize(d: &mut Document, id: NodeId) {
+    let mut last: Option<NodeId> = None;
+    for c in d.node(id).children.clone() {
+        let NodeKind::Text(text) = &d.node(c).kind else {
+            last = None;
+            normalize(d, c);
+            continue;
+        };
+        let text = text.clone();
+        if text.is_empty() {
+            d.detach(c);
+        } else if let Some(l) = last {
+            let joined = d.text_content(l) + &text;
+            d.set_text_content(l, &joined);
+            d.detach(c);
+        } else {
+            last = Some(c);
+        }
+    }
+}
+
+/// `Attr`-shaped snapshot of one attribute.
+fn attribute(ctx: &mut Context, owner: NodeId, name: &str, value: &str) -> JsValue {
+    let o = JsObject::with_object_proto(ctx.intrinsics());
+    let element = wrap(ctx, owner);
+    for (key, v) in [
+        ("name", js_str(name)),
+        ("localName", js_str(name)),
+        ("nodeName", js_str(name)),
+        ("value", js_str(value)),
+        ("nodeValue", js_str(value)),
+        ("nodeType", 2.into()),
+        ("namespaceURI", JsValue::null()),
+        ("prefix", JsValue::null()),
+        ("specified", true.into()),
+        ("ownerElement", element),
+    ] {
+        define_value(ctx, &o, key, v);
+    }
+    o.into()
+}
+
+/// `Element.attributes`: an array-like snapshot with `item` and `getNamedItem`.
+fn attributes(ctx: &mut Context, id: NodeId) -> JsResult<JsValue> {
+    let attrs = with_doc(ctx, |d| match &d.node(id).kind {
+        NodeKind::Element { attrs, .. } => attrs.clone(),
+        _ => Vec::new(),
+    });
+    let items: Vec<JsValue> = attrs
+        .iter()
+        .map(|a| attribute(ctx, id, &a.name, &a.value))
+        .collect();
+    let list = JsArray::from_iter(items, ctx);
+    let item = NativeFunction::from_fn_ptr(|this, args, ctx| {
+        let i = args.get_or_undefined(0).to_u32(ctx)?;
+        let v = this.to_object(ctx)?.get(i, ctx)?;
+        Ok(if v.is_undefined() { JsValue::null() } else { v })
+    });
+    define_fn(ctx, &list, "item", 1, item);
+    let named = NativeFunction::from_fn_ptr(|this, args, ctx| {
+        let name = arg_string(args, 0, ctx)?.to_ascii_lowercase();
+        let list = JsArray::from_object(this.to_object(ctx)?)?;
+        for i in 0..list.length(ctx)? {
+            let a = list.get(i, ctx)?;
+            let key = a.to_object(ctx)?.get(JsString::from("name"), ctx)?;
+            if key == js_str(&name) {
+                return Ok(a);
+            }
+        }
+        Ok(JsValue::null())
+    });
+    define_fn(ctx, &list, "getNamedItem", 1, named);
+    Ok(list.into())
+}
+
+/// `document.implementation` (DOM §4.5.1).
+fn implementation(ctx: &mut Context) -> JsObject {
+    let o = JsObject::with_object_proto(ctx.intrinsics());
+    let create = NativeFunction::from_fn_ptr(|_, args, ctx| {
+        let title = args.get_or_undefined(0);
+        let title = if title.is_undefined() {
+            None
+        } else {
+            Some(to_string(title, ctx)?)
+        };
+        let id = with_doc_mut(ctx, |d| {
+            let id = d.parse_detached("<!DOCTYPE html><html><head></head><body></body></html>");
+            if let (Some(title), Some(head)) = (title, d.find_element_in(id, "head")) {
+                let t = d.create_element("title");
+                d.set_text_content(t, &title);
+                let _ = d.append_child(head, t);
+            }
+            id
+        });
+        Ok(wrap(ctx, id))
+    });
+    define_fn(ctx, &o, "createHTMLDocument", 0, create);
+    let has_feature = NativeFunction::from_fn_ptr(|_, _, _| Ok(true.into()));
+    define_fn(ctx, &o, "hasFeature", 0, has_feature);
+    o
 }
 
 pub(crate) fn document_proto(ctx: &mut Context, node_proto: &JsObject) -> JsObject {
@@ -1330,6 +1509,31 @@ pub(crate) fn document_proto(ctx: &mut Context, node_proto: &JsObject) -> JsObje
         &p,
         "styleSheets",
         |ctx, _| crate::cssom::style_sheets(ctx),
+        None,
+    );
+    prop(
+        ctx,
+        &p,
+        "scripts",
+        |ctx, id| by_tag(ctx, id, "script"),
+        None,
+    );
+    prop(ctx, &p, "images", |ctx, id| by_tag(ctx, id, "img"), None);
+    prop(ctx, &p, "forms", |ctx, id| by_tag(ctx, id, "form"), None);
+    prop(
+        ctx,
+        &p,
+        "links",
+        |ctx, id| {
+            let ids = with_doc(ctx, |d| {
+                d.descendant_elements(id)
+                    .filter(|&e| {
+                        matches!(d.local_name(e), Some("a" | "area")) && d.attr(e, "href").is_some()
+                    })
+                    .collect()
+            });
+            Ok(array(ctx, ids))
+        },
         None,
     );
     prop(
@@ -1444,25 +1648,91 @@ pub(crate) fn document_proto(ctx: &mut Context, node_proto: &JsObject) -> JsObje
             Ok(())
         }),
     );
-    method(ctx, &p, "createElement", 1, |ctx, _, args| {
+    method(ctx, &p, "createElement", 1, |ctx, document, args| {
         let name = arg_string(args, 0, ctx)?;
         if name.is_empty() || name.contains(|c: char| c.is_whitespace() || c == '<' || c == '>') {
             return Err(syntax_error("InvalidCharacterError: invalid element name"));
         }
         let id = with_doc_mut(ctx, |d| d.create_element(&name));
+        if document == NodeId::ROOT {
+            custom_elements::upgrade_subtree(ctx, id);
+        }
         Ok(wrap(ctx, id))
     });
     // The DOM keeps no namespaces: an element is SVG when it is or sits inside
     // `<svg>` (see `namespace_uri`), so the namespace argument is not stored.
-    method(ctx, &p, "createElementNS", 2, |ctx, _, args| {
+    method(ctx, &p, "createElementNS", 2, |ctx, document, args| {
         let name = arg_string(args, 1, ctx)?;
         let local = name.rsplit(':').next().unwrap_or_default();
         if local.is_empty() || local.contains(|c: char| c.is_whitespace() || c == '<' || c == '>') {
             return Err(syntax_error("InvalidCharacterError: invalid element name"));
         }
+        let namespace = arg_string_or_empty(args, 0, ctx)?;
         let id = with_doc_mut(ctx, |d| d.create_element(local));
-        Ok(wrap(ctx, id))
+        let element = wrap(ctx, id);
+        if namespace == SVG_NS
+            && let Some(o) = element.as_object()
+        {
+            let interface = svg_interface(&local.to_ascii_lowercase());
+            o.set_prototype(Some(protos(ctx).interfaces.named(interface)));
+        } else if document == NodeId::ROOT {
+            custom_elements::upgrade_subtree(ctx, id);
+        }
+        Ok(element)
     });
+    method(ctx, &p, "importNode", 1, |ctx, _, args| {
+        let node = arg_node(ctx, args, 0)?;
+        let deep = args.get_or_undefined(1).to_boolean();
+        let copy = with_doc_mut(ctx, |d| d.clone_node(node, deep));
+        custom_elements::upgrade_subtree(ctx, copy);
+        Ok(wrap(ctx, copy))
+    });
+    method(ctx, &p, "adoptNode", 1, |ctx, _, args| {
+        let node = arg_node(ctx, args, 0)?;
+        with_doc_mut(ctx, |d| d.detach(node));
+        Ok(args.get_or_undefined(0).clone())
+    });
+    method(ctx, &p, "createTreeWalker", 1, |ctx, _, args| {
+        crate::traversal::create_tree_walker(args, ctx)
+    });
+    method(ctx, &p, "createNodeIterator", 1, |ctx, _, args| {
+        crate::traversal::create_node_iterator(args, ctx)
+    });
+    method(ctx, &p, "getElementsByName", 1, |ctx, id, args| {
+        let name = arg_string(args, 0, ctx)?;
+        let ids = with_doc(ctx, |d| {
+            d.descendant_elements(id)
+                .filter(|&e| d.attr(e, "name") == Some(name.as_str()))
+                .collect()
+        });
+        Ok(array(ctx, ids))
+    });
+    prop(
+        ctx,
+        &p,
+        "doctype",
+        |ctx, id| {
+            let found = with_doc(ctx, |d| {
+                let children = &d.node(id).children;
+                let doctype = |&c: &NodeId| matches!(d.node(c).kind, NodeKind::Doctype { .. });
+                children.iter().copied().find(doctype)
+            });
+            Ok(wrap_opt(ctx, found))
+        },
+        None,
+    );
+    prop(
+        ctx,
+        &p,
+        "scrollingElement",
+        |ctx, id| {
+            let n = with_doc(ctx, |d| children_elements(d, id).first().copied());
+            Ok(wrap_opt(ctx, n))
+        },
+        None,
+    );
+    let implementation = implementation(ctx);
+    define_value(ctx, &p, "implementation", implementation.into());
     method(ctx, &p, "createTextNode", 1, |ctx, _, args| {
         let s = arg_string(args, 0, ctx)?;
         let id = with_doc_mut(ctx, |d| d.create_text(&s));
@@ -1477,8 +1747,9 @@ pub(crate) fn document_proto(ctx: &mut Context, node_proto: &JsObject) -> JsObje
         let id = with_doc_mut(ctx, |d| d.create_element(FRAGMENT));
         Ok(wrap(ctx, id))
     });
-    method(ctx, &p, "createEvent", 1, |ctx, _, _| {
-        Ok(events::make_event(ctx, "", false, false, false).into())
+    method(ctx, &p, "createEvent", 1, |ctx, _, args| {
+        let interface = arg_string(args, 0, ctx)?;
+        events::create_event(ctx, &interface)
     });
     method(ctx, &p, "getElementById", 1, |ctx, id, args| {
         let v = arg_string(args, 0, ctx)?;
@@ -1585,35 +1856,6 @@ fn document_position(d: &Document, id: NodeId, other: NodeId) -> u16 {
     }
 }
 
-/// `v instanceof <interface>` (via `Symbol.hasInstance`). The interfaces share
-/// the node and document prototypes, so the node itself decides: `<head>` is no
-/// `HTMLIFrameElement`. Subclasses (custom elements) keep the ordinary check.
-fn interface_has_instance(
-    name: &str,
-    this: &JsValue,
-    v: &JsValue,
-    ctx: &mut Context,
-) -> JsResult<bool> {
-    if !JsValue::ordinary_has_instance(this, v, ctx)? {
-        return Ok(false);
-    }
-    let pr = protos(ctx);
-    let own = match this.as_object() {
-        Some(o) => o.get(JsString::from("prototype"), ctx)?,
-        None => return Ok(false),
-    };
-    let builtin = own
-        .as_object()
-        .is_some_and(|p| p == pr.node || p == pr.document);
-    if !builtin {
-        return Ok(true);
-    }
-    let Some(id) = crate::host::node_of(ctx, v) else {
-        return Ok(false);
-    };
-    Ok(with_doc(ctx, |d| node_is(d, id, name)))
-}
-
 const XHTML_NS: &str = "http://www.w3.org/1999/xhtml";
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
 
@@ -1621,235 +1863,5 @@ const SVG_NS: &str = "http://www.w3.org/2000/svg";
 /// `<foreignObject>`), XHTML for other elements, `null` for other nodes.
 fn namespace_uri(d: &Document, id: NodeId) -> Option<&'static str> {
     d.local_name(id)?;
-    Some(if node_is(d, id, "SVGElement") {
-        SVG_NS
-    } else {
-        XHTML_NS
-    })
-}
-
-/// Whether node `id` implements interface `name`.
-fn node_is(d: &Document, id: NodeId, name: &str) -> bool {
-    use sinter_dom::NodeKind;
-    let kind = &d.node(id).kind;
-    let tag = d.local_name(id).unwrap_or("");
-    let fragment = tag == FRAGMENT;
-    let element = matches!(kind, NodeKind::Element { .. }) && !fragment;
-    // SVG elements: `<svg>` and its descendants outside `<foreignObject>`.
-    let svg = element && {
-        let mut at = Some(id);
-        let mut found = false;
-        while let Some(n) = at {
-            match d.local_name(n) {
-                Some("svg") => {
-                    found = true;
-                    break;
-                }
-                Some("foreignobject") => break,
-                _ => {}
-            }
-            at = d.node(n).parent;
-        }
-        found
-    };
-    let html = element && !svg;
-    let tags: &[&str] = match name {
-        "Node" => return true,
-        "Element" => return element,
-        "HTMLElement" => return html,
-        "SVGElement" | "SVGGraphicsElement" => return svg,
-        "SVGSVGElement" => return svg && tag == "svg",
-        "Text" => return matches!(kind, NodeKind::Text(_)),
-        "Comment" => return matches!(kind, NodeKind::Comment(_)),
-        "DocumentType" => return matches!(kind, NodeKind::Doctype { .. }),
-        "CharacterData" => return matches!(kind, NodeKind::Text(_) | NodeKind::Comment(_)),
-        "DocumentFragment" => return fragment,
-        "Document" | "HTMLDocument" => return matches!(kind, NodeKind::Document),
-        "HTMLUnknownElement" => return false,
-        "HTMLDivElement" => &["div"],
-        "HTMLAnchorElement" => &["a"],
-        "HTMLInputElement" => &["input"],
-        "HTMLButtonElement" => &["button"],
-        "HTMLFormElement" => &["form"],
-        "HTMLImageElement" => &["img"],
-        "HTMLScriptElement" => &["script"],
-        "HTMLHtmlElement" => &["html"],
-        "HTMLHeadElement" => &["head"],
-        "HTMLBodyElement" => &["body"],
-        "HTMLTitleElement" => &["title"],
-        "HTMLBaseElement" => &["base"],
-        "HTMLLinkElement" => &["link"],
-        "HTMLMetaElement" => &["meta"],
-        "HTMLStyleElement" => &["style"],
-        "HTMLSpanElement" => &["span"],
-        "HTMLParagraphElement" => &["p"],
-        "HTMLHeadingElement" => &["h1", "h2", "h3", "h4", "h5", "h6"],
-        "HTMLPreElement" => &["pre", "listing", "xmp"],
-        "HTMLQuoteElement" => &["q", "blockquote"],
-        "HTMLBRElement" => &["br"],
-        "HTMLHRElement" => &["hr"],
-        "HTMLUListElement" => &["ul"],
-        "HTMLOListElement" => &["ol"],
-        "HTMLLIElement" => &["li"],
-        "HTMLDListElement" => &["dl"],
-        "HTMLTableElement" => &["table"],
-        "HTMLTableSectionElement" => &["thead", "tbody", "tfoot"],
-        "HTMLTableRowElement" => &["tr"],
-        "HTMLTableCellElement" => &["td", "th"],
-        "HTMLTableCaptionElement" => &["caption"],
-        "HTMLTableColElement" => &["col", "colgroup"],
-        "HTMLSelectElement" => &["select"],
-        "HTMLOptionElement" => &["option"],
-        "HTMLOptGroupElement" => &["optgroup"],
-        "HTMLDataListElement" => &["datalist"],
-        "HTMLTextAreaElement" => &["textarea"],
-        "HTMLLabelElement" => &["label"],
-        "HTMLFieldSetElement" => &["fieldset"],
-        "HTMLLegendElement" => &["legend"],
-        "HTMLOutputElement" => &["output"],
-        "HTMLProgressElement" => &["progress"],
-        "HTMLMeterElement" => &["meter"],
-        "HTMLIFrameElement" => &["iframe"],
-        "HTMLObjectElement" => &["object"],
-        "HTMLEmbedElement" => &["embed"],
-        "HTMLMediaElement" => &["video", "audio"],
-        "HTMLVideoElement" => &["video"],
-        "HTMLAudioElement" => &["audio"],
-        "HTMLSourceElement" => &["source"],
-        "HTMLTrackElement" => &["track"],
-        "HTMLPictureElement" => &["picture"],
-        "HTMLCanvasElement" => &["canvas"],
-        "HTMLMapElement" => &["map"],
-        "HTMLAreaElement" => &["area"],
-        "HTMLTemplateElement" => &["template"],
-        "HTMLSlotElement" => &["slot"],
-        "HTMLDialogElement" => &["dialog"],
-        "HTMLDetailsElement" => &["details"],
-        "HTMLMenuElement" => &["menu"],
-        "HTMLDataElement" => &["data"],
-        "HTMLTimeElement" => &["time"],
-        "HTMLModElement" => &["ins", "del"],
-        _ => return element,
-    };
-    html && tags.contains(&tag)
-}
-
-/// `Node`, `Element`, `HTMLElement`… constructors so `instanceof` checks work.
-/// They share the node and document prototypes, so `instanceof` tells nodes
-/// from other objects but not one element type from another.
-pub(crate) fn install_interface_objects(ctx: &mut Context) {
-    let pr = protos(ctx);
-    let realm = ctx.realm().clone();
-    for name in [
-        "Node",
-        "Element",
-        "HTMLElement",
-        "Text",
-        "Comment",
-        "DocumentType",
-        "CharacterData",
-        "DocumentFragment",
-        "HTMLDivElement",
-        "HTMLAnchorElement",
-        "HTMLInputElement",
-        "HTMLButtonElement",
-        "HTMLFormElement",
-        "HTMLImageElement",
-        "HTMLScriptElement",
-        "HTMLHtmlElement",
-        "HTMLHeadElement",
-        "HTMLBodyElement",
-        "HTMLTitleElement",
-        "HTMLBaseElement",
-        "HTMLLinkElement",
-        "HTMLMetaElement",
-        "HTMLStyleElement",
-        "HTMLSpanElement",
-        "HTMLParagraphElement",
-        "HTMLHeadingElement",
-        "HTMLPreElement",
-        "HTMLQuoteElement",
-        "HTMLBRElement",
-        "HTMLHRElement",
-        "HTMLUListElement",
-        "HTMLOListElement",
-        "HTMLLIElement",
-        "HTMLDListElement",
-        "HTMLTableElement",
-        "HTMLTableSectionElement",
-        "HTMLTableRowElement",
-        "HTMLTableCellElement",
-        "HTMLTableCaptionElement",
-        "HTMLTableColElement",
-        "HTMLSelectElement",
-        "HTMLOptionElement",
-        "HTMLOptGroupElement",
-        "HTMLDataListElement",
-        "HTMLTextAreaElement",
-        "HTMLLabelElement",
-        "HTMLFieldSetElement",
-        "HTMLLegendElement",
-        "HTMLOutputElement",
-        "HTMLProgressElement",
-        "HTMLMeterElement",
-        "HTMLIFrameElement",
-        "HTMLObjectElement",
-        "HTMLEmbedElement",
-        "HTMLMediaElement",
-        "HTMLVideoElement",
-        "HTMLAudioElement",
-        "HTMLSourceElement",
-        "HTMLTrackElement",
-        "HTMLPictureElement",
-        "HTMLCanvasElement",
-        "HTMLMapElement",
-        "HTMLAreaElement",
-        "HTMLTemplateElement",
-        "HTMLSlotElement",
-        "HTMLDialogElement",
-        "HTMLDetailsElement",
-        "HTMLMenuElement",
-        "HTMLDataElement",
-        "HTMLTimeElement",
-        "HTMLModElement",
-        "HTMLUnknownElement",
-        "SVGElement",
-        "SVGGraphicsElement",
-        "SVGSVGElement",
-        "Document",
-        "HTMLDocument",
-    ] {
-        let f = boa_engine::object::FunctionObjectBuilder::new(
-            &realm,
-            NativeFunction::from_fn_ptr(|_, _, _| Err(type_error("Illegal constructor"))),
-        )
-        .name(JsString::from(name))
-        .constructor(true)
-        .build();
-        let proto = if name.contains("Document") && name != "DocumentFragment" {
-            pr.document.clone()
-        } else {
-            pr.node.clone()
-        };
-        let _ = f.set(JsString::from("prototype"), proto, false, ctx);
-        let has_instance = NativeFunction::from_copy_closure(move |this, args, ctx| {
-            interface_has_instance(name, this, args.get_or_undefined(0), ctx).map(JsValue::from)
-        })
-        .to_js_function(&realm);
-        let _ = f.define_property_or_throw(
-            boa_engine::JsSymbol::has_instance(),
-            boa_engine::property::PropertyDescriptor::builder()
-                .value(has_instance)
-                .writable(false)
-                .enumerable(false)
-                .configurable(true),
-            ctx,
-        );
-        let _ = ctx.register_global_property(
-            JsString::from(name),
-            f,
-            boa_engine::property::Attribute::WRITABLE
-                | boa_engine::property::Attribute::CONFIGURABLE,
-        );
-    }
+    Some(if is_svg(d, id) { SVG_NS } else { XHTML_NS })
 }

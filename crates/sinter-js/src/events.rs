@@ -190,7 +190,102 @@ pub(crate) fn event_proto(ctx: &mut Context) -> JsObject {
         0,
         NativeFunction::from_fn_ptr(|this, _, ctx| set_stop(this, ctx, 2)),
     );
+    define_fn(
+        ctx,
+        &proto,
+        "initEvent",
+        1,
+        NativeFunction::from_fn_ptr(|this, args, ctx| {
+            init_event(this, args, ctx)?;
+            Ok(JsValue::undefined())
+        }),
+    );
+    // `CustomEvent` shares this prototype.
+    define_fn(
+        ctx,
+        &proto,
+        "initCustomEvent",
+        1,
+        NativeFunction::from_fn_ptr(|this, args, ctx| {
+            if let Some(ev) = init_event(this, args, ctx)? {
+                let detail = args.get(3).cloned().unwrap_or(JsValue::null());
+                ev.create_data_property_or_throw(JsString::from("detail"), detail, ctx)?;
+            }
+            Ok(JsValue::undefined())
+        }),
+    );
+    for (name, value) in PHASES {
+        crate::host::define_value(ctx, &proto, name, value.into());
+    }
     proto
+}
+
+const PHASES: [(&str, i32); 4] = [
+    ("NONE", 0),
+    ("CAPTURING_PHASE", 1),
+    ("AT_TARGET", 2),
+    ("BUBBLING_PHASE", 3),
+];
+
+/// `event.initEvent(type, bubbles, cancelable)` (DOM §2.9). Returns the event,
+/// or `None` when it is being dispatched and must not change.
+pub(crate) fn init_event(
+    this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<Option<JsObject>> {
+    let ev = this
+        .as_object()
+        .ok_or_else(|| crate::host::type_error("Illegal invocation"))?;
+    let ty = arg_string(args, 0, ctx)?;
+    if ev
+        .get(JsString::from("eventPhase"), ctx)?
+        .as_number()
+        .is_some_and(|p| p != 0.0)
+    {
+        return Ok(None);
+    }
+    for (key, value) in [
+        ("type", js_str(&ty)),
+        ("bubbles", args.get_or_undefined(1).to_boolean().into()),
+        ("cancelable", args.get_or_undefined(2).to_boolean().into()),
+        ("defaultPrevented", false.into()),
+        ("isTrusted", false.into()),
+        ("target", JsValue::null()),
+    ] {
+        ev.create_data_property_or_throw(JsString::from(key), value, ctx)?;
+    }
+    let stop = host(ctx).borrow().stop_key.clone();
+    ev.set(stop, 0, false, ctx)?;
+    Ok(Some(ev))
+}
+
+/// `document.createEvent(interface)`: an event to be set up with `init*Event`.
+pub(crate) fn create_event(ctx: &mut Context, interface: &str) -> JsResult<JsValue> {
+    let class = match interface.to_ascii_lowercase().as_str() {
+        "event" | "events" | "htmlevents" | "svgevents" => "Event",
+        "customevent" => "CustomEvent",
+        "uievent" | "uievents" => "UIEvent",
+        "mouseevent" | "mouseevents" => "MouseEvent",
+        "keyboardevent" => "KeyboardEvent",
+        "focusevent" => "FocusEvent",
+        "hashchangeevent" => "HashChangeEvent",
+        _ => {
+            return Err(crate::webapi::dom_exception(
+                ctx,
+                &format!("createEvent: '{interface}' is not supported"),
+                "NotSupportedError",
+            ));
+        }
+    };
+    if matches!(class, "Event" | "CustomEvent") {
+        return event_constructor(&JsValue::undefined(), &[js_str("")], ctx);
+    }
+    let ctor = ctx.global_object().get(JsString::from(class), ctx)?;
+    let ctor = ctor
+        .as_object()
+        .ok_or_else(|| crate::host::type_error(class))?;
+    Ok(ctor.construct(&[js_str("")], None, ctx)?.into())
 }
 
 fn set_stop(this: &JsValue, ctx: &mut Context, level: u8) -> JsResult<JsValue> {
@@ -416,6 +511,9 @@ pub(crate) fn install_constructors(ctx: &mut Context) {
                 .constructor(true)
                 .build();
         let _ = ctor.set(JsString::from("prototype"), proto.clone(), false, ctx);
+        for (phase, value) in PHASES {
+            crate::host::define_value(ctx, &ctor, phase, value.into());
+        }
         let _ = ctx.register_global_property(
             JsString::from(name),
             ctor,

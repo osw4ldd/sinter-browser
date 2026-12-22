@@ -932,6 +932,22 @@ fn construct_event(
     Ok(ev.into())
 }
 
+/// Arguments of `initMouseEvent` after `cancelable`; `initUIEvent` takes the first two.
+const INIT_MOUSE_FIELDS: [&str; 12] = [
+    "view",
+    "detail",
+    "screenX",
+    "screenY",
+    "clientX",
+    "clientY",
+    "ctrlKey",
+    "altKey",
+    "shiftKey",
+    "metaKey",
+    "button",
+    "relatedTarget",
+];
+
 fn install_event_classes(ctx: &mut Context) -> JsResult<()> {
     let global = ctx.global_object();
     let event = global
@@ -980,6 +996,26 @@ fn install_event_classes(ctx: &mut Context) -> JsResult<()> {
                 .configurable(true),
             ctx,
         )?;
+        let legacy_init: Option<(&str, &'static [&'static str])> = match name {
+            "UIEvent" => Some(("initUIEvent", &INIT_MOUSE_FIELDS[..2])),
+            "MouseEvent" => Some(("initMouseEvent", &INIT_MOUSE_FIELDS)),
+            _ => None,
+        };
+        if let Some((method, fields)) = legacy_init {
+            let init = NativeFunction::from_copy_closure(move |this, args, ctx| {
+                if let Some(ev) = events::init_event(this, args, ctx)? {
+                    for (field, value) in fields.iter().zip(args.iter().skip(3)) {
+                        ev.create_data_property_or_throw(
+                            JsString::from(*field),
+                            value.clone(),
+                            ctx,
+                        )?;
+                    }
+                }
+                Ok(JsValue::undefined())
+            });
+            crate::host::define_fn(ctx, &proto, method, 1, init);
+        }
         global.set(JsString::from(name), ctor.clone(), false, ctx)?;
         made.push((ctor, proto));
     }

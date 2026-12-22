@@ -1,5 +1,5 @@
 //! `performance`: `now`, `timeOrigin` and User Timing (`mark`, `measure`,
-//! `getEntries*`, `clearMarks`/`clearMeasures`). No resource, navigation or
+//! `getEntries*`, `clearMarks`/`clearMeasures`) and `timing`. No resource, navigation or
 //! paint entries are recorded.
 
 use boa_engine::object::builtins::JsArray;
@@ -216,6 +216,58 @@ fn clear(ctx: &mut Context, args: &[JsValue], marks: bool) -> JsResult<JsValue> 
     Ok(JsValue::undefined())
 }
 
+/// Notes that `DOMContentLoaded` (0) or `load` (1) has been dispatched.
+pub(crate) fn record_loaded(ctx: &Context, event: usize) {
+    let at = now(ctx);
+    host(ctx).borrow_mut().loaded_at[event] = Some(at);
+}
+
+/// `performance.timing` (Navigation Timing Level 1), in ms since the Unix epoch.
+/// The realm starts after the page arrived and network phases are not passed to
+/// it, so every phase before `DOMContentLoaded` reads as the time origin. Phases
+/// that did not happen (yet) are 0.
+fn timing(ctx: &mut Context, origin: f64) -> JsObject {
+    let timing = JsObject::with_object_proto(ctx.intrinsics());
+    for name in [
+        "navigationStart",
+        "fetchStart",
+        "domainLookupStart",
+        "domainLookupEnd",
+        "connectStart",
+        "connectEnd",
+        "requestStart",
+        "responseStart",
+        "responseEnd",
+        "domLoading",
+    ] {
+        define_value(ctx, &timing, name, origin.into());
+    }
+    for name in [
+        "unloadEventStart",
+        "unloadEventEnd",
+        "redirectStart",
+        "redirectEnd",
+        "secureConnectionStart",
+    ] {
+        define_value(ctx, &timing, name, 0.into());
+    }
+    for (name, event) in [
+        ("domInteractive", 0),
+        ("domContentLoadedEventStart", 0),
+        ("domContentLoadedEventEnd", 0),
+        ("domComplete", 1),
+        ("loadEventStart", 1),
+        ("loadEventEnd", 1),
+    ] {
+        let get = NativeFunction::from_copy_closure(move |_, _, ctx| {
+            let at = host(ctx).borrow().loaded_at[event];
+            Ok(at.map_or(0.0, |ms| (origin + ms).floor()).into())
+        });
+        crate::host::define_accessor(ctx, &timing, name, get, None);
+    }
+    timing
+}
+
 /// The `performance` object.
 pub(crate) fn object(ctx: &mut Context) -> JsObject {
     let perf = JsObject::with_object_proto(ctx.intrinsics());
@@ -231,6 +283,8 @@ pub(crate) fn object(ctx: &mut Context) -> JsObject {
         .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
         - now(ctx);
     define_value(ctx, &perf, "timeOrigin", origin.into());
+    let timing = timing(ctx, origin.floor());
+    define_value(ctx, &perf, "timing", timing.into());
     define_fn(ctx, &perf, "mark", 1, NativeFunction::from_fn_ptr(mark));
     define_fn(
         ctx,

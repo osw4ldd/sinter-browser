@@ -26,8 +26,7 @@ use crate::{FetchRequest, Geometry};
 /// Prototypes created once per realm.
 #[derive(Debug, Clone)]
 pub(crate) struct Protos {
-    pub node: JsObject,
-    pub document: JsObject,
+    pub interfaces: Rc<crate::interfaces::Prototypes>,
     pub style: JsObject,
     pub token_list: JsObject,
     pub event: JsObject,
@@ -50,6 +49,7 @@ pub(crate) struct Host {
     pub stop_key: JsSymbol,
     pub wrappers: HashMap<NodeId, JsObject>,
     pub protos: Option<Protos>,
+    pub custom: crate::custom_elements::State,
     pub listeners: Vec<Listener>,
     /// `onclick = fn` style handlers, keyed by target and event type.
     pub handlers: HashMap<(crate::events::Target, String), JsValue>,
@@ -68,6 +68,8 @@ pub(crate) struct Host {
     pub started: Instant,
     pub navigation: Option<String>,
     pub ready_state: &'static str,
+    /// When `DOMContentLoaded` and `load` had been dispatched, in ms since `started`.
+    pub loaded_at: [Option<f64>; 2],
     pub local_storage: Vec<(String, String)>,
     pub session_storage: Vec<(String, String)>,
     pub fetches: Vec<FetchRequest>,
@@ -145,16 +147,25 @@ pub(crate) fn with_doc<R>(ctx: &Context, f: impl FnOnce(&Document) -> R) -> R {
     f(&h.doc)
 }
 
-/// Runs `f` on the document, then hands any recorded mutations to `MutationObserver`s.
+/// Runs `f` on the document, then runs custom element reactions and hands
+/// recorded mutations to `MutationObserver`s.
 pub(crate) fn with_doc_mut<R>(ctx: &mut Context, f: impl FnOnce(&mut Document) -> R) -> R {
-    let (r, mutations, scripts) = {
+    let (r, mutations, custom, scripts) = {
         let h = host(ctx);
         let mut h = h.borrow_mut();
         let r = f(&mut h.doc);
-        (r, h.doc.take_mutations(), h.doc.take_inserted_scripts())
+        (
+            r,
+            h.doc.take_mutations(),
+            h.doc.take_custom_changes(),
+            h.doc.take_inserted_scripts(),
+        )
     };
     if !mutations.is_empty() {
         crate::platform::queue_mutations(ctx, mutations);
+    }
+    if !custom.is_empty() {
+        crate::custom_elements::react(ctx, custom);
     }
     if !scripts.is_empty() {
         crate::script_element::prepare_inserted(ctx, scripts);
@@ -311,11 +322,10 @@ pub(crate) fn wrap(ctx: &mut Context, id: NodeId) -> JsValue {
     let (proto, key) = {
         let h = h.borrow();
         let p = h.protos.as_ref().expect("protos initialized");
-        // The page's document, or one made by `DOMParser`.
-        let proto = if id == NodeId::ROOT || h.doc.is_document(id) {
-            p.document.clone()
+        let proto = if id == NodeId::ROOT {
+            p.interfaces.named("HTMLDocument")
         } else {
-            p.node.clone()
+            p.interfaces.of(&h.doc, id)
         };
         (proto, h.node_key.clone())
     };

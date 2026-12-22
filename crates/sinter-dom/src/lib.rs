@@ -37,6 +37,10 @@ impl NodeId {
     }
 }
 
+/// Local name of the element nodes that stand for document fragments
+/// (`createDocumentFragment`, template contents).
+pub const FRAGMENT: &str = "#document-fragment";
+
 /// An attribute on an element (namespace is dropped for now).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attribute {
@@ -96,6 +100,13 @@ pub struct Document {
     started_scripts: std::collections::HashSet<NodeId>,
     /// Scripts that became connected through tree insertion and are not started.
     inserted_scripts: Vec<NodeId>,
+    /// Contents fragment of each `<template>` (HTML §4.12.3): its children are not
+    /// part of the document.
+    template_contents: std::collections::HashMap<NodeId, NodeId>,
+    /// The fragments in `template_contents`.
+    content_roots: std::collections::HashSet<NodeId>,
+    /// What custom elements must hear about, while tracking is on.
+    custom_changes: Option<Vec<CustomChange>>,
     /// The parser put the page in quirks mode (no or a legacy doctype).
     quirks: bool,
 }
@@ -119,6 +130,25 @@ pub enum Mutation {
     },
     /// The data of text or comment node `target` changed.
     CharacterData { target: NodeId, old_value: String },
+}
+
+/// A change that custom element reactions depend on (HTML §4.13.6). Only elements
+/// with a hyphen in their name are listed, in tree order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CustomChange {
+    Connected(Vec<NodeId>),
+    Disconnected(Vec<NodeId>),
+    Attribute {
+        target: NodeId,
+        name: String,
+        old_value: Option<String>,
+        new_value: Option<String>,
+    },
+}
+
+/// Whether `name` could name a custom element.
+fn custom_name(name: &str) -> bool {
+    name.contains('-') && !name.starts_with('#')
 }
 
 /// Elements without content or end tag (HTML §13.1.2).
@@ -230,6 +260,44 @@ impl Document {
         for child in handle.children.borrow().iter() {
             self.import(child, Some(id));
         }
+        if let RcNodeData::Element {
+            template_contents, ..
+        } = &handle.data
+            && let Some(contents) = &*template_contents.borrow()
+        {
+            let fragment = self.new_template_contents(id);
+            for child in contents.children.borrow().iter() {
+                self.import(child, Some(fragment));
+            }
+        }
+    }
+
+    fn new_template_contents(&mut self, template: NodeId) -> NodeId {
+        let fragment = self.push(NodeKind::Element {
+            local_name: FRAGMENT.to_owned(),
+            attrs: Vec::new(),
+        });
+        self.template_contents.insert(template, fragment);
+        self.content_roots.insert(fragment);
+        fragment
+    }
+
+    /// The contents fragment of a `<template>` element.
+    pub fn template_contents(&self, id: NodeId) -> Option<NodeId> {
+        self.template_contents.get(&id).copied()
+    }
+
+    /// Whether `id` lies in template contents, whose elements stay inert.
+    pub fn in_template(&self, id: NodeId) -> bool {
+        !self.content_roots.is_empty() && self.content_roots.contains(&self.root_of(id))
+    }
+
+    /// The topmost inclusive ancestor of `id`.
+    pub fn root_of(&self, mut id: NodeId) -> NodeId {
+        while let Some(p) = self.node(id).parent {
+            id = p;
+        }
+        id
     }
 
     /// Id for a raw index produced by [`NodeId::raw`], if it names a node of this document.
@@ -437,6 +505,69 @@ impl Document {
             .unwrap_or_default()
     }
 
+    /// Starts recording [`CustomChange`]s.
+    pub fn track_custom_elements(&mut self) {
+        self.custom_changes.get_or_insert_default();
+    }
+
+    /// Takes the custom element changes recorded since the last call.
+    pub fn take_custom_changes(&mut self) -> Vec<CustomChange> {
+        self.custom_changes
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    /// Elements in the inclusive subtrees of `nodes` whose name has a hyphen.
+    pub fn custom_named(&self, nodes: &[NodeId]) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let mut stack: Vec<NodeId> = nodes.iter().rev().copied().collect();
+        while let Some(id) = stack.pop() {
+            if self.local_name(id).is_some_and(custom_name) {
+                out.push(id);
+            }
+            stack.extend(self.node(id).children.iter().rev());
+        }
+        out
+    }
+
+    /// Notes that `nodes` entered (or are about to leave) the document.
+    fn note_custom(&mut self, nodes: &[NodeId], connected: bool) {
+        if self.custom_changes.is_none() || !nodes.first().is_some_and(|&n| self.is_connected(n)) {
+            return;
+        }
+        let found = self.custom_named(nodes);
+        if let Some(log) = &mut self.custom_changes
+            && !found.is_empty()
+        {
+            log.push(if connected {
+                CustomChange::Connected(found)
+            } else {
+                CustomChange::Disconnected(found)
+            });
+        }
+    }
+
+    fn note_custom_attr(
+        &mut self,
+        target: NodeId,
+        name: &str,
+        old_value: Option<&str>,
+        new_value: Option<&str>,
+    ) {
+        if self.custom_changes.is_some()
+            && self.local_name(target).is_some_and(custom_name)
+            && let Some(log) = &mut self.custom_changes
+        {
+            log.push(CustomChange::Attribute {
+                target,
+                name: name.to_owned(),
+                old_value: old_value.map(str::to_owned),
+                new_value: new_value.map(str::to_owned),
+            });
+        }
+    }
+
     fn record(&mut self, m: Mutation) {
         if let Some(log) = &mut self.mutations {
             log.push(m);
@@ -464,10 +595,14 @@ impl Document {
 
     /// New detached element (`local_name` is lowercased, as in HTML documents).
     pub fn create_element(&mut self, local_name: &str) -> NodeId {
-        self.push(NodeKind::Element {
+        let id = self.push(NodeKind::Element {
             local_name: local_name.to_ascii_lowercase(),
             attrs: Vec::new(),
-        })
+        });
+        if self.local_name(id) == Some("template") {
+            self.new_template_contents(id);
+        }
+        id
     }
 
     /// New detached text node.
@@ -486,6 +621,7 @@ impl Document {
             return;
         }
         let (prev, next) = (self.previous_sibling(id), self.next_sibling(id));
+        self.note_custom(&[id], false);
         if let Some(p) = self.nodes[id.index()].parent.take() {
             self.nodes[p.index()].children.retain(|&c| c != id);
             self.record_children(p, Vec::new(), vec![id], prev, next);
@@ -526,6 +662,7 @@ impl Document {
         self.nodes[child.index()].parent = Some(parent);
         self.record_children(parent, vec![child], Vec::new(), prev, reference);
         self.note_inserted_scripts(child);
+        self.note_custom(&[child], true);
         self.touch();
         Ok(())
     }
@@ -584,6 +721,7 @@ impl Document {
                 }
             };
             // Setting an attribute to its current value is still a mutation (DOM §4.9.2).
+            self.note_custom_attr(id, &name, old.as_deref(), Some(value));
             self.record(Mutation::Attribute {
                 target: id,
                 name,
@@ -602,6 +740,7 @@ impl Document {
             && let Some(i) = attrs.iter().position(|a| a.name == name)
         {
             let old = attrs.remove(i).value;
+            self.note_custom_attr(id, &name, Some(&old), None);
             self.record(Mutation::Attribute {
                 target: id,
                 name,
@@ -639,6 +778,7 @@ impl Document {
     }
 
     fn remove_children(&mut self, id: NodeId) -> Vec<NodeId> {
+        self.note_custom(&self.node(id).children.clone(), false);
         let children = std::mem::take(&mut self.nodes[id.index()].children);
         for &c in &children {
             self.nodes[c.index()].parent = None;
@@ -646,7 +786,8 @@ impl Document {
         children
     }
 
-    /// `innerHTML` setter: parses `html` as a fragment in the context of element `id`.
+    /// `innerHTML` setter: parses `html` as a fragment in the context of element
+    /// `id` (for a `<template>`, into its contents).
     pub fn set_inner_html(&mut self, id: NodeId, html: &str) {
         let Some(context) = self.local_name(id).map(str::to_owned) else {
             return;
@@ -659,6 +800,7 @@ impl Document {
         let rc =
             html5ever::parse_fragment(RcDom::default(), Default::default(), name, Vec::new(), true)
                 .one(html);
+        let id = self.template_contents(id).unwrap_or(id);
         let removed = self.remove_children(id);
         // The fragment parser wraps the result in a synthetic <html> element.
         let root = rc.document.children.borrow().first().cloned();
@@ -668,6 +810,7 @@ impl Document {
             }
         }
         let added = self.node(id).children.clone();
+        self.note_custom(&added, true);
         self.record_children(id, added, removed, None, None);
         self.touch();
     }
@@ -676,7 +819,7 @@ impl Document {
     pub fn inner_html(&self, id: NodeId) -> String {
         let mut out = String::new();
         let raw = self.local_name(id).is_some_and(|n| RAW_TEXT.contains(&n));
-        for &c in &self.node(id).children {
+        for &c in &self.node(self.template_contents(id).unwrap_or(id)).children {
             self.serialize(c, raw, &mut out);
         }
         out
@@ -740,6 +883,15 @@ impl Document {
                 self.nodes[copy.index()].children.push(cc);
             }
         }
+        if self.local_name(id) == Some("template") {
+            let contents = self.new_template_contents(copy);
+            let source = self.template_contents(id).filter(|_| deep);
+            for c in source.map_or(Vec::new(), |s| self.node(s).children.clone()) {
+                let cc = self.clone_node(c, true);
+                self.nodes[cc.index()].parent = Some(contents);
+                self.nodes[contents.index()].children.push(cc);
+            }
+        }
         copy
     }
 }
@@ -772,6 +924,56 @@ mod tests {
         assert_eq!(doc.text_content(h1), "Hello, sinter!");
         let body = doc.find_element("body").unwrap();
         assert_eq!(doc.node(h1).parent, Some(body));
+    }
+
+    #[test]
+    fn template_contents_stay_out_of_the_tree() {
+        let mut doc = Document::parse_html("<template id=t><p>in</p></template><p>out</p>");
+        let t = doc.element_by_id("t").unwrap();
+        assert_eq!(
+            doc.elements()
+                .filter(|&e| doc.local_name(e) == Some("p"))
+                .count(),
+            1
+        );
+        assert_eq!(doc.inner_html(t), "<p>in</p>");
+        let contents = doc.template_contents(t).unwrap();
+        assert!(doc.in_template(doc.node(contents).children[0]));
+        let copy = doc.clone_node(t, true);
+        doc.set_inner_html(t, "<b>new</b>");
+        assert_eq!(
+            doc.outer_html(t),
+            "<template id=\"t\"><b>new</b></template>"
+        );
+        assert_eq!(doc.inner_html(copy), "<p>in</p>");
+        assert!(doc.node(t).children.is_empty());
+    }
+
+    #[test]
+    fn custom_element_changes_are_tracked() {
+        let mut doc = Document::parse_html("<body></body>");
+        doc.track_custom_elements();
+        let body = doc.find_element("body").unwrap();
+        let div = doc.create_element("div");
+        let x = doc.create_element("x-a");
+        doc.append_child(div, x).unwrap();
+        doc.set_attr(div, "k", "v");
+        doc.set_attr(x, "k", "v");
+        doc.append_child(body, div).unwrap();
+        doc.set_text_content(body, "");
+        assert_eq!(
+            doc.take_custom_changes(),
+            [
+                CustomChange::Attribute {
+                    target: x,
+                    name: "k".into(),
+                    old_value: None,
+                    new_value: Some("v".into())
+                },
+                CustomChange::Connected(vec![x]),
+                CustomChange::Disconnected(vec![x]),
+            ]
+        );
     }
 
     #[test]

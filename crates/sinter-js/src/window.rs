@@ -561,5 +561,4 @@ pub(crate) fn install(ctx: &mut Context) {
     global_value(ctx, "document", doc);
     events::install_constructors(ctx);
     crate::xhr::install(ctx);
-    crate::dom::install_interface_objects(ctx);
 }

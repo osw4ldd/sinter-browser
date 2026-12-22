@@ -1131,3 +1131,186 @@ fn large_scopes_resolve_names() {
         "arg|5|block|70|set|199|let|const|undefined|TypeError|42"
     );
 }
+
+#[test]
+fn legacy_events_are_created_and_initialized() {
+    let (mut r, mut d) = realm("<div id=a></div>");
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "var seen = [];
+             document.addEventListener('spfready', e => seen.push(e.type, e.detail.n, e.cancelable));
+             var e = document.createEvent('CustomEvent');
+             e.initCustomEvent('spfready', true, true, {n: 3});
+             document.getElementById('a').dispatchEvent(e);
+             var p = document.createEvent('Event');
+             p.initEvent('foo', true, true);
+             p.preventDefault();
+             var m = document.createEvent('MouseEvents');
+             m.initMouseEvent('click', true, false, window, 1, 10, 20, 30, 40, true);
+             var bad = '';
+             try { document.createEvent('Nope'); } catch (x) { bad = x.name; }
+             [seen.join(), p.defaultPrevented, m instanceof MouseEvent, m.clientX, m.ctrlKey,
+              Event.AT_TARGET, e.BUBBLING_PHASE, bad].join('|')"
+        ),
+        "spfready,3,true|true|true|30|true|2|3|NotSupportedError"
+    );
+}
+
+#[test]
+fn document_collections_and_timing() {
+    let (mut r, mut d) =
+        realm("<form></form><img><a href=x></a><a></a><script src=a.js></script><canvas></canvas>");
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "[document.scripts.length, document.images.length, document.forms.length,
+              document.links.length, document.querySelector('canvas').getContext('2d'),
+              performance.timing.navigationStart > 1e12,
+              performance.timing.loadEventEnd].join('|')"
+        ),
+        "1|1|1|1||true|0"
+    );
+    r.document_loaded(&mut d);
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "var t = performance.timing;
+             String(t.navigationStart <= t.domInteractive && t.domInteractive <= t.loadEventEnd)"
+        ),
+        "true"
+    );
+}
+
+#[test]
+fn interfaces_have_their_own_prototypes() {
+    let (mut r, mut d) = realm("<div id=a>x</div><video></video><my-el></my-el><blink></blink>");
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "class A extends HTMLElement {}
+             A.prototype.async = function () { return 1; };
+             const has = (c, m) => Object.prototype.hasOwnProperty.call(c.prototype, m);
+             const a = document.getElementById('a');
+             [has(Node, 'firstChild'), has(Element, 'firstChild'),
+              has(Element, 'getAttribute'), has(HTMLScriptElement, 'async'),
+              has(EventTarget, 'addEventListener'), has(Node, 'addEventListener'),
+              a.constructor === HTMLDivElement, 'src' in a, typeof a.append,
+              typeof document.append, typeof a.firstChild.append, typeof a.firstChild.remove,
+              Object.getPrototypeOf(HTMLVideoElement) === HTMLMediaElement,
+              document.querySelector('my-el').constructor.name,
+              document.querySelector('blink').constructor.name, Node.TEXT_NODE,
+              new Text('hi').data, document.createDocumentFragment() instanceof DocumentFragment,
+              window instanceof Window, window instanceof EventTarget].join()"
+        ),
+        "true,false,true,true,true,false,true,false,function,function,undefined,function,true,\
+         HTMLElement,HTMLUnknownElement,3,hi,true,true,true"
+    );
+}
+
+#[test]
+fn custom_elements_upgrade_and_react() {
+    let (mut r, mut d) = realm("<x-a id=p k=1 z=2></x-a><div id=box></div>");
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "var log = [];
+             class XA extends HTMLElement {
+               static get observedAttributes() { return ['k']; }
+               constructor() { super(); this.made = true; log.push('new ' + (this.id || '-')); }
+               connectedCallback() { log.push('in ' + (this.id || '-')); }
+               disconnectedCallback() { log.push('out ' + (this.id || '-')); }
+               attributeChangedCallback(n, o, v) { log.push(n + ':' + o + '>' + v); }
+             }
+             customElements.define('x-a', XA);
+             const p = document.getElementById('p');
+             log.push(p.made, p instanceof XA, '|');
+             const e = document.createElement('x-a');
+             e.id = 'e'; e.setAttribute('k', 'v'); e.setAttribute('z', 'v');
+             const wrap = document.createElement('div'); wrap.appendChild(e);
+             log.push('|');
+             const box = document.getElementById('box'); box.appendChild(wrap); wrap.remove(); log.push('|');
+             box.innerHTML = '<p><x-a id=h></x-a></p>'; box.textContent = ''; log.push('|');
+             log.push(new XA().localName, '|');
+             const t = document.createElement('template'); t.innerHTML = '<x-a id=t></x-a>';
+             t.content.cloneNode(true); log.push('|');
+             document.importNode(t.content, true);
+             log.join(' ')"
+        ),
+        "new p k:null>1 in p true true | new - k:null>v | in e out e | new h in h out h | \
+         new - x-a | | new t"
+    );
+}
+
+#[test]
+fn failed_upgrades_do_not_stop_the_page() {
+    let (mut r, mut d) = realm("<x-bad></x-bad><x-bad></x-bad>");
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "var n = 0;
+             customElements.define('x-bad', class extends HTMLElement {
+               constructor() { super(); n++; throw new Error('no'); }
+             });
+             let plain = ''; try { new HTMLElement() } catch (e) { plain = e.name }
+             n + plain"
+        ),
+        "2TypeError"
+    );
+}
+
+#[test]
+fn templates_and_tree_walkers() {
+    let (mut r, mut d) = realm(
+        "<template id=t><p>in</p></template><div id=a>one<b>two<!--c--></b><i>three</i></div>",
+    );
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "const t = document.getElementById('t'), a = document.getElementById('a');
+             const texts = [];
+             const w = document.createTreeWalker(a, NodeFilter.SHOW_TEXT);
+             while (w.nextNode()) texts.push(w.currentNode.data);
+             const f = document.createTreeWalker(a, NodeFilter.SHOW_ALL,
+               n => n.localName === 'b' ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT);
+             const names = [];
+             while (f.nextNode()) names.push(f.currentNode.nodeName);
+             const back = [f.previousNode().nodeName, f.previousSibling().nodeName, f.parentNode() === a];
+             const it = document.createNodeIterator(a, NodeFilter.SHOW_ELEMENT);
+             const its = []; for (let n; (n = it.nextNode());) its.push(n.localName);
+             [t.content.nodeType, t.content.firstChild.textContent, t.childNodes.length,
+              document.querySelectorAll('p').length, texts.join('+'), names.join('+'),
+              back.join('+'), its.join('+'), it.previousNode().localName,
+              document.implementation.createHTMLDocument('T').title].join()"
+        ),
+        "11,in,0,0,one+two+three,#text+I+#text,I+#text+true,div+b+i,i,T"
+    );
+}
+
+#[test]
+fn attributes_and_adjacent_insertion() {
+    let (mut r, mut d) = realm("<p id=a class=k>x</p>");
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "const a = document.getElementById('a');
+             const s = a.attributes;
+             a.insertAdjacentElement('afterend', document.createElement('hr'));
+             a.insertAdjacentText('beforeend', 'y'); a.normalize();
+             const list = [s.length, s[0].name, s.getNamedItem('class').value, s.item(9),
+                           a.childNodes.length, a.nextSibling.localName];
+             a.replaceChildren('q', document.createElement('b'));
+             list.push(a.innerHTML); a.outerHTML = '<u></u>'; 
+             list.push(document.body.innerHTML); list.join('|')"
+        ),
+        "2|id|k||1|hr|q<b></b>|<u></u><hr>"
+    );
+}

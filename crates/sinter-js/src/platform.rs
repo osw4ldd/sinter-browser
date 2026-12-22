@@ -1,8 +1,8 @@
 //! `structuredClone`, `HTMLElement.prototype.dataset`, the observers
 //! (`IntersectionObserver`, `ResizeObserver`, `MutationObserver`) and
-//! `customElements`.
+//! `DOMParser`.
 
-use boa_engine::object::builtins::{JsArray, JsFunction, JsPromise, JsProxy};
+use boa_engine::object::builtins::{JsArray, JsPromise, JsProxy};
 use boa_engine::property::PropertyDescriptor;
 use boa_engine::{
     Context, Finalize, JsData, JsObject, JsResult, JsString, JsValue, NativeFunction, Trace,
@@ -631,7 +631,7 @@ fn construct_observer(
 }
 
 /// Defines `globalThis[name]` as a constructor with `methods` on its prototype.
-fn define_class(
+pub(crate) fn define_class(
     ctx: &mut Context,
     name: &str,
     length: usize,
@@ -1087,157 +1087,6 @@ fn install_dom_parser(ctx: &mut Context) -> JsResult<()> {
     )
 }
 
-// --- customElements --------------------------------------------------------------------------
-
-#[derive(Debug, Default, Trace, Finalize, JsData)]
-struct Registry {
-    defined: Vec<(String, JsObject)>,
-    /// `whenDefined` promises still waiting: `(name, resolve)`.
-    waiting: Vec<(String, JsFunction)>,
-}
-
-fn registry<R>(this: &JsValue, f: impl FnOnce(&mut Registry) -> R) -> JsResult<R> {
-    let o = this
-        .as_object()
-        .ok_or_else(|| type_error("Illegal invocation"))?;
-    let mut r = o
-        .downcast_mut::<Registry>()
-        .ok_or_else(|| type_error("Illegal invocation"))?;
-    Ok(f(&mut r))
-}
-
-/// A valid custom element name (simplified): a lower-case ASCII letter first and a hyphen.
-fn valid_element_name(name: &str) -> bool {
-    const RESERVED: &[&str] = &[
-        "annotation-xml",
-        "color-profile",
-        "font-face",
-        "font-face-src",
-        "font-face-uri",
-        "font-face-format",
-        "font-face-name",
-        "missing-glyph",
-    ];
-    name.starts_with(|c: char| c.is_ascii_lowercase())
-        && name.contains('-')
-        && !name.chars().any(|c| c.is_ascii_uppercase())
-        && !RESERVED.contains(&name)
-}
-
-fn ce_define(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let name = arg(args, 0).to_string(ctx)?.to_std_string_lossy();
-    let ctor = arg(args, 1)
-        .as_object()
-        .filter(JsObject::is_constructor)
-        .ok_or_else(|| {
-            type_error("customElements.define: the second argument must be a constructor")
-        })?;
-    if !valid_element_name(&name) {
-        return Err(dom_exception(
-            ctx,
-            &format!("'{name}' is not a valid custom element name"),
-            "SyntaxError",
-        ));
-    }
-    let resolved = registry(this, |r| {
-        if r.defined
-            .iter()
-            .any(|(n, c)| *n == name || JsObject::equals(c, &ctor))
-        {
-            return None;
-        }
-        r.defined.push((name.clone(), ctor.clone()));
-        let (ready, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut r.waiting)
-            .into_iter()
-            .partition(|(n, _)| *n == name);
-        r.waiting = rest;
-        Some(ready)
-    })?;
-    let Some(ready) = resolved else {
-        return Err(dom_exception(
-            ctx,
-            &format!("'{name}' has already been defined"),
-            "NotSupportedError",
-        ));
-    };
-    for (_, resolve) in ready {
-        resolve.call(&JsValue::undefined(), &[ctor.clone().into()], ctx)?;
-    }
-    Ok(JsValue::undefined())
-}
-
-fn ce_get(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let name = arg(args, 0).to_string(ctx)?.to_std_string_lossy();
-    registry(this, |r| {
-        r.defined
-            .iter()
-            .find(|(n, _)| *n == name)
-            .map_or(JsValue::undefined(), |(_, c)| c.clone().into())
-    })
-}
-
-fn ce_get_name(this: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-    let Some(ctor) = arg(args, 0).as_object() else {
-        return Ok(JsValue::null());
-    };
-    registry(this, |r| {
-        r.defined
-            .iter()
-            .find(|(_, c)| JsObject::equals(c, &ctor))
-            .map_or(JsValue::null(), |(n, _)| js_str(n))
-    })
-}
-
-fn ce_when_defined(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let name = arg(args, 0).to_string(ctx)?.to_std_string_lossy();
-    if !valid_element_name(&name) {
-        let e = dom_exception(
-            ctx,
-            &format!("'{name}' is not a valid custom element name"),
-            "SyntaxError",
-        );
-        return Ok(JsPromise::reject(e, ctx)?.into());
-    }
-    let found = registry(this, |r| {
-        r.defined
-            .iter()
-            .find(|(n, _)| *n == name)
-            .map(|(_, c)| c.clone())
-    })?;
-    if let Some(ctor) = found {
-        return Ok(JsPromise::resolve(ctor, ctx)?.into());
-    }
-    let (promise, resolvers) = JsPromise::new_pending(ctx);
-    registry(this, |r| r.waiting.push((name, resolvers.resolve)))?;
-    Ok(promise.into())
-}
-
-fn install_custom_elements(ctx: &mut Context) -> JsResult<()> {
-    let proto = ctx.intrinsics().constructors().object().prototype();
-    let reg = JsObject::from_proto_and_data(proto, Registry::default());
-    let methods: [(&str, usize, NativeFunction); 5] = [
-        ("define", 2, NativeFunction::from_fn_ptr(ce_define)),
-        ("get", 1, NativeFunction::from_fn_ptr(ce_get)),
-        ("getName", 1, NativeFunction::from_fn_ptr(ce_get_name)),
-        (
-            "whenDefined",
-            1,
-            NativeFunction::from_fn_ptr(ce_when_defined),
-        ),
-        (
-            "upgrade",
-            1,
-            NativeFunction::from_fn_ptr(|_, _, _| Ok(JsValue::undefined())),
-        ),
-    ];
-    for (name, len, f) in methods {
-        define_fn(ctx, &reg, name, len, f);
-    }
-    ctx.global_object()
-        .set(js_string!("customElements"), reg, false, ctx)?;
-    Ok(())
-}
-
 // --- install -------------------------------------------------------------------------------------
 
 pub(crate) fn install(ctx: &mut Context) -> JsResult<()> {
@@ -1252,5 +1101,5 @@ pub(crate) fn install(ctx: &mut Context) -> JsResult<()> {
     install_dataset(ctx)?;
     install_observers(ctx)?;
     install_dom_parser(ctx)?;
-    install_custom_elements(ctx)
+    crate::custom_elements::install(ctx)
 }
