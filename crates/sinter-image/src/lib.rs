@@ -33,6 +33,7 @@ const PNG_IHDR_TYPE: &[u8] = b"IHDR";
 const JPEG_SIGNATURE: &[u8] = &[0xFF, 0xD8, 0xFF];
 const GIF87A_SIGNATURE: &[u8] = b"GIF87a";
 const GIF89A_SIGNATURE: &[u8] = b"GIF89a";
+const ICO_SIGNATURE: &[u8] = &[0x00, 0x00, 0x01, 0x00];
 const WEBP_RIFF: &[u8] = b"RIFF";
 const WEBP_HEADER: &[u8] = b"WEBPVP";
 
@@ -77,6 +78,8 @@ pub enum ImageFormat {
     Gif,
     /// WebP image format (`.webp`).
     Webp,
+    /// Windows icon (`.ico`); the largest entry is decoded.
+    Ico,
 }
 
 impl ImageFormat {
@@ -86,6 +89,7 @@ impl ImageFormat {
             Self::Jpeg => image::ImageFormat::Jpeg,
             Self::Gif => image::ImageFormat::Gif,
             Self::Webp => image::ImageFormat::WebP,
+            Self::Ico => image::ImageFormat::Ico,
         }
     }
 }
@@ -125,7 +129,7 @@ impl std::error::Error for DecodeError {}
 /// WHATWG MIME Sniffing Standard (image type pattern matching table).
 ///
 /// Any external `Content-Type` header is ignored, and no leading bytes are
-/// skipped. Returns `None` if the prefix does not match PNG, JPEG, GIF, or WebP.
+/// skipped. Returns `None` if the prefix does not match PNG, JPEG, GIF, WebP or ICO.
 #[must_use]
 pub fn sniff(bytes: &[u8]) -> Option<ImageFormat> {
     if bytes.starts_with(PNG_SIGNATURE) {
@@ -136,6 +140,8 @@ pub fn sniff(bytes: &[u8]) -> Option<ImageFormat> {
         Some(ImageFormat::Gif)
     } else if bytes.starts_with(WEBP_RIFF) && bytes.get(8..14) == Some(WEBP_HEADER) {
         Some(ImageFormat::Webp)
+    } else if bytes.starts_with(ICO_SIGNATURE) {
+        Some(ImageFormat::Ico)
     } else {
         None
     }
@@ -277,7 +283,9 @@ fn read_dimensions(bytes: &[u8], format: ImageFormat) -> Result<(u32, u32), Deco
             Some(dims) => Ok(dims),
             None => read_dimensions_with_image(bytes, format),
         },
-        ImageFormat::Jpeg | ImageFormat::Webp => read_dimensions_with_image(bytes, format),
+        ImageFormat::Jpeg | ImageFormat::Webp | ImageFormat::Ico => {
+            read_dimensions_with_image(bytes, format)
+        }
     }
 }
 
@@ -546,7 +554,11 @@ mod tests {
         assert_eq!(sniff(b"RIFF\x00\x00\x00\x00WEBP"), None);
         assert_eq!(sniff(b"RIFF\x00\x00\x00\x00WAVEfmt "), None);
         assert_eq!(sniff(b"BM\x00\x00\x00\x00"), None);
-        assert_eq!(sniff(&[0x00, 0x00, 0x01, 0x00]), None);
+        assert_eq!(sniff(&[0x00, 0x00, 0x02, 0x00]), None, "cursor file");
+        assert_eq!(
+            sniff(&[0x00, 0x00, 0x01, 0x00, 0x01]),
+            Some(ImageFormat::Ico)
+        );
         assert_eq!(sniff(b" \x89PNG\r\n\x1a\n"), None);
     }
 

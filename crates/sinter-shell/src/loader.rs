@@ -298,7 +298,6 @@ async fn collect_scripts(page: &Page, location: &str) -> PageScripts {
 /// Maximum image bytes accepted from the network (before decoding).
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 
-/// Fetches and decodes one image (blocking; call off the UI thread).
 /// Payload of a `data:` URL (RFC 2397): base64 or percent-encoded.
 fn decode_data_url(url: &str) -> Option<Vec<u8>> {
     let (meta, data) = url.strip_prefix("data:")?.split_once(',')?;
@@ -353,11 +352,17 @@ fn percent_decode(s: &str) -> Vec<u8> {
     out
 }
 
+/// Fetches and decodes one image (blocking; call off the UI thread).
 pub fn fetch_image(url: &str) -> Result<std::sync::Arc<sinter_render::DecodedImage>, String> {
     let bytes = fetch_bytes(url, Destination::Image)?;
     sinter_image::decode(&bytes)
         .map(std::sync::Arc::new)
         .map_err(|e| e.to_string())
+}
+
+/// Downloads a site icon, undecoded.
+pub fn fetch_icon(url: &str) -> Result<Vec<u8>, String> {
+    fetch_bytes(url, Destination::Image)
 }
 
 /// Downloads an `@font-face` font file (unpacked by the engine).

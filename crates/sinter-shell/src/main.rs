@@ -18,6 +18,7 @@ mod cors;
 mod loader;
 mod scroll;
 mod settings;
+mod site_icons;
 mod textfield;
 #[cfg(windows)]
 mod web_fonts;

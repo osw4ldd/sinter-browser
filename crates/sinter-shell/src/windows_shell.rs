@@ -84,6 +84,7 @@ use crate::browser::{self, Browser, LoadRequest};
 use crate::chrome::{Chrome, FIELD_H, Hit, R, TOOLBAR_H};
 use crate::scroll::{self, SmoothScroll};
 use crate::settings::{self, Settings};
+use crate::site_icons;
 use crate::textfield::TextField;
 use sinter_net::Diagnostics;
 
@@ -734,10 +735,11 @@ impl App {
                 let seed = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_nanos() as u64 / 1000);
-                Some(
-                    self.settings
-                        .start_page(req.url == settings::START_CUSTOMIZE, seed),
-                )
+                Some(self.settings.start_page(
+                    req.url == settings::START_CUSTOMIZE,
+                    seed,
+                    self.icons_dir().as_deref(),
+                ))
             }
             settings::SETTINGS_PAGE => Some(self.settings.settings_page(&self.overrides)),
             _ => None,
@@ -809,6 +811,7 @@ impl App {
                 layout,
             );
             self.apply_js(i, fx);
+            self.save_site_icon(i);
         }
         if !self.browser.tabs.iter().any(|t| t.is_loading()) {
             // SAFETY: `hwnd` is live; killing a missing timer is harmless.
@@ -1322,7 +1325,28 @@ impl App {
         }
     }
 
+    fn icons_dir(&self) -> Option<std::path::PathBuf> {
+        self.settings_path
+            .as_deref()
+            .and_then(settings::Settings::icons_dir)
+    }
+
+    /// Saves the logo of the page in `tab` when its site is a favorite without one.
+    fn save_site_icon(&self, tab: usize) {
+        let tab = &self.browser.tabs[tab];
+        if let Some(dir) = self.icons_dir()
+            && let Some(page) = tab.page.as_ref()
+            && let Some(path) = site_icons::missing(tab.url(), &self.settings.favorites, &dir)
+        {
+            let candidates = site_icons::candidates(page.document(), tab.url());
+            std::thread::spawn(move || site_icons::download(&candidates, &path));
+        }
+    }
+
     fn save_settings(&self) {
+        if let Some(dir) = self.icons_dir() {
+            site_icons::prune(&self.settings.favorites, &dir);
+        }
         if let Some(path) = &self.settings_path
             && let Err(e) = self.settings.save(path)
         {
@@ -1340,6 +1364,9 @@ impl App {
         }
         let added = self.settings.toggle_favorite(&url, &title);
         self.save_settings();
+        if added {
+            self.save_site_icon(self.browser.active);
+        }
         self.show_note(if added {
             format!("Added “{title}” to Favorites")
         } else {
@@ -2984,9 +3011,13 @@ pub fn screenshot(
     };
     use windows::core::PCWSTR;
 
-    let saved = settings::Settings::default_path().map_or_else(settings::Settings::default, |p| {
-        settings::Settings::load(&p)
-    });
+    let settings_path = settings::Settings::default_path();
+    let saved = settings_path
+        .as_deref()
+        .map_or_else(settings::Settings::default, settings::Settings::load);
+    let icons = settings_path
+        .as_deref()
+        .and_then(settings::Settings::icons_dir);
     let built_in = |html: &str| crate::loader::Loaded {
         location: url.to_owned(),
         page: sinter_render::Page::new(html),
@@ -2996,7 +3027,7 @@ pub fn screenshot(
     let loaded = match url {
         // Built-in pages, from the saved settings (seed 0 when random).
         settings::START_PAGE | settings::START_CUSTOMIZE => {
-            built_in(&saved.start_page(url == settings::START_CUSTOMIZE, 0))
+            built_in(&saved.start_page(url == settings::START_CUSTOMIZE, 0, icons.as_deref()))
         }
         settings::SETTINGS_PAGE => built_in(&saved.settings_page("")),
         _ => crate::loader::load(url, None),

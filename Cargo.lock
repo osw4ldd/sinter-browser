@@ -2057,6 +2057,7 @@ dependencies = [
 name = "sinter-shell"
 version = "0.1.0"
 dependencies = [
+ "sinter-dom",
  "sinter-image",
  "sinter-js",
  "sinter-net",

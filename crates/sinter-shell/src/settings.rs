@@ -260,6 +260,11 @@ impl Settings {
         std::env::var_os("APPDATA").map(|d| Path::new(&d).join("Sinter").join("settings.txt"))
     }
 
+    /// Folder with saved site logos, next to the settings file.
+    pub fn icons_dir(settings_file: &Path) -> Option<PathBuf> {
+        settings_file.parent().map(|d| d.join("icons"))
+    }
+
     /// Reads settings; a missing or unreadable file gives the defaults.
     pub fn load(path: &Path) -> Self {
         std::fs::read_to_string(path).map_or_else(|_| Self::default(), |s| Self::parse(&s))
@@ -442,8 +447,9 @@ impl Settings {
     }
 
     /// HTML of `sinter://start` (`customize`: with the customize panel open,
-    /// `sinter://start/customize`). `seed` picks the wallpaper when it is random.
-    pub fn start_page(&self, customize: bool, seed: u64) -> String {
+    /// `sinter://start/customize`). `seed` picks the wallpaper when it is random;
+    /// `icons` is the folder with saved site logos.
+    pub fn start_page(&self, customize: bool, seed: u64, icons: Option<&Path>) -> String {
         let mut sections = String::new();
         if self.show_favorites {
             sections.push_str("<section class=\"card favorites-card\"><h1>Favorites</h1>");
@@ -455,15 +461,22 @@ impl Settings {
                 sections.push_str("<div class=\"favorites\">");
                 for f in &self.favorites {
                     let name = display_name(f);
-                    let letter = name
-                        .chars()
-                        .find(|c| c.is_alphanumeric())
-                        .map_or('?', |c| c.to_uppercase().next().unwrap_or(c));
+                    let icon = crate::site_icons::data_url(&f.url, icons).map_or_else(
+                        || {
+                            let letter = name
+                                .chars()
+                                .find(|c| c.is_alphanumeric())
+                                .map_or('?', |c| c.to_uppercase().next().unwrap_or(c));
+                            format!("<span class=\"icon\">{}</span>", esc(&letter.to_string()))
+                        },
+                        |src| {
+                            format!("<span class=\"icon logo\"><img src=\"{src}\" alt=\"\"></span>")
+                        },
+                    );
                     let _ = write!(
                         sections,
-                        "<a class=\"tile\" href=\"{}\"><span class=\"icon\">{}</span><span class=\"name\">{}</span></a>",
+                        "<a class=\"tile\" href=\"{}\">{icon}<span class=\"name\">{}</span></a>",
                         esc(&f.url),
-                        esc(&letter.to_string()),
                         esc(&name)
                     );
                 }
@@ -771,6 +784,11 @@ impl Settings {
             &[
                 row("Version", "Sinter for Windows", env!("CARGO_PKG_VERSION")),
                 row(
+                    "Engine",
+                    "Sinter's own HTML, CSS, layout and paint engine.",
+                    "Bloomery",
+                ),
+                row(
                     "Source code",
                     "Sinter is open source under the MIT and Apache 2.0 licenses.",
                     "<a class=\"action\" href=\"https://github.com/osw4ldd/sinter-browser\">GitHub</a>",
@@ -947,11 +965,13 @@ mod tests {
     fn pages_escape_and_link_actions() {
         let mut s = Settings::default();
         s.favorites.clear();
-        assert!(s.start_page(false, 0).contains("class=\"empty\""));
+        assert!(s.start_page(false, 0, None).contains("class=\"empty\""));
         s.toggle_favorite("https://example.com/?a=1&b=<2>", "<script>x</script>");
-        let start = s.start_page(false, 0);
+        let start = s.start_page(false, 0, None);
         assert!(start.contains("&lt;script&gt;x&lt;/script&gt;"));
         assert!(!start.contains("<script>"));
+        let logos = Settings::default().start_page(false, 0, None);
+        assert_eq!(logos.matches("class=\"icon logo\"").count(), 3);
         assert!(start.contains("<span class=\"icon\">S</span>"));
         assert!(!start.contains("{{"));
         let settings = s.settings_page("Proxy from --proxy.");
@@ -968,12 +988,12 @@ mod tests {
     fn start_page_customizing_and_wallpapers() {
         let mut s = Settings::default();
         // Random: the seed picks the wallpaper; the page always has one.
-        let a = s.start_page(false, 0);
-        let b = s.start_page(false, 1);
+        let a = s.start_page(false, 0, None);
+        let b = s.start_page(false, 1, None);
         assert!(a.contains("class=\"wallpaper\""));
         assert_ne!(a, b);
         assert!(!a.contains("class=\"customize\""));
-        let c = s.start_page(true, 0);
+        let c = s.start_page(true, 0, None);
         assert!(c.contains("<aside class=\"customize\">"));
         assert!(c.contains(">Done</a>"));
         assert!(c.contains("set?wallpaper=random"));
@@ -983,7 +1003,7 @@ mod tests {
             Action::Changed
         );
         assert_eq!(s.wallpaper, "tide");
-        assert_eq!(s.start_page(false, 0), s.start_page(false, 5));
+        assert_eq!(s.start_page(false, 0, None), s.start_page(false, 5, None));
         assert_eq!(
             s.apply("sinter://settings/set?wallpaper=nope"),
             Action::None
@@ -992,12 +1012,12 @@ mod tests {
             s.apply("sinter://settings/set?background=off"),
             Action::Changed
         );
-        assert!(s.start_page(false, 0).contains("class=\"plain\""));
+        assert!(s.start_page(false, 0, None).contains("class=\"plain\""));
         assert_eq!(
             s.apply("sinter://settings/set?start-privacy=off"),
             Action::Changed
         );
-        assert!(!s.start_page(false, 0).contains("privacy-card"));
+        assert!(!s.start_page(false, 0, None).contains("privacy-card"));
         assert_eq!(
             s.apply("sinter://settings/set?search=yandex"),
             Action::Changed

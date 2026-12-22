@@ -1,7 +1,7 @@
 # Sinter
 
-**A lightweight web browser written in Rust: its own engine, a privacy-focused network layer
-and a native Windows 11 shell.**
+**A lightweight web browser written in Rust: its own engine, Bloomery, a privacy-focused
+network layer and a native Windows 11 shell.**
 
 > [!WARNING]
 > **Sinter is in early development (pre-alpha).** There is no release yet and nothing is
@@ -10,11 +10,12 @@ and a native Windows 11 shell.**
 > follow the work, try it from source and give feedback. Expect breaking changes, missing
 > features and bugs.
 
-![Sinter start page](design/screenshots/m5g-start-page-dunes.png)
+![Sinter start page](design/screenshots/m5s-start-page.png)
 
 ## Contents
 
 - [Why Sinter](#why-sinter)
+- [The Bloomery engine](#the-bloomery-engine)
 - [Status](#status)
 - [What works today](#what-works-today)
 - [What does not work yet](#what-does-not-work-yet)
@@ -29,8 +30,8 @@ and a native Windows 11 shell.**
 
 ## Why Sinter
 
-Most browsers today share one of three large engines. Sinter is an independent engine written
-from the web standards (WHATWG, W3C, IETF) in Rust, with three goals:
+Most browsers today share one of three large engines. Sinter has its own, written from the web
+standards (WHATWG, W3C, IETF) in Rust, with three goals:
 
 1. **Light on the system.** A single-process design, a small memory footprint and no
    background services, so that reading the web does not slow the computer down. Memory use
@@ -43,6 +44,51 @@ from the web standards (WHATWG, W3C, IETF) in Rust, with three goals:
 Sinter does not aim to replace mainstream browsers for every site soon. The first target is
 the reading web: articles, news, Wikipedia, documentation, forums and search.
 
+## The Bloomery engine
+
+**Sinter** is the browser: the window, tabs, settings and network layer. **Bloomery** is the
+engine inside it, the part that turns HTML and CSS into the page you see. A bloomery is the
+furnace in which iron was first smelted, and sintering is how metal powder becomes a solid part.
+
+Bloomery is not based on Blink, WebKit or Gecko. It has its own style cascade, block and inline
+layout, positioning, display list, hit testing and text selection. It builds on these Rust
+libraries for well-defined parts:
+
+| Part | Done by |
+|---|---|
+| HTML parsing | html5ever |
+| CSS tokenizing | cssparser |
+| Flexbox and grid algorithms | taffy |
+| SVG drawing | resvg |
+| JavaScript language | [boa](https://github.com/boa-dev/boa); the web APIs around it (DOM, events, `fetch`, ...) are Sinter's |
+| Drawing text and shapes on screen | Direct2D and DirectWrite, in the Windows shell |
+
+The engine is the `sinter-dom`, `sinter-style`, `sinter-layout`, `sinter-image` and
+`sinter-render` crates. They contain no `unsafe` code and nothing specific to Windows.
+
+**What it can and cannot do, in short**
+
+| Can | Cannot yet |
+|---|---|
+| Articles, news, documentation and other pages made mostly of text and images | Large web applications: webmail, office suites, banking |
+| Modern CSS layout: flexbox, grid, sticky, media queries, web fonts | Transforms, transitions, animations, shadows, filters, `opacity` |
+| PNG, JPEG, GIF (first frame), WebP, SVG and ICO images | Video, audio, Canvas, WebGL |
+| Scripts and ES modules, single-page navigation, some React sites | Workers, IndexedDB, WebSocket, `Intl`; fast execution of heavy scripts (no JIT) |
+| Forms, selection, find on page, zoom, light and dark mode | Screen readers, extensions |
+
+How some real sites did in December 2026, rendered headless with scripts on:
+
+| Site | Result |
+|---|---|
+| Wikipedia, docs.rs | Render |
+| BBC News, react.dev | Render, with their scripts running; loading is slow |
+| GitHub | Loads and shows icons, but the layout is mostly unstyled |
+| YouTube | Only the page skeleton; no video |
+| The Verge | Did not finish loading |
+
+Details are in [What works today](#what-works-today) and
+[What does not work yet](#what-does-not-work-yet).
+
 ## Status
 
 | Area | State |
@@ -50,7 +96,7 @@ the reading web: articles, news, Wikipedia, documentation, forums and search.
 | Platform | Windows 10/11 x64 only (the engine crates are platform-neutral; other shells may follow) |
 | Releases | None yet; build from source |
 | Daily use | Not recommended yet |
-| Tests | 175 unit tests; `cargo clippy` and `cargo deny` clean |
+| Tests | 179 unit tests; `cargo clippy` and `cargo deny` clean |
 
 Progress is tracked milestone by milestone in [docs/architecture.md](docs/architecture.md),
 with screenshots in [design/screenshots](design/screenshots).
@@ -73,7 +119,7 @@ with screenshots in [design/screenshots](design/screenshots).
   grid (via taffy), tables, `overflow` clipping and scroll containers, `z-index`.
 - Media queries, web fonts (`@font-face` with WOFF2/WOFF/TTF/OTF) and installed fonts,
   backgrounds (colors, images, linear gradients), rounded corners.
-- Images: PNG, JPEG, GIF, WebP and SVG, including inline `<svg>` with CSS `fill` and `stroke`.
+- Images: PNG, JPEG, GIF, WebP, ICO and SVG, including inline `<svg>` with CSS `fill` and `stroke`.
 
 **Scripting** (boa, a JavaScript engine written in Rust)
 - Classic scripts and ES modules (`import`/`export`).
@@ -97,10 +143,10 @@ with screenshots in [design/screenshots](design/screenshots).
 - Form controls: typing, checkboxes, radio buttons, selects, GET and POST submission
   (URL-encoded, multipart without files, plain text), cookies kept across restarts, with
   `input`/`change`/`submit` events for scripts.
-- A customizable start page: favorites, privacy report, six built-in wallpapers (or a random
+- A customizable start page: favorites with site logos, privacy report, six built-in wallpapers (or a random
   one each time), and a choice of search engine (DuckDuckGo by default, plus Google, Bing,
   Yandex, Brave Search, Startpage, Ecosia, Mojeek and Wikipedia).
-- Light and dark mode following Windows, Mica window material.
+- Light and dark mode, following Windows or set in settings, Mica window material.
 
 ## What does not work yet
 
@@ -208,6 +254,9 @@ sinter --screenshot page.png --width 1200 [--js] [--find TEXT] [--scroll Y] http
 `--js` runs the page's scripts first (load events, script requests and timers due in the
 first second); `--scroll` renders one 800 px tall viewport at that scroll position.
 
+Default favorites ship with their logos. Other favorites get theirs from the site itself while you
+are visiting it, saved in `%APPDATA%\Sinter\icons`; opening the start page contacts no site.
+
 ## Architecture
 
 | Crate | Role |
@@ -216,12 +265,13 @@ first second); `--scroll` renders one 800 px tall viewport at that scroll positi
 | `sinter-dom` | html5ever parsing into an arena DOM |
 | `sinter-style` | CSS parsing, selectors, cascade, computed values, media queries, `@font-face` |
 | `sinter-layout` | Block and inline formatting, floats, positioning, flexbox/grid via taffy |
-| `sinter-image` | PNG/JPEG/GIF/WebP decoding, SVG via resvg |
+| `sinter-image` | PNG/JPEG/GIF/WebP/ICO decoding, SVG via resvg |
 | `sinter-render` | Display list, hit testing, text index, forms, web font unpacking |
 | `sinter-js` | JavaScript realm on boa_engine: ES modules, DOM, events, timers, `fetch`, XHR, geometry, storage |
 | `sinter-shell` | Windows shell: Win32, Direct2D/DirectWrite, Mica, tabs, built-in pages |
 
-Pipeline: network → HTML parser → DOM → style → layout → display list → Direct2D.
+Pipeline: network → HTML parser → DOM → style → layout → display list → Direct2D. The crates from
+`sinter-dom` to `sinter-render` together are Bloomery.
 Design decisions and the milestone log are in [docs/architecture.md](docs/architecture.md);
 design notes in [design/handoff](design/handoff).
 
@@ -260,11 +310,14 @@ same way, without additional terms.
 Third-party dependencies keep their own licenses; see
 [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md). The user-agent stylesheet follows the
 WHATWG HTML Living Standard's rendering section, available under
-[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The Rust logo is by the Rust
+Foundation, also under CC BY 4.0. The site logos in `crates/sinter-shell/pages/icons` belong to
+their owners and are not covered by this project's licenses.
 
 ## Trademarks
 
-"Sinter" is the project's name, not a registered trademark. Safari, WebKit and Apple are
-trademarks of Apple Inc.; Rust and Cargo are trademarks of the Rust Foundation; Google, Bing,
+"Sinter" and "Bloomery" are the project's names, not registered trademarks. Safari, WebKit and Apple are
+trademarks of Apple Inc.; Rust and Cargo are trademarks of the Rust Foundation; Wikipedia is
+a trademark of the Wikimedia Foundation; Cloudflare is a trademark of Cloudflare, Inc.; Google, Bing,
 Yandex and other search engine names are trademarks of their owners. Sinter is not affiliated
 with or endorsed by any of them.
