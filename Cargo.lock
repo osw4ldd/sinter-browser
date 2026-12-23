@@ -2067,6 +2067,7 @@ dependencies = [
  "sinter-dom",
  "sinter-image",
  "sinter-js",
+ "sinter-media",
  "sinter-net",
  "sinter-render",
  "tokio",

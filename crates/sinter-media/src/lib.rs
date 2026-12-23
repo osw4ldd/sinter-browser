@@ -13,6 +13,7 @@
 #[cfg(windows)]
 mod mf;
 pub mod mime;
+pub mod player;
 
 use std::sync::Arc;
 

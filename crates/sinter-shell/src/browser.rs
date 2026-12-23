@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use sinter_js::{FetchRequest, FetchResponse, HistoryOp, MediaEvent, MediaOp, Realm, RealmOptions};
+use sinter_js::{
+    FetchRequest, FetchResponse, HistoryOp, MediaCommand, MediaEvent, Realm, RealmOptions,
+};
 use sinter_net::{Diagnostics, Url};
 use sinter_render::{NodeId, Page};
 
@@ -76,16 +78,8 @@ pub struct JsEffects {
     pub fetches: Vec<FetchRequest>,
     /// Document scroll offset a script asked for.
     pub scroll: Option<f32>,
-}
-
-/// Answers every media load with an error: there is no decoder yet (milestone M6b).
-pub fn refuse_media(realm: &mut Realm, doc: &mut sinter_dom::Document) {
-    for c in realm.take_media() {
-        if let MediaOp::Load { .. } = c.op {
-            let ev = MediaEvent::Failed("Media playback is not supported yet.".to_owned());
-            realm.media_event(doc, c.node, c.load, ev);
-        }
-    }
+    /// Work for the page's media players.
+    pub media: Vec<MediaCommand>,
 }
 
 /// Element boxes from the shell's latest layout, for script geometry queries.
@@ -132,6 +126,7 @@ impl Tab {
             user_agent: user_agent.to_owned(),
             viewport,
         });
+        realm.set_media_support(crate::media::support);
         if let Some((boxes, height)) = layout {
             realm.set_layout(boxes, (0.0, self.scroll_y), (viewport.0, height));
         }
@@ -147,7 +142,6 @@ impl Tab {
             return JsEffects::default();
         };
         realm.take_console(); // already echoed to stderr
-        refuse_media(realm, page.document_mut());
         let changed = page.refresh();
         if changed {
             self.title = page.title();
@@ -158,6 +152,7 @@ impl Tab {
             history: realm.take_history(),
             fetches: realm.take_fetches(),
             scroll: realm.take_scroll().map(|(_, y)| y),
+            media: realm.take_media(),
         }
     }
 
@@ -210,6 +205,13 @@ impl Tab {
     pub fn finish_fetch(&mut self, id: u32, result: Result<FetchResponse, String>) {
         if let (Some(page), Some(realm)) = (self.page.as_mut(), self.realm.as_mut()) {
             realm.finish_fetch(page.document_mut(), id, result);
+        }
+    }
+
+    /// Reports what the player of `node` did to scripts.
+    pub fn media_event(&mut self, node: NodeId, load: u32, ev: MediaEvent) {
+        if let (Some(page), Some(realm)) = (self.page.as_mut(), self.realm.as_mut()) {
+            realm.media_event(page.document_mut(), node, load, ev);
         }
     }
 

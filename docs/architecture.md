@@ -22,7 +22,8 @@ the shell to **Windows**, implemented in Rust. Consequences:
 ## Crate graph
 
 ```
-sinter-shell ──▶ sinter-render ──▶ sinter-layout ──▶ sinter-style ──▶ sinter-dom
+sinter-shell ──▶ sinter-media (Decoder trait, player; Media Foundation backend)
+      ├──────▶ sinter-render ──▶ sinter-layout ──▶ sinter-style ──▶ sinter-dom
       │                                                                     (html5ever)
       └──────▶ sinter-net (tokio, hyper, rustls + pure-Rust HPKE)
 sinter-js (Realm on boa_engine; DOM/event/timer/fetch bindings) ──▶ sinter-dom, sinter-style (selectors)
@@ -30,8 +31,8 @@ sinter-layout ──▶ taffy (flexbox and grid algorithms; item contents use si
 sinter-render ──▶ sinter-image (PNG/JPEG/GIF/WebP/ICO decoding to premultiplied BGRA)
 ```
 
-Rules: engine crates are `#![forbid(unsafe_code)]`. Only the shell uses `unsafe`
-(Win32/COM FFI), every block carries a `// SAFETY:` comment, enforced by
+Rules: engine crates are `#![forbid(unsafe_code)]`. Only the shell and
+the platform backend of `sinter-media` use `unsafe` (Win32/COM FFI), every block carries a `// SAFETY:` comment, enforced by
 `clippy::undocumented_unsafe_blocks = deny`.
 
 ## JS engine decision
@@ -89,6 +90,7 @@ reserves a 16 MiB main-thread stack in `build.rs`.
 | **M5i Interaction states** ✅ | `:hover`, `:active`, `:focus`, `:focus-within`, `:focus-visible` match against an `ElementState` on the document (hover/active cover ancestors, as in browsers) that the shell updates from the pointer, mouse button and form focus. A state change restyles only when some state selector's match changes: selectors whose state is in the subject compound are re-checked on the old and new ancestor chains only; others (`.menu:hover .item`, `:has(:focus)`) on every element. Pages without state rules skip pointer tracking | dom, style, render, shell | unit tests: state matching and dependency analysis, restyle decision, colour change on hover in the display list | Medium |
 | **M5g Start page redesign** ✅ | `sinter://start` shows a full-window wallpaper with Favorites and Privacy Report on translucent material cards; an Edit pill opens `sinter://start/customize`, a panel (links only, no scripts) that toggles each section and the background image, picks one of 6 original SVG wallpapers or Random (a new one on each visit, the default), and picks the search engine: DuckDuckGo (default), Google, Bing, Yandex, Brave Search, Startpage, Ecosia, Mojeek, Wikipedia; engines whose result pages need JavaScript or show bot checks are labelled "may need JavaScript". Template and wallpapers drafted by Gemini 4 Neon, reviewed (see `design/handoff/2026-12-17-start-page-redesign.md`); the headless screenshot mode renders `sinter://start` from the saved settings | shell | `design/screenshots/m5g-start-page-dunes.png`, `m5g-start-page-aurora.png`, `m5g-start-customize.png`; unit test for sections, wallpapers and engines | High |
 | **M6a Media elements** ✅ | `<video>` and `<audio>` without playback. Layout: replaced box sized from CSS, the video, the poster, else 300×150; posters letterboxed (`object-fit: contain`). Script API of `HTMLMediaElement`/`HTMLVideoElement` with its state machine and events, `<source>` selection, `preload`, `new Audio()`, `blob:` sources, and the autoplay rule (sound needs a click on the page first; muted or silent media may start). The realm issues `MediaCommand`s and is told `MediaEvent`s; loads are numbered so late events of an abandoned resource are dropped. A video is a `DisplayItem::Video` whose pixels the shell looks up while painting, so frames need no layout | dom, js, layout, render, shell | unit tests with a scripted player; `crates/sinter-media/testdata/video.html` | High |
+| **M6b Decoding** ✅ | `sinter-media`: a platform-neutral `Decoder` trait (pictures as BGRA, sound as `f32`) with a Windows Media Foundation backend, so decoding can move to a sandboxed process later. The bytes come from a `ByteSource` the shell provides; Media Foundation runs without its network layer and only gets containers recognized by content (MP4, WebM, MP3, AAC, WAV, FLAC, Ogg), never playlists, so Windows opens no connection itself. `canPlayType()` asks the system which decoders are installed. HTTP media is fetched in 512 KB ranges with a limited cache (`media_source.rs`); servers without range support send the whole file (64 MB limit). A `Player` thread per element decodes, follows the sound clock and drops late pictures | media, net, shell | generated clips decoded picture by picture; players with a scripted decoder; a scripted range server; a live HTTPS clip with a seek in the headless screenshot | High |
 | **M7 Quality** | WPT subset in CI, criterion benchmarks per milestone, `cargo audit`, UI Automation accessibility | all | Narrator support, high-contrast themes | Medium |
 
 ## Known gaps after M5
@@ -99,7 +101,7 @@ reserves a 16 MiB main-thread stack in `build.rs`.
 - **Scrolling:** scroll containers scroll vertically only (no horizontal scrolling, no scrollbars drawn, no keyboard or drag scrolling inside them); sticky works against the document scroll only (not inside a scroll container) and only on the vertical axis; selection highlights, the find bar and the form focus ring do not follow fixed, sticky or scrolled content; script `scroll` events and `scrollTop` are not wired.
 - **Selection:** no double-click word or triple-click line selection, no selection inside form fields, no right-click menu, selection does not follow scrolling past the window edge while dragging, text in `<canvas>` or images is not selectable.
 - **Forms:** file inputs are not sent; reloading or going back to a page that was the result of a POST fetches it again with GET (no resubmission prompt); `method=dialog` is refused; text is edited at its end only (no caret, selection, clipboard or IME composition); no validation (`required`, `pattern`); date, color, range and file inputs show as text fields or nothing.
-- **Media:** no playback yet (every load ends in `MEDIA_ERR_SRC_NOT_SUPPORTED`), no controls, no `played`, `srcObject`, text tracks, MSE or EME; `playbackRate` other than 1 is refused; `object-fit` and `crossorigin` are ignored for videos.
+- **Media:** silent (no sound output yet), no controls, decoding on the CPU inside the browser process (a known risk with untrusted files, see M6b), no `waiting` event while the network is slow, rotation metadata ignored, no `played`, `srcObject`, text tracks, MSE or EME; `playbackRate` other than 1 is refused; `object-fit` and `crossorigin` are ignored for videos.
 - **Images:** SVG without text or external resources; for inline SVG, page stylesheets only set `fill`, `stroke` and `color`, and system colors use their light values; no `<picture>`/`sizes` selection, no CSS `background-image`, no `alt` text for missing images, animated GIF/WebP show the first frame, no EXIF orientation or color management, no lazy loading (all images load at once).
 - Baseline is approximated (ascent ≈ 0.8em) instead of using real font metrics.
 - Style is fully re-resolved when the viewport size changes; selector matching is naive (no rule hashing yet — OPTIMIZER item).

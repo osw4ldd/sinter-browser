@@ -96,7 +96,7 @@ Details are in [What works today](#what-works-today) and
 | Platform | Windows 10/11 x64 only (the engine crates are platform-neutral; other shells may follow) |
 | Releases | None yet; build from source |
 | Daily use | Not recommended yet |
-| Tests | 215 unit tests; `cargo clippy` and `cargo deny` clean |
+| Tests | 236 unit tests; `cargo clippy` and `cargo deny` clean |
 
 Progress is tracked milestone by milestone in [docs/architecture.md](docs/architecture.md),
 with screenshots in [design/screenshots](design/screenshots).
@@ -159,7 +159,7 @@ Being honest about the gaps matters more than a long feature list:
 - **Speed of heavy scripts.** boa is an interpreter without a JIT, and it compiles every function
   of a script up front; script-heavy pages are slow. Measurements and plans are in
   [docs/js-performance.md](docs/js-performance.md).
-- **Video and audio** do not play yet: `<video>` shows its poster and scripts see the media API, but there is no decoder. Protected streaming (DRM) is not planned.
+- **Video and audio** play silently and without controls so far, with the decoders Windows has installed (H.264, AAC, MP3; AV1, VP9 and HEVC when present). Streaming sites need Media Source Extensions, which are missing. Protected streaming (DRM) is not planned.
 - **Logins on modern sites.** POST forms and saved cookies work, but many sign-in pages are
   built with JavaScript Sinter cannot run yet, or need captchas or file uploads.
 - **Some search engines.** Google and Yandex result pages need more JavaScript than Sinter
@@ -269,6 +269,7 @@ are visiting it, saved in `%APPDATA%\Sinter\icons`; opening the start page conta
 | `sinter-layout` | Block and inline formatting, floats, positioning, flexbox/grid via taffy |
 | `sinter-image` | PNG/JPEG/GIF/WebP/ICO decoding, SVG via resvg |
 | `sinter-render` | Display list, hit testing, text index, forms, web font unpacking |
+| `sinter-media` | Media decoding (Windows Media Foundation) and the playback clock |
 | `sinter-js` | JavaScript realm on boa_engine: ES modules, DOM, events, timers, `fetch`, XHR, geometry, storage |
 | `sinter-shell` | Windows shell: Win32, Direct2D/DirectWrite, Mica, tabs, built-in pages |
 

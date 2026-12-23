@@ -82,6 +82,7 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::browser::{self, Browser, LoadRequest};
 use crate::chrome::{Chrome, FIELD_H, Hit, R, TOOLBAR_H};
+use crate::media;
 use crate::scroll::{self, SmoothScroll};
 use crate::settings::{self, Settings};
 use crate::site_icons;
@@ -91,6 +92,7 @@ use sinter_net::Diagnostics;
 const WM_APP_LOADED: u32 = WM_APP + 1;
 const WM_APP_FETCHED: u32 = WM_APP + 2;
 const WM_APP_IMAGE: u32 = WM_APP + 3;
+const WM_APP_MEDIA: u32 = WM_APP + 4;
 /// Concurrent image downloads per page.
 const IMAGE_WORKERS: usize = 6;
 const ANIMATION_TIMER: usize = 1;
@@ -571,6 +573,8 @@ struct App {
     /// Direct2D bitmaps of decoded images, keyed by the decoded image's address
     /// (owned by the render target; dropped with it).
     bitmaps: BitmapCache,
+    /// Video and audio players of all tabs.
+    players: media::Players,
     /// Content viewport height in CSS pixels (DIPs divided by zoom).
     viewport_h: f32,
     /// Text field on the page that receives typing (active tab).
@@ -787,6 +791,7 @@ impl App {
             .finish(msg.id, msg.location, msg.page, msg.diag)
         {
             let url = self.browser.tabs[i].url().to_string();
+            self.drop_closed_players();
             if let Some(page) = self.browser.tabs[i].page.as_mut() {
                 page.set_base_url(&url);
             }
@@ -830,6 +835,21 @@ impl App {
             self.invalidate();
         }
         let page_id = self.browser.tabs[tab].page_id;
+        for cmd in fx.media {
+            if matches!(cmd.op, sinter_js::MediaOp::Unload)
+                && let Some(page) = self.browser.tabs[tab].page.as_mut()
+                && page.set_video_size(cmd.node, None)
+                && tab == self.browser.active
+            {
+                self.cache = None;
+                self.invalidate();
+            }
+            let hwnd = self.hwnd.0 as isize;
+            let url = self.browser.tabs[tab].url();
+            self.players.command(page_id, url, cmd, move |msg| {
+                post_boxed(hwnd, WM_APP_MEDIA, msg);
+            });
+        }
         for req in fx.fetches {
             let hwnd = self.hwnd.0 as isize;
             std::thread::spawn(move || {
@@ -951,6 +971,40 @@ impl App {
             // Relayout happens at the next paint; WM_PAINT coalesces bursts.
             self.cache = None;
             self.invalidate();
+        }
+    }
+
+    fn drop_closed_players(&mut self) {
+        let tabs = &self.browser.tabs;
+        self.players
+            .retain_pages(|id| tabs.iter().any(|t| t.page_id == id));
+    }
+
+    fn on_media(&mut self, msg: media::MediaMsg) {
+        let (node, load) = (msg.node, msg.load);
+        let page_id = msg.page_id;
+        let Some(tab) = self.browser.tabs.iter().position(|t| t.page_id == page_id) else {
+            return;
+        };
+        let Some(reaction) = self.players.event(msg) else {
+            return;
+        };
+        let shown = tab == self.browser.active;
+        if let Some(page) = self.browser.tabs[tab].page.as_mut()
+            && reaction.size.is_some()
+            && page.set_video_size(node, reaction.size)
+            && shown
+        {
+            self.cache = None;
+            self.invalidate();
+        }
+        if reaction.repaint && shown {
+            self.invalidate();
+        }
+        if let Some(ev) = reaction.script {
+            self.browser.tabs[tab].media_event(node, load, ev);
+            let fx = self.browser.tabs[tab].js_effects();
+            self.apply_js(tab, fx);
         }
     }
 
@@ -1296,6 +1350,7 @@ impl App {
             // SAFETY: `hwnd` is live.
             let _ = unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
         } else {
+            self.drop_closed_players();
             self.switched_tab();
         }
     }
@@ -2275,6 +2330,7 @@ impl App {
                     height: c.h / z,
                     scrolls: Some(&self.element_scroll),
                 },
+                &|n| self.players.shown(tab.page_id, n),
             );
             // Focus ring around the page field that receives typing.
             if let Some(field) = self.form_focus
@@ -2332,6 +2388,7 @@ impl App {
         list: &DisplayList,
         colors: &ContentColors,
         view: &sinter_render::View<'_>,
+        videos: &dyn Fn(sinter_render::NodeId) -> Option<media::Shown>,
     ) -> Result<()> {
         let t = theme;
         {
@@ -2422,13 +2479,21 @@ impl App {
                             p.image(bitmaps, image, dst)?;
                         }
                         DisplayItem::Video {
-                            rect: r, poster, ..
+                            rect: r,
+                            node,
+                            poster,
                         } => {
                             if oy + r.y > c.bottom() || oy + r.y + r.height < c.y {
                                 continue;
                             }
-                            if let Some(image) = poster {
-                                let (w, h) = image.0.natural_size();
+                            // The poster stays until playback begins.
+                            let frame = videos(*node).filter(|v| v.started || poster.is_none());
+                            let picture = match (&frame, poster) {
+                                (Some(v), _) => Some((&v.image, v.size)),
+                                (None, Some(p)) => Some((p, p.0.natural_size())),
+                                (None, None) => None,
+                            };
+                            if let Some((image, (w, h))) = picture {
                                 let r = sinter_render::video::contain(r, w, h);
                                 let dst = R::new(ox + r.x, oy + r.y, r.width, r.height);
                                 p.image(bitmaps, image, dst)?;
@@ -2935,7 +3000,7 @@ fn run_scripts_headless(
     viewport: (f32, f32),
     fonts: &Fonts,
     profile: Option<&std::path::Path>,
-) {
+) -> media::Players {
     let before = page.layout(viewport.0, fonts);
     let mut realm = sinter_js::Realm::new(sinter_js::RealmOptions {
         url: url.to_owned(),
@@ -2945,6 +3010,7 @@ fn run_scripts_headless(
     if profile.is_some() {
         realm.enable_profile();
     }
+    realm.set_media_support(media::support);
     realm.set_layout(
         before.boxes.clone(),
         (0.0, 0.0),
@@ -2959,16 +3025,66 @@ fn run_scripts_headless(
     // Pages that poll never go idle, so the whole phase is capped as well.
     let window = std::time::Duration::from_millis(250);
     let end = Instant::now() + std::time::Duration::from_secs(30);
-    for _ in 0..64 {
+    // Media: wait for the first picture, then let started playback run a moment.
+    const MEDIA_LOAD: std::time::Duration = std::time::Duration::from_secs(10);
+    const MEDIA_PLAY: std::time::Duration = std::time::Duration::from_millis(500);
+    let mut players = media::Players::default();
+    let (media_tx, media_rx) = std::sync::mpsc::channel();
+    let mut loading = 0u32;
+    let mut seeking = std::collections::HashSet::new();
+    let mut playing_until = None;
+    for _ in 0..256 {
         if Instant::now() >= end {
             break;
         }
         let deadline = Instant::now() + window;
-        browser::refuse_media(&mut realm, page.document_mut());
+        for cmd in realm.take_media() {
+            match cmd.op {
+                sinter_js::MediaOp::Load { .. } => loading += 1,
+                sinter_js::MediaOp::Seek(_) => {
+                    seeking.insert(cmd.node);
+                }
+                sinter_js::MediaOp::Play => playing_until = Some(Instant::now() + MEDIA_PLAY),
+                _ => {}
+            }
+            let tx = media_tx.clone();
+            players.command(0, url, cmd, move |msg| drop(tx.send(msg)));
+        }
         let fetches = realm.take_fetches();
         let timers_due = realm.next_timer().is_some_and(|t| t <= deadline);
+        let playing = playing_until.is_some_and(|t| Instant::now() < t);
         if fetches.is_empty() && !timers_due {
-            break;
+            // Only media is left to wait for.
+            let waiting = loading > 0 || !seeking.is_empty();
+            if !waiting && !playing {
+                break;
+            }
+            let wait = if waiting { MEDIA_LOAD } else { window };
+            let Ok(msg) = media_rx.recv_timeout(wait) else {
+                if waiting {
+                    eprintln!("[media] no answer in {wait:?}");
+                    loading = 0;
+                    seeking.clear();
+                }
+                continue;
+            };
+            use sinter_media::player::PlayerEvent;
+            if matches!(msg.event, PlayerEvent::Ready | PlayerEvent::Failed(_)) {
+                loading = loading.saturating_sub(1);
+            }
+            if matches!(msg.event, PlayerEvent::Seeked(_) | PlayerEvent::Broken(_)) {
+                seeking.remove(&msg.node);
+            }
+            let (node, load) = (msg.node, msg.load);
+            if let Some(reaction) = players.event(msg) {
+                if reaction.size.is_some() {
+                    page.set_video_size(node, reaction.size);
+                }
+                if let Some(ev) = reaction.script {
+                    realm.media_event(page.document_mut(), node, load, ev);
+                }
+            }
+            continue;
         }
         for req in fetches {
             let result = crate::loader::script_fetch(&req);
@@ -2982,6 +3098,7 @@ fn run_scripts_headless(
         eprintln!("sinter: {}: {e}", path.display());
     }
     page.refresh();
+    players
 }
 
 /// Options for running scripts in a headless render (`--js`).
@@ -3089,9 +3206,10 @@ pub fn screenshot(
                 max_height
             },
         );
+        let mut players = media::Players::default();
         if let Some(js) = js {
             let height = if scroll.is_some() { WINDOW_H } else { 800.0 };
-            run_scripts_headless(
+            players = run_scripts_headless(
                 &mut page,
                 &loaded.location,
                 &loaded.scripts,
@@ -3147,6 +3265,7 @@ pub fn screenshot(
                 height,
                 scrolls: None,
             },
+            &|n| players.shown(0, n),
         );
         if let Some(query) = find {
             let index = sinter_render::text_index::TextIndex::new(&list);
@@ -3751,6 +3870,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 }
                 LRESULT(0)
             }
+            WM_APP_MEDIA => {
+                let msg = Box::from_raw(lparam.0 as *mut media::MediaMsg);
+                if let Some(app) = app_of(hwnd) {
+                    app.on_media(*msg);
+                }
+                LRESULT(0)
+            }
             WM_APP_FETCHED => {
                 let msg = Box::from_raw(lparam.0 as *mut FetchedMsg);
                 if let Some(app) = app_of(hwnd) {
@@ -3823,6 +3949,7 @@ pub fn run(
             target: None,
             cache: None,
             bitmaps: RefCell::new(HashMap::new()),
+            players: media::Players::default(),
             viewport_h: 0.0,
             form_focus: None,
             page_hover: None,
