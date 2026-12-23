@@ -138,8 +138,20 @@ const LOOP_LIMIT: u64 = 10_000_000;
 
 /// The VM's value stack limit, in values. boa's default (10 240) is too small for
 /// React's commit phase on deep trees. The stack is a heap vector, so a larger
-/// limit costs no native stack; the recursion limit stays at boa's default.
+/// limit costs no native stack.
 const VALUE_STACK_LIMIT: usize = 1 << 20;
+
+/// Nested calls a script may make, about as many as other browsers allow. boa's
+/// default (512) is too small for pages built from nested components (YouTube).
+///
+/// Calls from script to script use no native stack, but calls that pass through
+/// the host (an `innerHTML` setter that runs a custom element's callback) do: up
+/// to about 4 KB per counted call in a debug build. The thread that runs a realm
+/// therefore needs [`STACK_SIZE`].
+const RECURSION_LIMIT: usize = 10_000;
+
+/// Native stack, in bytes, for a thread that runs a [`Realm`].
+pub const STACK_SIZE: usize = 64 << 20;
 /// Timers run per [`Realm::run_timers`] call before yielding back to the embedder.
 const TIMER_BUDGET: usize = 200;
 /// Time after which [`Realm::run_timers`] starts no further timer, so that a page
@@ -198,6 +210,7 @@ impl Realm {
             protos: None,
             custom: custom_elements::State::default(),
             selection: None,
+            all: None,
             listeners: Vec::new(),
             handlers: HashMap::new(),
             attr_handlers: HashMap::new(),
@@ -246,6 +259,8 @@ impl Realm {
             .set_loop_iteration_limit(LOOP_LIMIT);
         ctx.runtime_limits_mut()
             .set_stack_size_limit(VALUE_STACK_LIMIT);
+        ctx.runtime_limits_mut()
+            .set_recursion_limit(RECURSION_LIMIT);
         ctx.insert_data(HostRef(host.clone()));
         let node = dom::node_proto(&mut ctx);
         let document = dom::document_proto(&mut ctx, &node);

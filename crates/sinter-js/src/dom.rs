@@ -3,6 +3,7 @@
 //! One prototype serves every node kind; the document wrapper gets a second
 //! prototype layered on top. Collections are returned as static arrays.
 
+use boa_engine::builtins::is_html_dda::IsHTMLDDA;
 use boa_engine::object::builtins::JsArray;
 use boa_engine::{Context, JsArgs, JsObject, JsResult, JsString, JsValue, NativeFunction};
 use sinter_dom::{Document, FRAGMENT, NodeId, NodeKind};
@@ -1418,6 +1419,40 @@ fn head_or_body(d: &Document, root: NodeId, tag: &str) -> Option<NodeId> {
         .find(|&n| d.local_name(n) == Some(tag))
 }
 
+/// `document.all`: an object that acts like `undefined` in `typeof`, conditions and
+/// `== null` (ECMAScript Annex B.3.6), but is not identical to it. Libraries compare
+/// values with it (`v === document.all`), so without it every `undefined` matches.
+/// Elements are reached through `item()` and `length`; indexing is not supported.
+fn document_all(ctx: &mut Context, root: NodeId) -> JsValue {
+    if let Some(all) = host(ctx).borrow().all.clone() {
+        return all.into();
+    }
+    let proto = ctx.intrinsics().constructors().object().prototype();
+    let all = JsObject::from_proto_and_data(proto, IsHTMLDDA);
+    let count = NativeFunction::from_copy_closure(move |_, _, ctx| {
+        Ok(with_doc(ctx, |d| d.descendant_elements(root).count()).into())
+    });
+    define_accessor(ctx, &all, "length", count, None);
+    let item = NativeFunction::from_copy_closure(move |_, args, ctx| {
+        let key = args.get_or_undefined(0).clone();
+        let key = to_string(&key, ctx)?;
+        let found = with_doc(ctx, |d| {
+            let mut elements = d.descendant_elements(root);
+            match key.parse::<usize>() {
+                Ok(i) => elements.nth(i),
+                Err(_) => {
+                    elements.find(|&e| [d.attr(e, "id"), d.attr(e, "name")].contains(&Some(&key)))
+                }
+            }
+        });
+        Ok(wrap_opt(ctx, found))
+    });
+    define_fn(ctx, &all, "item", 1, item.clone());
+    define_fn(ctx, &all, "namedItem", 1, item);
+    host(ctx).borrow_mut().all = Some(all.clone());
+    all.into()
+}
+
 /// Elements named `tag` below `root`, in tree order.
 fn by_tag(ctx: &mut Context, root: NodeId, tag: &str) -> JsResult<JsValue> {
     let ids = with_doc(ctx, |d| {
@@ -1608,6 +1643,7 @@ pub(crate) fn document_proto(ctx: &mut Context, node_proto: &JsObject) -> JsObje
         |ctx, _| crate::cssom::style_sheets(ctx),
         None,
     );
+    prop(ctx, &p, "all", |ctx, id| Ok(document_all(ctx, id)), None);
     prop(
         ctx,
         &p,

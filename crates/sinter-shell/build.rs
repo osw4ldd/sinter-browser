@@ -17,8 +17,10 @@ fn main() {
     // Scripts and style resolution now run on the UI (main) thread, like WebKit's
     // main-thread JS. boa's parser/VM and DOM recursion need more than Windows'
     // default 1 MiB main stack (a Wikipedia article overflowed it in debug builds).
-    // Reserve 16 MiB; pages are committed lazily, so memory use only grows on demand.
-    println!("cargo:rustc-link-arg-bins=/STACK:16777216");
+    // Reserve 64 MiB (`sinter_js::STACK_SIZE`), enough for scripts that recurse through
+    // the host up to the recursion limit; pages are committed lazily, so memory use only
+    // grows on demand.
+    println!("cargo:rustc-link-arg-bins=/STACK:67108864");
 
     let ico = std::fs::read(ICON).expect("the application icon exists");
     let out = std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR");

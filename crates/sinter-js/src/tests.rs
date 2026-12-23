@@ -1394,3 +1394,59 @@ fn style_and_class_list_can_be_assigned() {
         "red,2,a b"
     );
 }
+
+/// Endless recursion through the host stops at the recursion limit before the
+/// native stack ends (an overflow would abort the test process).
+#[test]
+fn endless_recursion_fits_the_native_stack() {
+    for body in [
+        "f()",
+        "[1].forEach(f)",
+        "({get x() { return f() }}).x",
+        "'a'.replace(/a/, f)",
+        "JSON.parse('1', f)",
+        "[...(function*() { f(); yield 1 })()]",
+        "const e = document.createElement('i'); e.onclick = f; e.click()",
+        "document.getElementById('h').innerHTML = '<z-z></z-z>'",
+    ] {
+        // Less than the shell's stack: the page's own work needs room as well.
+        std::thread::Builder::new()
+            .stack_size(STACK_SIZE / 4 * 3)
+            .spawn(move || {
+                let (mut r, mut d) = realm("<div id=h></div>");
+                let depth = ev(
+                    &mut r,
+                    &mut d,
+                    "var depth = 0; customElements.define('z-z', class extends HTMLElement {
+                         connectedCallback() { f() }
+                     }); depth",
+                );
+                assert_eq!(depth, "0");
+                let endless = format!("function f() {{ depth++; {body}; }} f()");
+                // Errors in listeners and callbacks are reported, not thrown.
+                if let Err(e) = r.eval(&mut d, &endless) {
+                    assert!(e.contains("recursive calls"), "{body}: {e}");
+                }
+                let depth: usize = ev(&mut r, &mut d, "depth").parse().unwrap();
+                assert!(depth > 2_000, "{body}: only {depth} calls deep");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}
+
+#[test]
+fn document_all_only_looks_undefined() {
+    let (mut r, mut d) = realm("<p id=a>x</p>");
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "const all = document.all;
+             [typeof all, !all, all == null, all === undefined, all === document.all,
+              all.length, all.item('a').textContent, all.item(0).tagName].join()"
+        ),
+        "undefined,true,true,false,true,4,x,HTML"
+    );
+}
