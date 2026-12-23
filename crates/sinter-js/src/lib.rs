@@ -161,7 +161,7 @@ const RECURSION_LIMIT: usize = 10_000;
 /// Native stack, in bytes, for a thread that runs a [`Realm`].
 pub const STACK_SIZE: usize = 64 << 20;
 /// Timers run per [`Realm::run_timers`] call before yielding back to the embedder.
-const TIMER_BUDGET: usize = 200;
+const TIMER_BUDGET: usize = 10_000;
 /// Time after which [`Realm::run_timers`] starts no further timer, so that a page
 /// with slow timers cannot hold the embedder; the rest run on the next call.
 const TIMER_SLICE: std::time::Duration = std::time::Duration::from_secs(1);
@@ -248,6 +248,7 @@ impl Realm {
             next_fetch: 0,
             console: Vec::new(),
             boxes: Arc::default(),
+            timer_nesting: 0,
             layout_hook: None,
             forced_layout: None,
             layouts: 0,
@@ -503,14 +504,30 @@ impl Realm {
         self.host.borrow().timers.values().map(|t| t.due).min()
     }
 
-    /// Fires timers due at `now` (bounded per call).
+    /// Fires the timers due at `now`, which may lie ahead (for tests); bounded per call.
     pub fn run_timers(&mut self, doc: &mut Document, now: Instant) {
+        self.run_timers_until(doc, TIMER_SLICE, || now);
+    }
+
+    /// Fires timers as they come due, also those they set themselves, and starts no
+    /// further one after `slice`.
+    pub fn run_due_timers(&mut self, doc: &mut Document, slice: std::time::Duration) {
+        self.run_timers_until(doc, slice, Instant::now);
+    }
+
+    fn run_timers_until(
+        &mut self,
+        doc: &mut Document,
+        slice: std::time::Duration,
+        clock: impl Fn() -> Instant,
+    ) {
         self.enter(doc, |ctx| {
             let started = Instant::now();
             for _ in 0..TIMER_BUDGET {
-                if started.elapsed() >= TIMER_SLICE {
+                if started.elapsed() >= slice {
                     break;
                 }
+                let now = clock();
                 let next = {
                     let h = host(ctx);
                     let mut h = h.borrow_mut();
@@ -524,6 +541,7 @@ impl Realm {
                     };
                     let t = h.timers.remove(&id).expect("present");
                     let fired = (t.callback.clone(), t.args.clone(), id);
+                    h.timer_nesting = t.nesting;
                     if let Some(every) = t.every {
                         h.timers.insert(
                             id,
@@ -548,6 +566,7 @@ impl Realm {
                 if let Some(start) = start {
                     profile::entry(ctx, "microtasks", &label, start.elapsed());
                 }
+                host(ctx).borrow_mut().timer_nesting = 0;
             }
         });
     }

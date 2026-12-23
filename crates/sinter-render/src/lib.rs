@@ -1159,6 +1159,8 @@ impl Page {
         let (w, h) = self.viewport;
         self.styled = sinter_style::resolve_with_sheets(&self.doc, w, h, &self.sheets);
         self.styled_generation = self.doc.generation();
+        self.doc
+            .set_style_inputs(std::mem::take(&mut self.styled.inputs));
         self.draw_inline_svgs();
     }
 
@@ -1709,5 +1711,56 @@ mod tests {
                 .iter()
                 .all(|(_, _, i)| !matches!(i, DisplayItem::Text { .. }))
         );
+    }
+
+    #[test]
+    fn changes_that_cannot_show_do_not_restyle() {
+        let mut page = Page::new(
+            "<style>.off { display: none } p[data-on] { color: red }</style>
+             <p id=shown>a</p><div id=root class=off><p id=below>b</p></div>
+             <select id=list><option id=opt>c</option></select>",
+        );
+        page.set_viewport(500.0, 500.0);
+        page.refresh();
+        let id = |page: &Page, id: &str| page.document().element_by_id(id).unwrap();
+        let (shown, root, below, opt) = (
+            id(&page, "shown"),
+            id(&page, "root"),
+            id(&page, "below"),
+            id(&page, "opt"),
+        );
+        let mut changes = |f: &dyn Fn(&mut Document)| {
+            f(page.document_mut());
+            page.refresh()
+        };
+        // Below or on a hidden element, detached, or not looked at by any rule.
+        assert!(!changes(&|d| d.set_attr(below, "class", "x")));
+        assert!(!changes(&|d| d.set_text_content(below, "new")));
+        assert!(!changes(&|d| d.set_attr(root, "style", "opacity: 0.5")));
+        assert!(!changes(&|d| d.set_attr(shown, "data-other", "1")));
+        assert!(!changes(&|d| {
+            let e = d.create_element("p");
+            d.set_attr(e, "class", "x");
+        }));
+        assert!(!changes(&|d| {
+            let c = d.create_comment("x");
+            d.append_child(shown, c).unwrap();
+        }));
+        // These do show, or may.
+        assert!(changes(&|d| d.set_attr(shown, "data-on", "1")));
+        assert!(changes(&|d| d.set_attr(shown, "style", "opacity: 0.5")));
+        assert!(changes(&|d| d.set_text_content(opt, "new")));
+        assert!(changes(&|d| d.set_attr(root, "style", "display: block")));
+        assert!(changes(&|d| d.set_text_content(below, "newer")));
+        assert!(changes(&|d| d.set_attr(root, "style", "")));
+        assert!(!changes(&|d| d.set_text_content(below, "hidden again")));
+        // A sheet works although it is not rendered; its rules now look through `:has()`.
+        assert!(changes(&|d| {
+            let style = d.create_element("style");
+            d.set_text_content(style, "body:has([lang]) { color: red }");
+            d.append_child(root, style).unwrap();
+        }));
+        assert!(changes(&|d| d.set_attr(below, "lang", "en")));
+        assert!(!changes(&|d| d.set_attr(below, "class", "y")));
     }
 }

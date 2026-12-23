@@ -50,6 +50,13 @@ pub enum Traversal {
     SameDocument(JsEffects),
 }
 
+/// How long timers run before the page is restyled and painted: at least 50 ms, and
+/// twice as long as that work took last time, so scripts get most of the time.
+pub fn timer_slice(last_update: std::time::Duration) -> std::time::Duration {
+    use std::time::Duration;
+    (last_update * 2).clamp(Duration::from_millis(50), Duration::from_millis(300))
+}
+
 /// Measures text for layouts that scripts ask for.
 #[derive(Clone)]
 pub struct Measurer(pub Rc<dyn TextMeasurer>);
@@ -248,8 +255,8 @@ impl Tab {
         self.realm.as_ref().and_then(Realm::next_timer)
     }
 
-    pub fn run_timers(&mut self, now: Instant) {
-        self.enter(|realm, doc| realm.run_timers(doc, now));
+    pub fn run_timers(&mut self, slice: std::time::Duration) {
+        self.enter(|realm, doc| realm.run_due_timers(doc, slice));
     }
 
     pub fn finish_fetch(&mut self, id: u32, result: Result<FetchResponse, String>) {

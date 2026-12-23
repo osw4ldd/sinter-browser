@@ -398,9 +398,37 @@ struct Fonts {
     dwrite: IDWriteFactory,
     formats: RefCell<HashMap<FormatKey, IDWriteTextFormat>>,
     web: crate::web_fonts::Registry,
+    /// Widths of the words measured so far: a page repeats few words many times and is
+    /// laid out again after every change.
+    widths: RefCell<HashMap<WidthKey, HashMap<Box<str>, f32>>>,
 }
 
+/// Font size (bits), weight, italic and family.
+type WidthKey = (u32, u16, bool, FontFamily);
+
+/// Words kept per font; longer texts than [`MAX_WORD`] bytes are not kept.
+const MAX_WORDS: usize = 50_000;
+const MAX_WORD: usize = 64;
+
 impl Fonts {
+    fn new() -> Result<Self> {
+        Ok(Fonts {
+            // SAFETY: plain factory creation without preconditions.
+            dwrite: unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? },
+            formats: RefCell::default(),
+            web: crate::web_fonts::Registry::default(),
+            widths: RefCell::default(),
+        })
+    }
+
+    /// Makes the web fonts of `page` available to its text.
+    fn set_page_fonts(&self, page: &Page) {
+        if self.web.set_page_fonts(&self.dwrite, &page.web_fonts()) {
+            // Named families may mean other fonts now.
+            (self.widths.borrow_mut()).retain(|k, _| !matches!(k.3, FontFamily::Named(_)));
+        }
+    }
+
     fn format(&self, family: &'static str, font: FontSpec) -> Result<IDWriteTextFormat> {
         self.format_with(
             FamilyKey::Static(family),
@@ -484,6 +512,27 @@ impl Fonts {
 
 impl TextMeasurer for Fonts {
     fn measure(&self, text: &str, font: FontSpec) -> f32 {
+        if text.len() > MAX_WORD {
+            return self.measure_now(text, font);
+        }
+        let key = (font.size.to_bits(), font.weight, font.italic, font.family);
+        if let Some(w) = (self.widths.borrow().get(&key)).and_then(|words| words.get(text)) {
+            return *w;
+        }
+        let w = self.measure_now(text, font);
+        let mut widths = self.widths.borrow_mut();
+        let words = widths.entry(key).or_default();
+        if words.len() >= MAX_WORDS {
+            words.clear();
+        }
+        words.insert(text.into(), w);
+        w
+    }
+}
+
+impl Fonts {
+    /// Advance width of `text` from DirectWrite.
+    fn measure_now(&self, text: &str, font: FontSpec) -> f32 {
         let fallback = || sinter_render::ApproxMeasurer.measure(text, font);
         let Ok(format) = self.page_format(font) else {
             return fallback();
@@ -587,6 +636,8 @@ struct App {
     form_focus: Option<sinter_render::NodeId>,
     /// The focused field was edited since it took focus (`change` on blur).
     form_dirty: bool,
+    /// How long restyling after the last batch of timers took.
+    js_update: std::time::Duration,
     /// Page element under the pointer (`:hover`) and being pressed (`:active`).
     page_hover: Option<sinter_render::NodeId>,
     page_pressed: Option<sinter_render::NodeId>,
@@ -1096,9 +1147,11 @@ impl App {
         let now = Instant::now();
         for i in 0..self.browser.tabs.len() {
             if self.browser.tabs[i].next_timer().is_some_and(|t| t <= now) {
-                self.browser.tabs[i].run_timers(now);
+                self.browser.tabs[i].run_timers(browser::timer_slice(self.js_update));
+                let start = Instant::now();
                 let fx = self.browser.tabs[i].js_effects();
                 self.apply_js(i, fx);
+                self.js_update = start.elapsed();
             }
         }
         self.arm_js_timer();
@@ -2267,9 +2320,7 @@ impl App {
         {
             return list.clone();
         }
-        self.fonts
-            .web
-            .set_page_fonts(&self.fonts.dwrite, &page.web_fonts());
+        self.fonts.set_page_fonts(page);
         let list = page.layout(width, &*self.fonts);
         self.cache = Some((width, list.clone()));
         self.cache_gen += 1;
@@ -3108,27 +3159,33 @@ fn run_scripts_headless(
         (0.0, 0.0),
         (viewport.0, before.height),
     );
+    let begin = Instant::now();
     let mut lent = Some(page);
     browser::enter(&mut lent, &mut realm, measurer.as_ref(), |realm, doc| {
         realm.run_page_scripts(doc, scripts);
         realm.document_loaded(doc);
     });
-    // Settle the page: fetch what scripts asked for and run timers due within a
-    // short window of each round's end. The window moves with the clock, so slow
-    // script execution or network time does not starve work queued after the
-    // load event (frameworks run effects from 0 ms tasks); long timers are skipped.
-    // Pages that poll never go idle, so the whole phase is capped as well.
-    let window = std::time::Duration::from_millis(250);
-    let end = Instant::now() + std::time::Duration::from_secs(45);
-    // Like a window, lay out what scripts built: when they pause, and regularly while
-    // they are busy.
-    let relayout = std::time::Duration::from_secs(3);
-    let mut laid_out = Instant::now();
+    // Settle the page as the window would, in real time: start the requests of scripts,
+    // run timers as they come due, then restyle and lay out. The page is done when it
+    // has nothing to do for `window`, or when it only polls: no DOM change, request or
+    // media for `quiet`, with little script time. Pages that never do either are capped.
+    use std::time::Duration;
+    enum Answer {
+        Fetched(u32, std::result::Result<sinter_js::FetchResponse, String>),
+        Media(media::MediaMsg),
+    }
+    let window = Duration::from_millis(250);
+    let quiet = Duration::from_secs(2);
+    let end = Instant::now() + Duration::from_secs(45);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut update = Duration::ZERO;
+    let mut changed = Instant::now();
+    let mut busy = Duration::ZERO;
+    let mut fetching = 0u32;
     // Media: wait for the first picture, then let started playback run a moment.
-    const MEDIA_LOAD: std::time::Duration = std::time::Duration::from_secs(10);
-    const MEDIA_PLAY: std::time::Duration = std::time::Duration::from_millis(500);
+    const MEDIA_LOAD: Duration = Duration::from_secs(10);
+    const MEDIA_PLAY: Duration = Duration::from_millis(500);
     let mut players = media::Players::default();
-    let (media_tx, media_rx) = std::sync::mpsc::channel();
     let mut loading = 0u32;
     let mut seeking = std::collections::HashSet::new();
     let mut playing_until = None;
@@ -3137,8 +3194,8 @@ fn run_scripts_headless(
             eprintln!("sinter: the page was still busy after 45 s");
             break;
         }
-        let deadline = Instant::now() + window;
         for cmd in realm.take_media() {
+            changed = Instant::now();
             match cmd.op {
                 sinter_js::MediaOp::Load { .. } => loading += 1,
                 sinter_js::MediaOp::Seek(_) => {
@@ -3147,69 +3204,95 @@ fn run_scripts_headless(
                 sinter_js::MediaOp::Play => playing_until = Some(Instant::now() + MEDIA_PLAY),
                 _ => {}
             }
-            let tx = media_tx.clone();
-            players.command(0, url, cmd, move |msg| drop(tx.send(msg)));
+            let tx = tx.clone();
+            players.command(0, url, cmd, move |msg| drop(tx.send(Answer::Media(msg))));
         }
-        let fetches = realm.take_fetches();
-        let timers_due = realm.next_timer().is_some_and(|t| t <= deadline);
-        let playing = playing_until.is_some_and(|t| Instant::now() < t);
-        let idle = fetches.is_empty() && !timers_due;
-        let mut msg = media_rx.try_recv().ok();
-        if msg.is_some() {
-            // Handled below.
-        } else if (idle || laid_out.elapsed() >= relayout)
-            && let Some(page) = lent.as_mut()
+        for req in realm.take_fetches() {
+            changed = Instant::now();
+            fetching += 1;
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let result = crate::loader::script_fetch(&req);
+                let _ = tx.send(Answer::Fetched(req.id, result));
+            });
+        }
+        let start = Instant::now();
+        if let Some(page) = lent.as_mut()
             && page.refresh()
         {
             let list = page.layout(viewport.0, &**fonts);
             realm.set_layout(list.boxes.clone(), (0.0, 0.0), (viewport.0, list.height));
-            laid_out = Instant::now();
-        } else if idle {
-            // Only media is left to wait for.
-            let waiting = loading > 0 || !seeking.is_empty();
-            if !waiting && !playing {
+            update = start.elapsed();
+            changed = Instant::now();
+            busy = Duration::ZERO;
+        }
+        // Wait for whatever comes first, a timer or an answer.
+        let next = realm
+            .next_timer()
+            .map(|t| t.saturating_duration_since(Instant::now()));
+        let polling = changed.elapsed() >= quiet && busy < changed.elapsed() / 2;
+        let answer = if next.is_some_and(|t| t.is_zero()) && !polling {
+            rx.try_recv().ok()
+        } else {
+            let playing = playing_until.is_some_and(|t| Instant::now() < t);
+            let media = loading > 0 || !seeking.is_empty();
+            let soon = next.filter(|t| *t <= window && !polling);
+            if soon.is_none() && !media && !playing && fetching == 0 {
                 break;
             }
-            let wait = if waiting { MEDIA_LOAD } else { window };
-            msg = media_rx.recv_timeout(wait).ok();
-            if msg.is_none() && waiting {
+            let wait = soon.unwrap_or(if media { MEDIA_LOAD } else { window });
+            let answer = rx.recv_timeout(wait).ok();
+            if answer.is_none() && soon.is_none() && media {
                 eprintln!("[media] no answer in {wait:?}");
                 loading = 0;
                 seeking.clear();
             }
-        }
-        if let Some(msg) = msg {
-            use sinter_media::player::PlayerEvent;
-            if matches!(msg.event, PlayerEvent::Ready | PlayerEvent::Failed(_)) {
-                loading = loading.saturating_sub(1);
+            answer
+        };
+        let start = Instant::now();
+        match answer {
+            Some(Answer::Fetched(id, result)) => {
+                fetching -= 1;
+                changed = Instant::now();
+                browser::enter(&mut lent, &mut realm, measurer.as_ref(), |realm, doc| {
+                    realm.finish_fetch(doc, id, result);
+                });
             }
-            if matches!(msg.event, PlayerEvent::Seeked(_) | PlayerEvent::Broken(_)) {
-                seeking.remove(&msg.node);
-            }
-            let (node, load) = (msg.node, msg.load);
-            if let Some(reaction) = players.event(msg) {
-                if reaction.size.is_some()
-                    && let Some(page) = lent.as_mut()
-                {
-                    page.set_video_size(node, reaction.size);
+            Some(Answer::Media(msg)) => {
+                use sinter_media::player::PlayerEvent;
+                changed = Instant::now();
+                if matches!(msg.event, PlayerEvent::Ready | PlayerEvent::Failed(_)) {
+                    loading = loading.saturating_sub(1);
                 }
-                if let Some(ev) = reaction.script {
-                    browser::enter(&mut lent, &mut realm, measurer.as_ref(), |realm, doc| {
-                        realm.media_event(doc, node, load, ev);
-                    });
+                if matches!(msg.event, PlayerEvent::Seeked(_) | PlayerEvent::Broken(_)) {
+                    seeking.remove(&msg.node);
+                }
+                let (node, load) = (msg.node, msg.load);
+                if let Some(reaction) = players.event(msg) {
+                    if reaction.size.is_some()
+                        && let Some(page) = lent.as_mut()
+                    {
+                        page.set_video_size(node, reaction.size);
+                    }
+                    if let Some(ev) = reaction.script {
+                        browser::enter(&mut lent, &mut realm, measurer.as_ref(), |realm, doc| {
+                            realm.media_event(doc, node, load, ev);
+                        });
+                    }
                 }
             }
-        }
-        for req in fetches {
-            let result = crate::loader::script_fetch(&req);
-            browser::enter(&mut lent, &mut realm, measurer.as_ref(), |realm, doc| {
-                realm.finish_fetch(doc, req.id, result);
-            });
+            None => {}
         }
         browser::enter(&mut lent, &mut realm, measurer.as_ref(), |realm, doc| {
-            realm.run_timers(doc, deadline);
+            realm.run_due_timers(doc, browser::timer_slice(update));
         });
+        busy += start.elapsed();
     }
+    let last = changed.duration_since(begin);
+    eprintln!(
+        "sinter: last change {:.1} s after scripts started",
+        last.as_secs_f32()
+    );
     if let (Some(path), Some(json)) = (profile, realm.take_profile())
         && let Err(e) = std::fs::write(path, json)
     {
@@ -3285,12 +3368,8 @@ pub fn screenshot(
     // object below lives until the end of this block.
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let fonts = Rc::new(Fonts {
-            dwrite: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?,
-            formats: RefCell::new(HashMap::new()),
-            web: crate::web_fonts::Registry::default(),
-        });
-        fonts.web.set_page_fonts(&fonts.dwrite, &page.web_fonts());
+        let fonts = Rc::new(Fonts::new()?);
+        fonts.set_page_fonts(&page);
         // With `scroll`, render one 800 px viewport scrolled to that position
         // (fixed and sticky boxes placed as in a window); else the whole page.
         const WINDOW_H: f32 = 800.0;
@@ -3317,7 +3396,7 @@ pub fn screenshot(
             (page, players, realm) = (ran.0, ran.1, Some(ran.2));
             // Scripts add images of their own.
             load_resources(&mut page);
-            fonts.web.set_page_fonts(&fonts.dwrite, &page.web_fonts());
+            fonts.set_page_fonts(&page);
         }
         let list = page.layout(width, &*fonts);
         let scroll_y = scroll.map_or(0.0, |s| s.clamp(0.0, (list.height - WINDOW_H).max(0.0)));
@@ -4135,11 +4214,7 @@ fn create(
             note: None,
             d2d,
             stroke,
-            fonts: Rc::new(Fonts {
-                dwrite: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?,
-                formats: RefCell::new(HashMap::new()),
-                web: crate::web_fonts::Registry::default(),
-            }),
+            fonts: Rc::new(Fonts::new()?),
             target: None,
             cache: None,
             bitmaps: RefCell::new(HashMap::new()),
@@ -4149,6 +4224,7 @@ fn create(
             form_focus: None,
             page_hover: None,
             page_pressed: None,
+            js_update: std::time::Duration::ZERO,
             form_dirty: false,
             element_scroll: HashMap::new(),
             text_index: None,

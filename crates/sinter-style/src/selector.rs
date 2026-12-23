@@ -2,6 +2,8 @@
 //!
 //! WebKit counterpart: `Source/WebCore/css/SelectorChecker.cpp`.
 
+use std::collections::HashSet;
+
 use sinter_dom::{Document, NodeId};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,6 +185,64 @@ impl Selector {
             }
         }
         found.then_some(StateDependency { subject_only })
+    }
+
+    /// Adds the attributes this selector looks at to `all`, and those that its `:has()`
+    /// arguments look at to `has` (set if there are any).
+    pub(crate) fn attrs(&self, all: &mut HashSet<String>, has: &mut Option<HashSet<String>>) {
+        let mut add = |name: &str| {
+            if !all.contains(name) {
+                all.insert(name.to_ascii_lowercase());
+            }
+        };
+        for c in &self.compounds {
+            if c.id.is_some() {
+                add("id");
+            }
+            if !c.classes.is_empty() {
+                add("class");
+            }
+            c.attrs.iter().for_each(|a| add(&a.name));
+            for p in &c.pseudos {
+                match p {
+                    Pseudo::AnyLink => add("href"),
+                    Pseudo::Checked => ["checked", "selected", "type"]
+                        .into_iter()
+                        .for_each(&mut add),
+                    Pseudo::Disabled(_) => add("disabled"),
+                    Pseudo::Required(_) => add("required"),
+                    Pseudo::Lang(_) => add("lang"),
+                    _ => {}
+                }
+            }
+        }
+        for p in self.compounds.iter().flat_map(|c| &c.pseudos) {
+            match p {
+                Pseudo::Not(l) | Pseudo::Is(l, _) | Pseudo::Nth { of: Some(l), .. } => {
+                    l.iter().for_each(|s| s.attrs(all, has));
+                }
+                Pseudo::Has(l, _) => {
+                    let mut inner = has.take().unwrap_or_default();
+                    l.iter().for_each(|s| s.attrs(&mut inner, &mut None));
+                    all.extend(inner.iter().cloned());
+                    *has = Some(inner);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Hashes of tags, ids and classes that some ancestor of a matching element has.
+    pub(crate) fn ancestor_names(&self, out: &mut Vec<u32>) {
+        use crate::rules::hash;
+        for (c, combinator) in self.compounds.iter().skip(1).zip(&self.combinators) {
+            // The ancestors of a sibling are those of the element, itself it is none.
+            if matches!(combinator, Combinator::Descendant | Combinator::Child) {
+                out.extend(c.id.iter().map(|n| hash(b'#', n)));
+                out.extend(c.classes.iter().map(|n| hash(b'.', n)));
+                out.extend(c.tag.iter().map(|n| hash(b' ', n)));
+            }
+        }
     }
 
     /// A feature every matching element has, for looking rules up.

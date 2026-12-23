@@ -16,6 +16,9 @@
 //! every mutation bumps [`Document::generation`] so callers know to restyle.
 #![forbid(unsafe_code)]
 
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use html5ever::tendril::TendrilSink;
 use markup5ever_rcdom::{Handle, NodeData as RcNodeData, RcDom};
 
@@ -97,14 +100,14 @@ pub struct Document {
     /// `<script>` elements that are "already started" (HTML §4.12.1.1): every
     /// parser-created script, and every script handed out by
     /// [`Document::take_inserted_scripts`].
-    started_scripts: std::collections::HashSet<NodeId>,
+    started_scripts: HashSet<NodeId>,
     /// Scripts that became connected through tree insertion and are not started.
     inserted_scripts: Vec<NodeId>,
     /// Contents fragment of each `<template>` (HTML §4.12.3): its children are not
     /// part of the document.
     template_contents: std::collections::HashMap<NodeId, NodeId>,
     /// The fragments in `template_contents`.
-    content_roots: std::collections::HashSet<NodeId>,
+    content_roots: HashSet<NodeId>,
     /// What custom elements must hear about, while tracking is on.
     custom_changes: Option<Vec<CustomChange>>,
     /// The parser put the page in quirks mode (no or a legacy doctype).
@@ -112,7 +115,26 @@ pub struct Document {
     /// A media element was created: tree changes must be checked for them.
     has_media: bool,
     media_changes: Vec<MediaChange>,
+    style_inputs: Option<StyleInputs>,
 }
+
+/// What the last style resolution depended on. Changes that cannot alter its result do
+/// not count as changes of the document.
+#[derive(Debug, Clone, Default)]
+pub struct StyleInputs {
+    /// Topmost elements that are not rendered (`display: none`).
+    pub hidden: HashSet<NodeId>,
+    /// Attributes that selectors and `attr()` look at.
+    pub attrs: Arc<HashSet<String>>,
+    /// Those that `:has()` looks at, if there is any: through it a hidden element can
+    /// style a visible one.
+    pub has_attrs: Option<Arc<HashSet<String>>>,
+}
+
+/// Elements that matter to the page although they are not rendered themselves.
+const EFFECTIVE_UNRENDERED: &[&str] = &[
+    "style", "link", "meta", "title", "base", "svg", "img", "video", "audio",
+];
 
 /// One recorded tree change (DOM §4.3.2 mutation records, before observer matching).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -495,7 +517,7 @@ impl Document {
     // Mutation
     // -----------------------------------------------------------------------
 
-    /// Counter bumped by every mutation.
+    /// Counter bumped by every mutation that can change what the page shows.
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -509,8 +531,80 @@ impl Document {
         self.state = state;
     }
 
-    fn touch(&mut self) {
-        self.generation += 1;
+    /// Says what the current styles were resolved from.
+    pub fn set_style_inputs(&mut self, inputs: StyleInputs) {
+        self.style_inputs = Some(inputs);
+    }
+
+    /// Counts a change of attribute `name` of `id` from `old` to `new`, unless it
+    /// cannot show.
+    fn touch_attr(&mut self, id: NodeId, name: &str, old: Option<&str>, new: Option<&str>) {
+        let shows = self.is_connected(id)
+            && self.style_inputs.as_ref().is_none_or(|inputs| {
+                let selected = inputs.attrs.contains(name);
+                if name.starts_with("data-") || name.starts_with("aria-") {
+                    return selected;
+                }
+                if (inputs.has_attrs.as_ref()).is_some_and(|names| names.contains(name))
+                    || self.is_effective(id)
+                {
+                    return true;
+                }
+                if inputs.hidden.contains(&id) {
+                    // It may become visible.
+                    let displays = |v: Option<&str>| {
+                        v.is_some_and(|v| {
+                            let v = v.to_ascii_lowercase();
+                            ["display", "all", "--"].iter().any(|p| v.contains(p))
+                        })
+                    };
+                    let inline = name == "style" && (displays(old) || displays(new));
+                    return selected || inline;
+                }
+                self.node(id).parent.is_some_and(|p| self.may_show(p))
+            });
+        self.generation += u64::from(shows);
+    }
+
+    /// Counts a change of the children of `parent`, or of its text; `changed` were added
+    /// or removed.
+    fn touch_children(&mut self, parent: NodeId, changed: &[NodeId]) {
+        let comments = !changed.is_empty()
+            && (changed.iter()).all(|&c| matches!(self.node(c).kind, NodeKind::Comment(_)));
+        let shows = !comments
+            && (self.may_show(parent)
+                || self.is_connected(parent)
+                    && (self.has_selectors() || changed.iter().any(|&c| self.has_effective(c))));
+        self.generation += u64::from(shows);
+    }
+
+    /// Whether changes below `id` can show: it is connected and not in a part that is
+    /// left out, or it is in an element that works without being rendered.
+    fn may_show(&self, id: NodeId) -> bool {
+        let (mut hidden, mut effective) = (false, false);
+        let mut at = id;
+        loop {
+            hidden |= (self.style_inputs.as_ref()).is_some_and(|i| i.hidden.contains(&at));
+            effective |= self.is_effective(at);
+            match self.node(at).parent {
+                Some(p) => at = p,
+                None => return at == NodeId::ROOT && (!hidden || effective),
+            }
+        }
+    }
+
+    fn has_selectors(&self) -> bool {
+        (self.style_inputs.as_ref()).is_some_and(|i| i.has_attrs.is_some())
+    }
+
+    fn is_effective(&self, id: NodeId) -> bool {
+        self.local_name(id)
+            .is_some_and(|n| EFFECTIVE_UNRENDERED.contains(&n))
+    }
+
+    /// Whether the subtree of `id` has an element that works without being rendered.
+    fn has_effective(&self, id: NodeId) -> bool {
+        self.is_effective(id) || (self.node(id).children.iter()).any(|&c| self.has_effective(c))
     }
 
     /// Starts or stops recording [`Mutation`]s (stopping drops unread ones).
@@ -686,7 +780,7 @@ impl Document {
         if let Some(p) = self.nodes[id.index()].parent.take() {
             self.nodes[p.index()].children.retain(|&c| c != id);
             self.record_children(p, Vec::new(), vec![id], prev, next);
-            self.touch();
+            self.touch_children(p, &[id]);
         }
     }
 
@@ -725,7 +819,7 @@ impl Document {
         self.note_inserted_scripts(child);
         self.note_custom(&[child], true);
         self.note_media(&[child], true);
-        self.touch();
+        self.touch_children(parent, &[child]);
         Ok(())
     }
 
@@ -787,14 +881,14 @@ impl Document {
             if name == "src" && self.is_media(id) {
                 self.media_changes.push(MediaChange::Source(id));
             }
+            if changed {
+                self.touch_attr(id, &name, old.as_deref(), Some(value));
+            }
             self.record(Mutation::Attribute {
                 target: id,
                 name,
                 old_value: old,
             });
-            if changed {
-                self.touch();
-            }
         }
     }
 
@@ -806,12 +900,12 @@ impl Document {
         {
             let old = attrs.remove(i).value;
             self.note_custom_attr(id, &name, Some(&old), None);
+            self.touch_attr(id, &name, Some(&old), None);
             self.record(Mutation::Attribute {
                 target: id,
                 name,
                 old_value: Some(old),
             });
-            self.touch();
         }
     }
 
@@ -824,7 +918,9 @@ impl Document {
                     target: id,
                     old_value: old,
                 });
-                self.touch();
+                if let Some(p) = self.node(id).parent {
+                    self.touch_children(p, &[id]);
+                }
             }
             NodeKind::Element { .. } | NodeKind::Document => {
                 let removed = self.remove_children(id);
@@ -835,8 +931,9 @@ impl Document {
                     self.nodes[id.index()].children.push(t);
                     added.push(t);
                 }
+                let changed = [removed.as_slice(), &added].concat();
                 self.record_children(id, added, removed, None, None);
-                self.touch();
+                self.touch_children(id, &changed);
             }
             NodeKind::Doctype { .. } => {}
         }
@@ -879,8 +976,9 @@ impl Document {
         let added = self.node(id).children.clone();
         self.note_custom(&added, true);
         self.note_media(&added, true);
+        let changed = [removed.as_slice(), &added].concat();
         self.record_children(id, added, removed, None, None);
-        self.touch();
+        self.touch_children(id, &changed);
     }
 
     /// `innerHTML` getter (HTML fragment serialization, §13.3).

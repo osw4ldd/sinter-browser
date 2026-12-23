@@ -11,6 +11,7 @@
 pub mod background;
 pub mod boxes;
 mod calc;
+mod cascade;
 pub mod css;
 pub mod fonts;
 pub mod forms;
@@ -25,7 +26,7 @@ pub mod values;
 mod vars;
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -305,9 +306,11 @@ pub struct StyledDocument {
     pub backgrounds: Vec<background::Background>,
     /// `@font-face` rules of the author style sheets that apply.
     pub font_faces: Vec<fonts::FontFace>,
+    /// For [`Document::set_style_inputs`].
+    pub inputs: sinter_dom::StyleInputs,
     /// Selectors (UA and author) whose matching depends on the interaction
     /// state; see [`StateRules::affected`].
-    pub state_rules: StateRules,
+    pub state_rules: Arc<StateRules>,
 }
 
 /// The selectors that follow `:hover`, `:focus`… Used to decide whether an
@@ -444,18 +447,15 @@ enum Level {
 
 struct Resolver<'d> {
     doc: &'d Document,
-    author: Vec<Arc<Rule>>,
+    rules: Arc<cascade::Cascade>,
     units: Units,
     /// Grid placements of table cells and captions, filled when their table is styled.
     table_cells: HashMap<NodeId, table::Place>,
-    /// Cascade layer rank of each author rule.
-    layers: Vec<u32>,
-    index: RuleIndex,
-    /// Author selectors with `::before` / `::after`.
-    pseudo_index: RuleIndex,
-    has_pseudos: bool,
     /// Custom properties of the element being styled, inherited by its children.
     vars: Rc<vars::Vars>,
+    ancestors: rules::Ancestors,
+    /// Topmost elements with `display: none`.
+    hidden: HashSet<NodeId>,
     backgrounds: std::cell::RefCell<Vec<background::Background>>,
 }
 
@@ -476,15 +476,22 @@ impl Resolver<'_> {
         let mut out: Vec<(Rank, &Declaration)> = Vec::new();
         let ua: &[Arc<Rule>] = if which.is_none() { ua_rules() } else { &[] };
         let author_index = match which {
-            None => &self.index,
-            Some(_) => &self.pseudo_index,
+            None => &self.rules.index,
+            Some(_) => &self.rules.pseudo_index,
         };
-        for (rules, index, is_ua) in [(ua, ua_index(), true), (&self.author, author_index, false)] {
+        for (rules, index, is_ua) in [
+            (ua, ua_index(), true),
+            (&self.rules.author, author_index, false),
+        ] {
             if rules.is_empty() {
                 continue;
             }
-            for (r, spec) in index.matching(rules, self.doc, el, which) {
-                let layer = if is_ua { 0 } else { self.layers[r as usize] };
+            for (r, spec) in index.matching(rules, self.doc, el, which, Some(&self.ancestors)) {
+                let layer = if is_ua {
+                    0
+                } else {
+                    self.rules.layers[r as usize]
+                };
                 for d in &rules[r as usize].declarations {
                     let (level, layer) = match (is_ua, d.important) {
                         (true, false) => (Level::UaNormal, layer),
@@ -695,13 +702,13 @@ impl Resolver<'_> {
     }
 
     fn style_node(&mut self, id: NodeId, parent: &ComputedStyle) -> Option<StyledNode> {
-        let inherited = self.vars.clone();
+        let inherited = (self.vars.clone(), self.ancestors);
         let styled = self.style_subtree(id, parent);
-        self.vars = inherited;
+        (self.vars, self.ancestors) = inherited;
         styled
     }
 
-    /// Styles `id` and its descendants; leaves `vars` at those of `id`.
+    /// Styles `id` and its descendants; leaves `vars` and `ancestors` at those of `id`.
     fn style_subtree(&mut self, id: NodeId, parent: &ComputedStyle) -> Option<StyledNode> {
         let node = self.doc.node(id);
         let (kind, style) = match &node.kind {
@@ -722,6 +729,9 @@ impl Resolver<'_> {
             NodeKind::Doctype { .. } | NodeKind::Comment(_) => return None,
         };
         if style.display == Display::None {
+            if !self.used_unrendered(id) {
+                self.hidden.insert(id);
+            }
             return None;
         }
         let mut style = style;
@@ -752,6 +762,7 @@ impl Resolver<'_> {
         let marker = (style.display == Display::ListItem)
             .then(|| self.marker_for(id, style.list_style))
             .flatten();
+        self.ancestors.add(self.doc, id);
         let mut children: Vec<StyledNode> = node
             .children
             .iter()
@@ -760,7 +771,7 @@ impl Resolver<'_> {
         if let Some(synthetic) = forms::control_children(self.doc, id, &style) {
             children = synthetic;
         }
-        let generates = self.has_pseudos
+        let generates = self.rules.has_pseudos
             && !matches!(
                 self.doc.local_name(id),
                 Some("img" | "input" | "select" | "textarea" | "br" | "video" | "iframe") | None
@@ -780,6 +791,29 @@ impl Resolver<'_> {
             marker,
             children,
         })
+    }
+
+    /// Whether an element that is not rendered gives its parent content or shape.
+    fn used_unrendered(&self, id: NodeId) -> bool {
+        matches!(
+            self.doc.local_name(id),
+            Some(
+                "option"
+                    | "optgroup"
+                    | "source"
+                    | "track"
+                    | "param"
+                    | "caption"
+                    | "colgroup"
+                    | "col"
+                    | "thead"
+                    | "tbody"
+                    | "tfoot"
+                    | "tr"
+                    | "td"
+                    | "th"
+            )
+        )
     }
 
     fn marker_for(&self, li: NodeId, style: ListStyle) -> Option<String> {
@@ -807,7 +841,7 @@ impl Resolver<'_> {
     }
 }
 
-fn color_scheme_of(doc: &Document, author: &[Arc<Rule>]) -> ColorScheme {
+fn color_scheme_of(doc: &Document, rules: &cascade::Cascade) -> ColorScheme {
     let from_words = |s: &str| {
         let words: Vec<&str> = s.split_ascii_whitespace().collect();
         match (words.contains(&"light"), words.contains(&"dark")) {
@@ -827,10 +861,11 @@ fn color_scheme_of(doc: &Document, author: &[Arc<Rule>]) -> ColorScheme {
         .map(from_words);
     let root = doc.elements().next();
     let css = root.and_then(|root| {
-        author
+        rules
+            .index
+            .matching(&rules.author, doc, root, None, None)
             .iter()
-            .filter(|r| r.selectors.iter().any(|s| s.matches(doc, root)))
-            .flat_map(|r| &r.declarations)
+            .flat_map(|(r, _)| &rules.author[*r as usize].declarations)
             .rfind(|d| d.name == "color-scheme")
             .map(|d| {
                 let words: Vec<String> = d
@@ -901,21 +936,20 @@ pub fn resolve_with_sheets(
         width: viewport_w,
         height: viewport_h,
     };
-    let author: Vec<Arc<Rule>> = doc
+    let sheets: Vec<sheet_cache::Rules> = doc
         .elements()
+        .filter(|&e| matches!(doc.local_name(e), Some("style" | "link")))
         .filter(|&e| {
             doc.attr(e, "media")
                 .is_none_or(|m| media::MediaList::parse(m).matches(viewport))
         })
         .filter_map(|e| match doc.local_name(e) {
             Some("style") => Some(sheet_cache::rules(&doc.text_content(e))),
-            Some("link") => external.get(&e).map(|text| sheet_cache::rules(text)),
-            _ => None,
+            _ => external.get(&e).map(|text| sheet_cache::rules(text)),
         })
-        .flat_map(|rules| rules.to_vec())
-        .filter(|r| r.media.iter().all(|m| m.matches(viewport)))
         .collect();
-    let color_scheme = color_scheme_of(doc, &author);
+    let rules = cascade::Cascade::of(sheets, viewport);
+    let color_scheme = color_scheme_of(doc, &rules);
     let mut r = Resolver {
         doc,
         units: Units {
@@ -924,14 +958,10 @@ pub fn resolve_with_sheets(
             vh: viewport_h,
         },
         table_cells: HashMap::new(),
-        layers: layer_ranks(&author),
-        index: RuleIndex::new(&author, false),
-        pseudo_index: RuleIndex::new(&author, true),
-        has_pseudos: author
-            .iter()
-            .any(|rule| rule.selectors.iter().any(|s| s.element().is_some())),
+        rules,
         vars: Rc::default(),
-        author,
+        ancestors: Default::default(),
+        hidden: HashSet::new(),
         backgrounds: std::cell::RefCell::new(Vec::new()),
     };
     let root = r
@@ -941,12 +971,13 @@ pub fn resolve_with_sheets(
         root,
         color_scheme,
         backgrounds: r.backgrounds.take(),
-        font_faces: r
-            .author
-            .iter()
-            .filter_map(|rule| rule.font_face.as_deref().cloned())
-            .collect(),
-        state_rules: StateRules::collect(ua_rules().iter().chain(&r.author).map(|r| &**r)),
+        font_faces: r.rules.font_faces.clone(),
+        state_rules: r.rules.state_rules.clone(),
+        inputs: sinter_dom::StyleInputs {
+            hidden: r.hidden,
+            attrs: r.rules.attrs.clone(),
+            has_attrs: r.rules.has_attrs.clone(),
+        },
     }
 }
 

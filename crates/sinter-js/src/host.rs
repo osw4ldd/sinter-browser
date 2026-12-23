@@ -38,6 +38,8 @@ pub(crate) struct Timer {
     pub every: Option<Duration>,
     pub callback: JsValue,
     pub args: Vec<JsValue>,
+    /// How many timers in a row set each other (HTML "timer nesting level").
+    pub nesting: u8,
 }
 
 pub(crate) struct Host {
@@ -88,6 +90,8 @@ pub(crate) struct Host {
     pub console: Vec<String>,
     /// Border boxes from the embedder's last layout, in document px.
     pub boxes: Arc<Geometry>,
+    /// Nesting level of the timer that is running; 0 outside timers.
+    pub timer_nesting: u8,
     /// Lays out the document as it is now; set while the embedder can.
     pub layout_hook: Option<crate::LayoutHook>,
     /// Document generation of the last layout made for a script, how long that

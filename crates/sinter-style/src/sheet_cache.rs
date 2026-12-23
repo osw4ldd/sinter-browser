@@ -11,7 +11,7 @@ use crate::css::{self, Rule};
 /// Sheet text kept, in bytes; the sheets used longest ago go first.
 const MAX_BYTES: usize = 32 << 20;
 
-type Rules = Arc<[Arc<Rule>]>;
+pub(crate) type Rules = Arc<[Arc<Rule>]>;
 
 #[derive(Default)]
 struct Cache {

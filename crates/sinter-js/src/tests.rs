@@ -1590,3 +1590,23 @@ fn request_and_response_bodies_are_bytes() {
     }
     assert_eq!(ev(&mut r, &mut d, "out.join()"), "254-0-7,254-0-7");
 }
+
+#[test]
+fn chained_timers_run_together_until_they_nest_too_deep() {
+    let (mut r, mut d) = realm("");
+    ev(
+        &mut r,
+        &mut d,
+        "var n = 0, posted = 0;
+         (function f() { n++; setTimeout(f, 0); })();
+         const c = new MessageChannel();
+         c.port1.onmessage = () => { if (++posted < 50) c.port2.postMessage(0); };
+         c.port2.postMessage(0);",
+    );
+    r.run_due_timers(&mut d, std::time::Duration::from_millis(3));
+    let n: u32 = ev(&mut r, &mut d, "n").parse().unwrap();
+    // One call plus the timers without a delay; the rest wait 4 ms each.
+    assert!((2..=8).contains(&n), "{n}");
+    r.run_due_timers(&mut d, std::time::Duration::from_secs(1));
+    assert_eq!(ev(&mut r, &mut d, "posted"), "50");
+}

@@ -10,8 +10,65 @@ use sinter_dom::{Document, NodeId, NodeKind};
 use crate::css::Rule;
 use crate::selector::{PseudoElement, Selector};
 
-/// (rule, selector) indices.
-type Entry = (u32, u32);
+/// Names of the ancestors of an element, as a Bloom filter: a name it lacks belongs to
+/// no ancestor. Most rules of a page name an ancestor that an element does not have.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Ancestors([u64; 16]);
+
+impl Ancestors {
+    pub(crate) fn add(&mut self, doc: &Document, el: NodeId) {
+        let mut set = |h: u32| self.0[h as usize / 64 % 16] |= 1 << (h % 64);
+        if let Some(tag) = doc.local_name(el) {
+            set(hash(b' ', tag));
+        }
+        if let Some(id) = doc.attr(el, "id") {
+            set(hash(b'#', id));
+        }
+        for class in doc.attr(el, "class").unwrap_or("").split_ascii_whitespace() {
+            set(hash(b'.', class));
+        }
+    }
+
+    fn may_have(&self, h: u32) -> bool {
+        self.0[h as usize / 64 % 16] & (1 << (h % 64)) != 0
+    }
+}
+
+/// FNV-1a of a tag (`' '`), id (`'#'`) or class (`'.'`), ignoring case as quirks mode does.
+pub(crate) fn hash(kind: u8, name: &str) -> u32 {
+    let hash = [kind]
+        .into_iter()
+        .chain(name.bytes())
+        .fold(0x811c_9dc5u32, |h, b| {
+            (h ^ u32::from(b.to_ascii_lowercase())).wrapping_mul(0x0100_0193)
+        });
+    // The low bits alone vary little between short names.
+    hash ^ (hash >> 16)
+}
+
+/// Ancestor names checked per selector before matching it.
+const MAX_NEEDS: usize = 4;
+
+#[derive(Debug, Clone, Copy)]
+struct Entry {
+    rule: u32,
+    selector: u32,
+    /// Hashes of names that ancestors must have; the last one is repeated.
+    needs: Option<[u32; MAX_NEEDS]>,
+}
+
+impl Entry {
+    fn new(rule: usize, selector: usize, sel: &Selector) -> Entry {
+        let mut names = Vec::new();
+        sel.ancestor_names(&mut names);
+        Entry {
+            rule: rule as u32,
+            selector: selector as u32,
+            needs: (names.last())
+                .map(|last| std::array::from_fn(|i| *names.get(i).unwrap_or(last))),
+        }
+    }
+}
 
 /// Selectors by one feature their subject must have.
 #[derive(Debug, Default)]
@@ -49,20 +106,22 @@ impl RuleIndex {
                     Key::Tag(k) => index.tags.entry(k.to_owned()).or_default(),
                     Key::Any => &mut index.other,
                 };
-                list.push((r as u32, s as u32));
+                list.push(Entry::new(r, s, sel));
             }
         }
         index
     }
 
     /// The rules that match `el` (or its pseudo-element `which`), in order, each with
-    /// the highest specificity among its matching selectors.
+    /// the highest specificity among its matching selectors. `ancestors` holds at least
+    /// the ancestors of `el`.
     pub(crate) fn matching(
         &self,
         rules: &[Arc<Rule>],
         doc: &Document,
         el: NodeId,
         which: Option<PseudoElement>,
+        ancestors: Option<&Ancestors>,
     ) -> Vec<(u32, u32)> {
         let NodeKind::Element {
             local_name, attrs, ..
@@ -72,14 +131,19 @@ impl RuleIndex {
         };
         let mut out: Vec<(u32, u32)> = Vec::new();
         let mut check = |entries: Option<&Vec<Entry>>| {
-            for &(r, s) in entries.into_iter().flatten() {
-                let sel: &Selector = &rules[r as usize].selectors[s as usize];
+            for e in entries.into_iter().flatten() {
+                if let (Some(needs), Some(ancestors)) = (&e.needs, ancestors)
+                    && !needs.iter().all(|h| ancestors.may_have(*h))
+                {
+                    continue;
+                }
+                let sel: &Selector = &rules[e.rule as usize].selectors[e.selector as usize];
                 let matches = match which {
                     None => sel.matches(doc, el),
                     Some(w) => sel.matches_element(doc, el, w),
                 };
                 if matches {
-                    out.push((r, sel.specificity()));
+                    out.push((e.rule, sel.specificity()));
                 }
             }
         };

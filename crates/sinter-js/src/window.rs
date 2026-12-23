@@ -150,6 +150,9 @@ fn install_console(ctx: &mut Context) {
 // Timers (HTML §8.6)
 // ---------------------------------------------------------------------------
 
+/// Timers in a chain of `setTimeout` that may have no delay (HTML §8.6).
+const MAX_FAST_NESTING: u8 = 5;
+
 fn add_timer(ctx: &mut Context, args: &[JsValue], repeat: bool, min_ms: f64) -> JsResult<JsValue> {
     let callback = args.get_or_undefined(0).clone();
     let delay = args.get_or_undefined(1).to_number(ctx)?;
@@ -158,9 +161,16 @@ fn add_timer(ctx: &mut Context, args: &[JsValue], repeat: bool, min_ms: f64) -> 
     } else {
         min_ms
     };
-    let dur = Duration::from_secs_f64(delay / 1000.0);
     let h = host(ctx);
     let mut h = h.borrow_mut();
+    let nesting = h.timer_nesting.saturating_add(1);
+    // Scripts that poll with `setTimeout(f, 0)` would otherwise keep a core busy.
+    let delay = if nesting > MAX_FAST_NESTING {
+        delay.max(4.0)
+    } else {
+        delay
+    };
+    let dur = Duration::from_secs_f64(delay / 1000.0);
     h.next_timer += 1;
     let id = h.next_timer;
     h.timers.insert(
@@ -170,6 +180,7 @@ fn add_timer(ctx: &mut Context, args: &[JsValue], repeat: bool, min_ms: f64) -> 
             every: repeat.then_some(dur.max(Duration::from_millis(4))),
             callback,
             args: args.iter().skip(2).cloned().collect(),
+            nesting,
         },
     );
     Ok(id.into())
@@ -177,7 +188,10 @@ fn add_timer(ctx: &mut Context, args: &[JsValue], repeat: bool, min_ms: f64) -> 
 
 /// Queues `callback` as a task (a zero-delay timer), as `postMessage` does.
 pub(crate) fn queue_task(ctx: &mut Context, callback: JsValue) {
+    let h = host(ctx);
+    let nesting = std::mem::take(&mut h.borrow_mut().timer_nesting);
     let _ = add_timer(ctx, &[callback, 0.into()], false, 0.0);
+    h.borrow_mut().timer_nesting = nesting;
 }
 
 fn install_timers(ctx: &mut Context) {
