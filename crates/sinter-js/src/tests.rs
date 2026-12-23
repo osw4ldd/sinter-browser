@@ -202,7 +202,7 @@ fn fetch_resolves_and_carries_cors_mode() {
             url: String::new(),
             status: 0,
             headers: Vec::new(),
-            body: String::new(),
+            body: Vec::new(),
             kind: ResponseType::Opaque,
         }),
     );
@@ -237,7 +237,7 @@ fn fetch_bodies_requests_and_responses() {
     let reqs = r.take_fetches();
     assert_eq!(reqs.len(), 2);
     assert_eq!(reqs[0].method, "POST");
-    assert_eq!(reqs[0].body.as_deref(), Some("q=x+y"));
+    assert_eq!(reqs[0].body.as_deref(), Some(&b"q=x+y"[..]));
     assert_eq!(
         reqs[0].headers,
         vec![(
@@ -246,7 +246,7 @@ fn fetch_bodies_requests_and_responses() {
         )]
     );
     assert_eq!(reqs[1].method, "PUT");
-    let body = reqs[1].body.as_deref().unwrap_or("");
+    let body = String::from_utf8_lossy(reqs[1].body.as_deref().unwrap_or_default());
     assert!(body.contains("name=\"a\"\r\n\r\n1\r\n"), "{body}");
     assert_eq!(reqs[1].headers[0], ("x-b".to_owned(), "2".to_owned()));
     assert!(
@@ -386,8 +386,10 @@ fn xhr_round_trip_and_policy() {
     r.finish_fetch(&mut d, fetches[1].id, Err("CORS".into()));
     assert_eq!(fetches[0].url, "https://example.test/api");
     assert_eq!(fetches[0].method, "POST");
-    assert_eq!(fetches[0].body.as_deref(), Some("{}"));
-    assert_eq!(fetches[0].headers, vec![("x-a".to_owned(), "1".to_owned())]);
+    assert_eq!(fetches[0].body.as_deref(), Some(&b"{}"[..]));
+    let header = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+    let text = header("content-type", "text/plain;charset=UTF-8");
+    assert_eq!(fetches[0].headers, vec![header("x-a", "1"), text]);
     r.finish_fetch(
         &mut d,
         fetches[0].id,
@@ -1499,7 +1501,46 @@ fn observers_wait_for_the_layout_of_new_elements() {
     assert_eq!(step(&mut r, &mut d), "atrue7,bfalse0");
     let boxes = Geometry::from([(b, [0.0, 0.0, 9.0, 5.0])]);
     r.set_layout(Arc::new(boxes), (0.0, 0.0), size);
-    assert_eq!(step(&mut r, &mut d), "btrue5");
+    assert_eq!(step(&mut r, &mut d), "afalse0,btrue5");
+}
+
+#[test]
+fn observers_report_changes_of_size_and_visibility() {
+    let (mut r, mut d) = realm("<p id=a></p>");
+    let a = d.element_by_id("a").unwrap();
+    let page = (800.0, 5000.0);
+    let boxes = |y: f32, w: f32| Arc::new(Geometry::from([(a, [0.0, y, w, 100.0])]));
+    r.set_layout(boxes(3000.0, 50.0), (0.0, 0.0), page);
+    ev(
+        &mut r,
+        &mut d,
+        "var out = [];
+         const p = document.getElementById('a');
+         const io = new IntersectionObserver(l => l.forEach(e => out.push(
+             'io' + e.isIntersecting + e.intersectionRatio)), { rootMargin: '0px 0px 100px 0px', threshold: [0, 0.5] });
+         io.observe(p);
+         const ro = new ResizeObserver(l => out.push('ro' + l[0].contentRect.width));
+         ro.observe(p);",
+    );
+    let height = r.viewport().1;
+    let step = |r: &mut Realm, d: &mut Document| {
+        r.run_timers(d, Instant::now() + std::time::Duration::from_secs(1));
+        ev(r, d, "out.splice(0).join()")
+    };
+    assert_eq!(step(&mut r, &mut d), "iofalse0,ro50");
+    let same = boxes(3000.0, 50.0);
+    r.set_layout(same.clone(), (0.0, 1.0), page);
+    assert_eq!(step(&mut r, &mut d), "");
+    // The bottom margin reaches 100 px below the viewport: a quarter, then all of it.
+    r.set_layout(same.clone(), (0.0, 3025.0 - 100.0 - height), page);
+    assert_eq!(step(&mut r, &mut d), "iotrue0.25");
+    r.set_layout(same, (0.0, 3000.0), page);
+    assert_eq!(step(&mut r, &mut d), "iotrue1");
+    r.set_layout(boxes(3000.0, 70.0), (0.0, 3000.0), page);
+    assert_eq!(step(&mut r, &mut d), "ro70");
+    ev(&mut r, &mut d, "io.disconnect(); ro.unobserve(p);");
+    r.set_layout(boxes(0.0, 90.0), (0.0, 3000.0), page);
+    assert_eq!(step(&mut r, &mut d), "");
 }
 
 #[test]
@@ -1517,4 +1558,35 @@ fn css_object_and_custom_properties() {
         ),
         "4px,true,true,true,true,\\31 a\\.b,\\-"
     );
+}
+
+#[test]
+fn request_and_response_bodies_are_bytes() {
+    let (mut r, mut d) = realm("");
+    ev(
+        &mut r,
+        &mut d,
+        "var out = [];
+         const gz = new Uint8Array([0x1f, 0x8b, 0xff, 0]);
+         fetch('/a', { method: 'POST', body: gz, headers: { 'Content-Encoding': 'gzip' } })
+             .then(r => r.arrayBuffer()).then(b => out.push([...new Uint8Array(b)].join('-')));
+         const x = new XMLHttpRequest(); x.open('POST', '/b'); x.responseType = 'arraybuffer';
+         x.onload = () => out.push([...new Uint8Array(x.response)].join('-')); x.send('hi');",
+    );
+    let reqs = r.take_fetches();
+    assert_eq!(reqs[0].body.as_deref(), Some(&[0x1f, 0x8b, 0xff, 0][..]));
+    assert!(!reqs[0].headers.iter().any(|(k, _)| k == "content-type"));
+    let ty = reqs[1].headers.iter().find(|(k, _)| k == "content-type");
+    assert_eq!(ty.unwrap().1, "text/plain;charset=UTF-8");
+    for q in reqs {
+        let response = crate::FetchResponse {
+            url: q.url,
+            status: 200,
+            headers: Vec::new(),
+            body: vec![0xfe, 0, 7],
+            kind: crate::ResponseType::Basic,
+        };
+        r.finish_fetch(&mut d, q.id, Ok(response));
+    }
+    assert_eq!(ev(&mut r, &mut d, "out.join()"), "254-0-7,254-0-7");
 }

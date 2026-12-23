@@ -505,7 +505,10 @@ impl Class for FormData {
 // --- bodies ------------------------------------------------------------------------------
 
 /// A body's bytes, with the content type it implies (Fetch "extract a body").
-fn extract_body(v: &JsValue, ctx: &mut Context) -> JsResult<Option<(Vec<u8>, Option<String>)>> {
+pub(crate) fn extract_body(
+    v: &JsValue,
+    ctx: &mut Context,
+) -> JsResult<Option<(Vec<u8>, Option<String>)>> {
     if v.is_null_or_undefined() {
         return Ok(None);
     }
@@ -608,7 +611,7 @@ pub(crate) struct Request {
     #[unsafe_ignore_trace]
     headers: Vec<(String, String)>,
     #[unsafe_ignore_trace]
-    body: Option<String>,
+    body: Option<Vec<u8>>,
     signal: Option<JsObject>,
     #[unsafe_ignore_trace]
     credentials: String,
@@ -688,7 +691,7 @@ impl Request {
                             r.headers.push(("content-type".to_owned(), ty));
                         }
                         // Request bodies travel as text for now.
-                        Some(String::from_utf8_lossy(&body).into_owned())
+                        Some(body)
                     }
                     None => None,
                 };
@@ -770,7 +773,7 @@ impl Class for Request {
         );
         body_methods::<Request>(class, |r| {
             (
-                r.body.clone().unwrap_or_default().into_bytes(),
+                r.body.clone().unwrap_or_default(),
                 content_type(&r.header_list()),
             )
         });
@@ -963,7 +966,7 @@ pub(crate) fn make_response(ctx: &mut Context, r: &FetchResponse) -> JsResult<Js
         ResponseType::Cors => "cors",
         ResponseType::Opaque => "opaque",
     };
-    let mut resp = Response::new(r.body.clone().into_bytes(), r.status, kind, headers, ctx)?;
+    let mut resp = Response::new(r.body.clone(), r.status, kind, headers, ctx)?;
     resp.url = r.url.clone();
     Response::from_data(resp, ctx)
 }

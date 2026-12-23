@@ -488,23 +488,15 @@ fn script_request(req: &FetchRequest) -> Result<sinter_net::Request, String> {
         return Err(format!("{} requests are not allowed", req.method));
     }
     let mut out = sinter_net::Request::get(&req.url, Destination::Other);
-    let mut has_type = false;
     for (k, v) in &req.headers {
         if forbidden_header(k) || k.chars().any(|c| c.is_control()) || v.contains(['\r', '\n']) {
             continue;
         }
-        has_type |= k.eq_ignore_ascii_case("content-type");
         out.headers.push((k.to_ascii_lowercase(), v.clone()));
     }
     if !matches!(method.as_str(), "GET" | "HEAD") {
         if let Some(body) = &req.body {
-            if !has_type {
-                out.headers.push((
-                    "content-type".to_owned(),
-                    "text/plain;charset=UTF-8".to_owned(),
-                ));
-            }
-            out.body = Some(body.clone().into_bytes());
+            out.body = Some(body.clone());
         } else {
             out.body = Some(Vec::new());
         }
@@ -681,9 +673,9 @@ where
                 headers: Vec::new(),
                 // A classic script runs an opaque response; nothing exposes the body.
                 body: if req.script {
-                    resp.text()
+                    resp.text().into_bytes()
                 } else {
-                    String::new()
+                    Vec::new()
                 },
                 kind: ResponseType::Opaque,
             }
@@ -706,7 +698,7 @@ where
                 url: resp.url.to_string(),
                 status: resp.status,
                 headers,
-                body: resp.text(),
+                body: resp.body,
                 kind,
             }
         });
@@ -853,16 +845,7 @@ mod tests {
         let out = script_request(&req).expect("allowed");
         assert_eq!(out.method, "POST");
         assert_eq!(out.body.as_deref(), Some(&b"{}"[..]));
-        assert_eq!(
-            out.headers,
-            vec![
-                ("x-token".to_owned(), "t".to_owned()),
-                (
-                    "content-type".to_owned(),
-                    "text/plain;charset=UTF-8".to_owned()
-                ),
-            ]
-        );
+        assert_eq!(out.headers, vec![("x-token".to_owned(), "t".to_owned()),]);
         let trace = FetchRequest {
             method: "TRACE".into(),
             ..req
@@ -985,8 +968,8 @@ mod tests {
         let (out, log) = run(&nc, &cache, |_| (200, vec![("content-type", "image/png")]));
         let out = out.expect("opaque");
         assert_eq!(
-            (out.kind, out.status, out.body.as_str()),
-            (ResponseType::Opaque, 0, "")
+            (out.kind, out.status, out.body.as_slice()),
+            (ResponseType::Opaque, 0, &b""[..])
         );
         assert!(header(&log[0], "x-token").is_none());
         let mut so = fetch("https://cdn.test/", "GET", &[]);

@@ -18,6 +18,7 @@ pub mod grid_areas;
 pub mod media;
 mod rules;
 pub mod selector;
+mod sheet_cache;
 pub mod supports;
 pub mod table;
 pub mod values;
@@ -26,6 +27,7 @@ mod vars;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::OnceLock;
 
 pub use boxes::{
@@ -391,9 +393,9 @@ impl StateRules {
     }
 }
 
-fn ua_rules() -> &'static [Rule] {
-    static UA: OnceLock<Vec<Rule>> = OnceLock::new();
-    UA.get_or_init(|| css::parse_stylesheet(include_str!("ua.css")))
+fn ua_rules() -> &'static [Arc<Rule>] {
+    static UA: OnceLock<Arc<[Arc<Rule>]>> = OnceLock::new();
+    UA.get_or_init(|| sheet_cache::rules(include_str!("ua.css")))
 }
 
 fn ua_index() -> &'static RuleIndex {
@@ -403,7 +405,7 @@ fn ua_index() -> &'static RuleIndex {
 
 /// The rank of each author rule's cascade layer: later layers win, rules outside
 /// layers win over all of them (CSS Cascade 5 §6.4).
-fn layer_ranks(author: &[Rule]) -> Vec<u32> {
+fn layer_ranks(author: &[Arc<Rule>]) -> Vec<u32> {
     // Every layer and its enclosing ones, by first appearance.
     let mut seen: HashMap<&str, u32> = HashMap::new();
     for name in author.iter().filter_map(|r| r.layer.as_deref()) {
@@ -442,7 +444,7 @@ enum Level {
 
 struct Resolver<'d> {
     doc: &'d Document,
-    author: Vec<Rule>,
+    author: Vec<Arc<Rule>>,
     units: Units,
     /// Grid placements of table cells and captions, filled when their table is styled.
     table_cells: HashMap<NodeId, table::Place>,
@@ -472,7 +474,7 @@ impl Resolver<'_> {
         // Sorted by origin and importance, layer, specificity, order.
         type Rank = (Level, u32, u32, u32);
         let mut out: Vec<(Rank, &Declaration)> = Vec::new();
-        let ua: &[Rule] = if which.is_none() { ua_rules() } else { &[] };
+        let ua: &[Arc<Rule>] = if which.is_none() { ua_rules() } else { &[] };
         let author_index = match which {
             None => &self.index,
             Some(_) => &self.pseudo_index,
@@ -805,7 +807,7 @@ impl Resolver<'_> {
     }
 }
 
-fn color_scheme_of(doc: &Document, author: &[Rule]) -> ColorScheme {
+fn color_scheme_of(doc: &Document, author: &[Arc<Rule>]) -> ColorScheme {
     let from_words = |s: &str| {
         let words: Vec<&str> = s.split_ascii_whitespace().collect();
         match (words.contains(&"light"), words.contains(&"dark")) {
@@ -899,18 +901,18 @@ pub fn resolve_with_sheets(
         width: viewport_w,
         height: viewport_h,
     };
-    let author: Vec<Rule> = doc
+    let author: Vec<Arc<Rule>> = doc
         .elements()
         .filter(|&e| {
             doc.attr(e, "media")
                 .is_none_or(|m| media::MediaList::parse(m).matches(viewport))
         })
         .filter_map(|e| match doc.local_name(e) {
-            Some("style") => Some(css::parse_stylesheet(&doc.text_content(e))),
-            Some("link") => external.get(&e).map(|text| css::parse_stylesheet(text)),
+            Some("style") => Some(sheet_cache::rules(&doc.text_content(e))),
+            Some("link") => external.get(&e).map(|text| sheet_cache::rules(text)),
             _ => None,
         })
-        .flatten()
+        .flat_map(|rules| rules.to_vec())
         .filter(|r| r.media.iter().all(|m| m.matches(viewport)))
         .collect();
     let color_scheme = color_scheme_of(doc, &author);
@@ -944,7 +946,7 @@ pub fn resolve_with_sheets(
             .iter()
             .filter_map(|rule| rule.font_face.as_deref().cloned())
             .collect(),
-        state_rules: StateRules::collect(ua_rules().iter().chain(r.author.iter())),
+        state_rules: StateRules::collect(ua_rules().iter().chain(&r.author).map(|r| &**r)),
     }
 }
 

@@ -2003,6 +2003,7 @@ version = "0.1.0"
 dependencies = [
  "boa_engine",
  "boa_gc",
+ "encoding_rs",
  "getrandom 0.3.4",
  "sinter-dom",
  "sinter-style",

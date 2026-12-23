@@ -3,6 +3,7 @@
 //! WebKit counterpart: `RuleSet` (rules hashed by the subject's id, class or tag).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use sinter_dom::{Document, NodeId, NodeKind};
 
@@ -33,7 +34,7 @@ pub(crate) enum Key<'a> {
 
 impl RuleIndex {
     /// Indexes the selectors with (`pseudo`) or without a pseudo-element.
-    pub(crate) fn new(rules: &[Rule], pseudo: bool) -> RuleIndex {
+    pub(crate) fn new(rules: &[Arc<Rule>], pseudo: bool) -> RuleIndex {
         let mut index = RuleIndex::default();
         for (r, rule) in rules.iter().enumerate() {
             for (s, sel) in rule.selectors.iter().enumerate() {
@@ -58,7 +59,7 @@ impl RuleIndex {
     /// the highest specificity among its matching selectors.
     pub(crate) fn matching(
         &self,
-        rules: &[Rule],
+        rules: &[Arc<Rule>],
         doc: &Document,
         el: NodeId,
         which: Option<PseudoElement>,

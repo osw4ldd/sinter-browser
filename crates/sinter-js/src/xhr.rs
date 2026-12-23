@@ -200,10 +200,10 @@ fn send(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue
     let method = get_str(&st, "method", ctx)?;
     let url = get_str(&st, "url", ctx)?;
     let body = args.get_or_undefined(0);
-    let body = if body.is_null_or_undefined() || matches!(method.as_str(), "GET" | "HEAD") {
+    let extracted = if body.is_null_or_undefined() || matches!(method.as_str(), "GET" | "HEAD") {
         None
     } else {
-        Some(to_string(body, ctx)?)
+        crate::fetch_api::extract_body(body, ctx)?
     };
     let mut headers = Vec::new();
     if let Some(hs) = st.get(JsString::from("headers"), ctx)?.as_object() {
@@ -212,6 +212,15 @@ fn send(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue
             headers.push((k.to_string(), to_string(&v, ctx)?));
         }
     }
+    let body = extracted.map(|(bytes, ty)| {
+        let has_type = headers
+            .iter()
+            .any(|(k, _): &(String, String)| k.eq_ignore_ascii_case("content-type"));
+        if let Some(ty) = ty.filter(|_| !has_type) {
+            headers.push(("content-type".to_owned(), ty));
+        }
+        bytes
+    });
     let origin = host(ctx).borrow().location.origin().ascii_serialization();
     let with_credentials = xhr
         .get(JsString::from("withCredentials"), ctx)?
@@ -363,10 +372,19 @@ pub(crate) fn finish(ctx: &mut Context, xhr: &JsObject, result: Result<FetchResp
     let _ = set(xhr, "responseURL", js_str(&r.url), ctx);
     set_ready_state(ctx, xhr, &st, HEADERS_RECEIVED);
     let ty = get_str(xhr, "responseType", ctx).unwrap_or_default();
-    let _ = set(xhr, "responseText", js_str(&r.body), ctx);
+    let mime = r
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map_or("", |(_, v)| v.as_str());
+    let text = decode(&r.body, mime);
+    let _ = set(xhr, "responseText", js_str(&text), ctx);
     let response = match ty.as_str() {
-        "json" => parse_json(ctx, &r.body),
-        _ => js_str(&r.body),
+        "json" => parse_json(ctx, &text),
+        "arraybuffer" => crate::blob::array_buffer(&r.body, ctx).unwrap_or_default(),
+        "blob" => crate::blob::new_blob(r.body.clone(), mime, ctx)
+            .map_or_else(|_| JsValue::null(), Into::into),
+        _ => js_str(&text),
     };
     let _ = set(xhr, "response", response, ctx);
     set_ready_state(ctx, xhr, &st, LOADING);
@@ -452,4 +470,14 @@ pub(crate) fn install(ctx: &mut Context) {
     let _ = ctor.set(JsString::from("prototype"), proto.clone(), false, ctx);
     let _ = proto.set(JsString::from("constructor"), ctor.clone(), false, ctx);
     let _ = ctx.register_global_property(JsString::from("XMLHttpRequest"), ctor, Attribute::all());
+}
+
+/// Text of a response in the charset its `Content-Type` names, else UTF-8.
+fn decode(body: &[u8], mime: &str) -> String {
+    let encoding = mime
+        .split(';')
+        .find_map(|p| p.trim().strip_prefix("charset="))
+        .and_then(|label| encoding_rs::Encoding::for_label(label.trim_matches('"').as_bytes()))
+        .unwrap_or(encoding_rs::UTF_8);
+    encoding.decode(body).0.into_owned()
 }

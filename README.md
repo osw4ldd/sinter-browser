@@ -83,7 +83,7 @@ How some real sites did in December 2026, rendered headless with scripts on:
 | Wikipedia, MDN, docs.rs, the Rust book | Render |
 | BBC News, react.dev | Render, with their scripts running; loading is slow |
 | GitHub | Repository pages render with their layout; parts filled in by scripts (last commits, dates) stay empty |
-| YouTube | Search results show with thumbnails, titles and channels, after about a minute of loading; most icons are missing, the start page is empty, no video |
+| YouTube | The start page and search results show, with icons, thumbnails, titles and channels, after up to a minute of loading; no video |
 | The Verge | Did not finish loading |
 
 Details are in [What works today](#what-works-today) and
@@ -96,7 +96,7 @@ Details are in [What works today](#what-works-today) and
 | Platform | Windows 10/11 x64 only (the engine crates are platform-neutral; other shells may follow) |
 | Releases | None yet; build from source |
 | Daily use | Not recommended yet |
-| Tests | 284 unit tests; `cargo clippy` and `cargo deny` clean |
+| Tests | 288 unit tests; `cargo clippy` and `cargo deny` clean |
 
 Progress is tracked milestone by milestone in [docs/architecture.md](docs/architecture.md),
 with screenshots in [design/screenshots](design/screenshots).
@@ -165,7 +165,7 @@ with screenshots in [design/screenshots](design/screenshots).
 Being honest about the gaps matters more than a long feature list:
 
 - **Modern web applications.** Many browser APIs that frameworks rely on
-  (a live `IntersectionObserver` and `ResizeObserver`, `FileReader`, Web Workers, IndexedDB,
+  (`FileReader`, Web Workers, IndexedDB,
   WebSocket, Canvas, WebGL) are missing, so sites built on
   large JavaScript frameworks usually fail or show an empty page.
 - **Speed of heavy scripts.** boa is an interpreter without a JIT, and it compiles every function

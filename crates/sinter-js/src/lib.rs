@@ -24,6 +24,7 @@ mod interfaces;
 mod media;
 mod media_element;
 pub mod modules;
+mod observers;
 mod perf;
 mod platform;
 mod profile;
@@ -102,7 +103,7 @@ pub struct FetchRequest {
     pub id: u32,
     pub url: String,
     pub method: String,
-    pub body: Option<String>,
+    pub body: Option<Vec<u8>>,
     pub headers: Vec<(String, String)>,
     /// ASCII serialization of the document's origin (`"null"` when opaque).
     pub origin: String,
@@ -119,12 +120,15 @@ pub struct FetchResponse {
     pub url: String,
     pub status: u16,
     pub headers: Vec<(String, String)>,
-    pub body: String,
+    pub body: Vec<u8>,
     pub kind: ResponseType,
 }
 
 /// Element border boxes in document CSS px (`[x, y, width, height]`), from layout.
 pub type Geometry = HashMap<NodeId, [f32; 4]>;
+
+/// Styles and lays out a document; returns its boxes and scrollable size.
+pub type LayoutHook = Rc<dyn Fn(&mut Document) -> (Arc<Geometry>, (f32, f32))>;
 
 /// A session-history change a script asked for; the embedder keeps the tab's list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -244,8 +248,12 @@ impl Realm {
             next_fetch: 0,
             console: Vec::new(),
             boxes: Arc::default(),
+            layout_hook: None,
+            forced_layout: None,
             layouts: 0,
-            after_layout: Vec::new(),
+            observers: Vec::new(),
+            observer_check: JsValue::undefined(),
+            observer_check_queued: false,
             scroll: (0.0, 0.0),
             page_size: options.viewport,
             scroll_request: None,
@@ -582,7 +590,8 @@ impl Realm {
             let label = format!("script {url}");
             self.enter_as(doc, Some(("classic", &label)), |ctx| match result {
                 Ok(r) if r.status == 0 || (200..300).contains(&r.status) => {
-                    script_element::run(ctx, node, &r.body, Some(&url));
+                    let source = String::from_utf8_lossy(&r.body);
+                    script_element::run(ctx, node, &source, Some(&url));
                     script_element::fire(ctx, node, "load");
                 }
                 _ => script_element::fire(ctx, node, "error"),
@@ -644,26 +653,15 @@ impl Realm {
     /// Hands scripts the embedder's latest layout: element boxes, the document
     /// scroll offset and the scrollable size (all document CSS px). Boxes are a
     /// snapshot: DOM changes made since are not reflected until the next layout.
-    /// Observers of elements that had no box before report from the next timers.
+    /// Observers report what changed from the next timers.
     pub fn set_layout(&mut self, boxes: Arc<Geometry>, scroll: (f32, f32), page_size: (f32, f32)) {
-        let mut h = self.host.borrow_mut();
-        if h.layouts == 0 || !Arc::ptr_eq(&h.boxes, &boxes) {
-            h.layouts += 1;
-            for callback in std::mem::take(&mut h.after_layout) {
-                h.next_timer += 1;
-                let id = h.next_timer;
-                let timer = host::Timer {
-                    due: Instant::now(),
-                    every: None,
-                    callback,
-                    args: Vec::new(),
-                };
-                h.timers.insert(id, timer);
-            }
-        }
-        h.boxes = boxes;
-        h.scroll = scroll;
-        h.page_size = page_size;
+        geometry::set_layout(&mut self.host.borrow_mut(), boxes, scroll, page_size);
+    }
+
+    /// Lets scripts lay out the document they are changing: `hook` is called when one
+    /// asks for the size or position of an element. `None` leaves them the last layout.
+    pub fn set_layout_hook(&mut self, hook: Option<LayoutHook>) {
+        self.host.borrow_mut().layout_hook = hook;
     }
 
     /// Document scroll offset requested by `scrollTo()`/`scrollBy()`/`scrollTop = …`.
