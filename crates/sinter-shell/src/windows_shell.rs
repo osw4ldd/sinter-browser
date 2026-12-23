@@ -87,6 +87,9 @@ use crate::scroll::{self, SmoothScroll};
 use crate::settings::{self, Settings};
 use crate::site_icons;
 use crate::textfield::TextField;
+
+mod media_ui;
+use media_ui::{MediaUi, MediaView};
 use sinter_net::Diagnostics;
 
 const WM_APP_LOADED: u32 = WM_APP + 1;
@@ -575,6 +578,7 @@ struct App {
     bitmaps: BitmapCache,
     /// Video and audio players of all tabs.
     players: media::Players,
+    media: MediaUi,
     /// Content viewport height in CSS pixels (DIPs divided by zoom).
     viewport_h: f32,
     /// Text field on the page that receives typing (active tab).
@@ -792,6 +796,9 @@ impl App {
         {
             let url = self.browser.tabs[i].url().to_string();
             self.sync_players();
+            if i == self.browser.active {
+                self.reset_media_ui();
+            }
             if let Some(page) = self.browser.tabs[i].page.as_mut() {
                 page.set_base_url(&url);
             }
@@ -1012,7 +1019,12 @@ impl App {
             self.browser.tabs[tab].media_event(node, load, ev);
             let fx = self.browser.tabs[tab].js_effects();
             self.apply_js(tab, fx);
+            // Controls show the new time or state.
+            if shown && self.media_view(node).controls.is_some_and(|c| c.visible) {
+                self.invalidate();
+            }
         }
+        self.sync_media_ui();
     }
 
     /// Direct2D bitmap for a decoded image, created on first use.
@@ -1330,6 +1342,7 @@ impl App {
 
     fn switched_tab(&mut self) {
         self.sync_players();
+        self.reset_media_ui();
         self.form_focus = None;
         self.page_hover = None;
         self.page_pressed = None;
@@ -1910,6 +1923,8 @@ impl App {
                 }
                 if let Some(url) = link {
                     self.navigate(url);
+                } else if let Some(t) = target {
+                    self.media_click(t);
                 }
             }
             Hit::None | Hit::Caption => {}
@@ -2038,6 +2053,9 @@ impl App {
                 GetKeyState(i32::from(VK_SHIFT.0)) < 0,
             )
         };
+        if !ctrl && self.media_key(vk) {
+            return true;
+        }
         let key = |c: u8| vk == u16::from(c);
         // Character the key produces on the active layout (ignoring Ctrl), so
         // zoom shortcuts follow the printed key, e.g. Shift+0 for '=' on Turkish Q.
@@ -2286,11 +2304,15 @@ impl App {
                 stroke: &self.stroke,
                 fonts: &self.fonts,
             };
-            self.paint_content(&p, &chrome, &list)?;
-            self.paint_sidebar(&p, &chrome)?;
-            self.paint_toolbar(&p, &chrome)?;
-            if self.popover {
-                self.paint_popover(&p, &chrome)?;
+            if self.is_full_screen() {
+                self.paint_full_screen(&p)?;
+            } else {
+                self.paint_content(&p, &chrome, &list)?;
+                self.paint_sidebar(&p, &chrome)?;
+                self.paint_toolbar(&p, &chrome)?;
+                if self.popover {
+                    self.paint_popover(&p, &chrome)?;
+                }
             }
             target.EndDraw(None, None)
         };
@@ -2337,7 +2359,7 @@ impl App {
                     height: c.h / z,
                     scrolls: Some(&self.element_scroll),
                 },
-                &|n| self.players.shown(tab.page_id, n),
+                &|n| self.media_view(n),
             );
             // Focus ring around the page field that receives typing.
             if let Some(field) = self.form_focus
@@ -2395,7 +2417,7 @@ impl App {
         list: &DisplayList,
         colors: &ContentColors,
         view: &sinter_render::View<'_>,
-        videos: &dyn Fn(sinter_render::NodeId) -> Option<media::Shown>,
+        videos: &dyn Fn(sinter_render::NodeId) -> MediaView,
     ) -> Result<()> {
         let t = theme;
         {
@@ -2493,18 +2515,16 @@ impl App {
                             if oy + r.y > c.bottom() || oy + r.y + r.height < c.y {
                                 continue;
                             }
-                            // The poster stays until playback begins.
-                            let frame = videos(*node).filter(|v| v.started || poster.is_none());
-                            let picture = match (&frame, poster) {
-                                (Some(v), _) => Some((&v.image, v.size)),
-                                (None, Some(p)) => Some((p, p.0.natural_size())),
-                                (None, None) => None,
-                            };
-                            if let Some((image, (w, h))) = picture {
-                                let r = sinter_render::video::contain(r, w, h);
-                                let dst = R::new(ox + r.x, oy + r.y, r.width, r.height);
-                                p.image(bitmaps, image, dst)?;
-                            }
+                            let dst = R::new(ox + r.x, oy + r.y, r.width, r.height);
+                            media_ui::paint(
+                                t,
+                                colors.dark,
+                                bitmaps,
+                                p,
+                                dst,
+                                poster.as_ref(),
+                                &videos(*node),
+                            )?;
                         }
                         DisplayItem::Text {
                             rect: r,
@@ -3007,7 +3027,7 @@ fn run_scripts_headless(
     viewport: (f32, f32),
     fonts: &Fonts,
     profile: Option<&std::path::Path>,
-) -> media::Players {
+) -> (media::Players, sinter_js::Realm) {
     let before = page.layout(viewport.0, fonts);
     let mut realm = sinter_js::Realm::new(sinter_js::RealmOptions {
         url: url.to_owned(),
@@ -3105,7 +3125,7 @@ fn run_scripts_headless(
         eprintln!("sinter: {}: {e}", path.display());
     }
     page.refresh();
-    players
+    (players, realm)
 }
 
 /// Options for running scripts in a headless render (`--js`).
@@ -3214,9 +3234,10 @@ pub fn screenshot(
             },
         );
         let mut players = media::Players::default();
+        let mut realm = None;
         if let Some(js) = js {
             let height = if scroll.is_some() { WINDOW_H } else { 800.0 };
-            players = run_scripts_headless(
+            let ran = run_scripts_headless(
                 &mut page,
                 &loaded.location,
                 &loaded.scripts,
@@ -3224,6 +3245,7 @@ pub fn screenshot(
                 &fonts,
                 js.profile.as_deref(),
             );
+            (players, realm) = (ran.0, Some(ran.1));
         }
         let list = page.layout(width, &fonts);
         let scroll_y = scroll.map_or(0.0, |s| s.clamp(0.0, (list.height - WINDOW_H).max(0.0)));
@@ -3272,7 +3294,11 @@ pub fn screenshot(
                 height,
                 scrolls: None,
             },
-            &|n| players.shown(0, n),
+            &|n| {
+                let state = realm.as_ref().map(|r| r.media_state(n));
+                let sound = players.has_sound(0, n);
+                MediaView::untouched(&page, n, players.shown(0, n), sound, state)
+            },
         );
         if let Some(query) = find {
             let index = sinter_render::text_index::TextIndex::new(&list);
@@ -3622,6 +3648,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     return def;
                 }
                 let Some(app) = app_of(hwnd) else { return def };
+                if app.is_full_screen() {
+                    return def;
+                }
                 let (sx, sy) = lparam_point(lparam);
                 let mut pt = POINT { x: sx, y: sy };
                 let _ = ScreenToClient(hwnd, &mut pt);
@@ -3702,6 +3731,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 if let Some(app) = app_of(hwnd) {
                     let (x, y) = lparam_point(lparam);
                     let s = app.scale();
+                    let down = wparam.0 & 0x0001 != 0;
+                    let dragged = app.media_move(x as f32 / s, y as f32 / s, down);
+                    if dragged || app.is_full_screen() {
+                        return LRESULT(0);
+                    }
                     app.mouse_move(x as f32 / s, y as f32 / s);
                     // MK_LBUTTON: extend a selection being dragged.
                     if app.selecting && wparam.0 & 0x0001 != 0 {
@@ -3713,6 +3747,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             WM_MOUSELEAVE => {
                 if let Some(app) = app_of(hwnd) {
                     app.tracking_mouse = false;
+                    app.media_leave();
                     app.hover = Hit::None;
                     app.hover_link = None;
                     app.page_hover = None;
@@ -3742,6 +3777,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     let (x, y) = lparam_point(lparam);
                     let s = app.scale();
                     let (x, y) = (x as f32 / s, y as f32 / s);
+                    if !app.popover && app.media_down(x, y) {
+                        return LRESULT(0);
+                    }
                     let chrome = app.chrome();
                     if chrome.hit(x, y) == Hit::Content {
                         app.begin_selection(&chrome, x, y);
@@ -3754,6 +3792,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             }
             WM_LBUTTONUP => {
                 if let Some(app) = app_of(hwnd) {
+                    app.media_up();
                     app.end_selection();
                     if app.page_pressed.take().is_some() {
                         app.update_interaction();
@@ -3852,6 +3891,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         app.on_js_timer();
                     } else if wparam.0 == SCROLL_TIMER {
                         app.scroll_tick();
+                    } else if wparam.0 == media_ui::CONTROLS_TIMER {
+                        app.media_timer();
                     } else if wparam.0 == NOTE_TIMER {
                         let _ = KillTimer(Some(hwnd), NOTE_TIMER);
                         app.note = None;
@@ -3909,9 +3950,31 @@ pub fn run(
     overrides: String,
 ) -> Result<()> {
     let (browser, first_load) = Browser::new(start_url);
-    // SAFETY: Win32/COM initialization and window creation on the main thread.
-    // `app` lives on this stack frame until the message loop exits, which is
-    // strictly after the window (and thus every wndproc call) is destroyed.
+    let mut app = create(browser, settings, settings_path, overrides, WS_VISIBLE)?;
+    app.start_load(first_load);
+    // SAFETY: a standard message loop. `app` lives until it exits, which is strictly
+    // after the window (and thus every wndproc call) is destroyed.
+    unsafe {
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    Ok(())
+}
+
+/// Creates the window and its state, which must outlive the window. Without
+/// `WS_VISIBLE` in `style` the window stays hidden.
+fn create(
+    browser: Browser,
+    settings: Settings,
+    settings_path: Option<std::path::PathBuf>,
+    overrides: String,
+    style: windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE,
+) -> Result<Box<App>> {
+    // SAFETY: Win32/COM initialization and window creation on this thread. The window
+    // keeps a pointer to the boxed `app`, whose address does not change.
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
@@ -3927,7 +3990,7 @@ pub fn run(
             },
             None,
         )?;
-        let mut app = App {
+        let mut app = Box::new(App {
             hwnd: HWND::default(),
             browser,
             field: TextField::default(),
@@ -3957,6 +4020,7 @@ pub fn run(
             cache: None,
             bitmaps: RefCell::new(HashMap::new()),
             players: media::Players::audible(),
+            media: MediaUi::default(),
             viewport_h: 0.0,
             form_focus: None,
             page_hover: None,
@@ -3970,7 +4034,7 @@ pub fn run(
             find_mode: false,
             find_matches: Vec::new(),
             find_current: 0,
-        };
+        });
 
         let instance = GetModuleHandleW(None)?;
         let class = w!("sinter.MainWindow");
@@ -3995,7 +4059,7 @@ pub fn run(
             w!("Sinter"),
             // No WS_SYSMENU: otherwise DWM paints its own caption buttons over the
             // extended frame. The traffic lights replace them.
-            (WS_OVERLAPPEDWINDOW & !WS_SYSMENU) | WS_VISIBLE,
+            (WS_OVERLAPPEDWINDOW & !WS_SYSMENU) | style,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             1280,
@@ -4003,7 +4067,7 @@ pub fn run(
             None,
             None,
             Some(instance.into()),
-            Some(std::ptr::from_mut(&mut app).cast::<c_void>()),
+            Some(std::ptr::from_mut(&mut *app).cast::<c_void>()),
         )?;
         app.hwnd = hwnd;
         app.apply_window_theme();
@@ -4015,15 +4079,8 @@ pub fn run(
             0,
             0,
             0,
-            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
-        app.start_load(first_load);
-
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+        Ok(app)
     }
-    Ok(())
 }

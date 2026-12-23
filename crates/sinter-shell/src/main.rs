@@ -17,6 +17,7 @@ mod chrome;
 mod cors;
 mod loader;
 mod media;
+mod media_controls;
 mod media_source;
 mod scroll;
 mod settings;

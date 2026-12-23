@@ -797,7 +797,7 @@ struct PageImages<'a>(&'a Page);
 
 impl ImageSizes for PageImages<'_> {
     fn natural_size(&self, node: NodeId) -> Option<(f32, f32)> {
-        if self.0.is_video(node) {
+        if self.0.is_media(node) {
             return Some(self.0.video_box(node));
         }
         let image = self.0.image_for(node)?;
@@ -1200,7 +1200,7 @@ impl Page {
             &root,
             &Resources {
                 image: &|n| self.image_for(n),
-                video: &|n| self.is_video(n).then(|| self.poster(n)),
+                video: &|n| self.is_media(n).then(|| self.poster(n)),
                 background: &background,
             },
         );

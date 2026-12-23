@@ -44,6 +44,8 @@ struct Entry {
     load: u32,
     player: Player,
     video: Option<VideoInfo>,
+    /// Known to have no sound.
+    mute: bool,
     image: Option<ImageRef>,
     started: bool,
     /// The page wants it to play.
@@ -167,6 +169,7 @@ impl Players {
                 load,
                 player,
                 video: None,
+                mute: false,
                 image: None,
                 started: false,
                 playing: false,
@@ -184,6 +187,7 @@ impl Players {
         r.script = Some(match msg.event {
             PlayerEvent::Opened(info) => {
                 e.video = info.video;
+                e.mute = info.audio.is_none();
                 // It may have been told to play before it was known to be a video.
                 if e.playing && e.held(msg.page_id == self.shown_page) {
                     e.player.send(Command::Pause);
@@ -218,6 +222,11 @@ impl Players {
             PlayerEvent::Broken(m) => MediaEvent::Broken(m),
         });
         Some(r)
+    }
+
+    /// Whether the element may make a sound (also while that is not known yet).
+    pub fn has_sound(&self, page_id: u64, node: NodeId) -> bool {
+        self.entries.get(&(page_id, node)).is_none_or(|e| !e.mute)
     }
 
     pub fn shown(&self, page_id: u64, node: NodeId) -> Option<Shown> {

@@ -46,7 +46,9 @@ use sinter_dom::{Document, NodeId};
 
 use crate::events::Target;
 use crate::host::{Host, HostRef, Protos, host, report};
-pub use crate::media_element::{CanPlay, MediaCommand, MediaEvent, MediaOp, MediaSupport};
+pub use crate::media_element::{
+    CanPlay, MediaAction, MediaCommand, MediaEvent, MediaOp, MediaState, MediaSupport,
+};
 
 /// Settings for a new realm.
 #[derive(Debug, Clone)]

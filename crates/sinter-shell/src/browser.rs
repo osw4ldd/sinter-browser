@@ -208,6 +208,13 @@ impl Tab {
         }
     }
 
+    /// The user did something with the controls of `node`.
+    pub fn media_action(&mut self, node: NodeId, action: sinter_js::MediaAction) {
+        if let (Some(page), Some(realm)) = (self.page.as_mut(), self.realm.as_mut()) {
+            realm.media_action(page.document_mut(), node, action);
+        }
+    }
+
     /// Reports what the player of `node` did to scripts.
     pub fn media_event(&mut self, node: NodeId, load: u32, ev: MediaEvent) {
         if let (Some(page), Some(realm)) = (self.page.as_mut(), self.realm.as_mut()) {

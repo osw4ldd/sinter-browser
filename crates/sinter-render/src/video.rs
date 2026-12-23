@@ -13,6 +13,9 @@ use crate::{ImageRef, Page};
 /// (HTML §4.8.8).
 const DEFAULT_SIZE: (f32, f32) = (300.0, 150.0);
 
+/// Size of the controls of an `<audio>` element.
+const AUDIO_SIZE: (f32, f32) = (300.0, 40.0);
+
 /// The largest rectangle with the proportions `width` : `height` centred in `area`
 /// (`object-fit: contain`, the initial value for `<video>`).
 pub fn contain(area: &Rect, width: f32, height: f32) -> Rect {
@@ -30,8 +33,13 @@ pub fn contain(area: &Rect, width: f32, height: f32) -> Rect {
 }
 
 impl Page {
-    pub(crate) fn is_video(&self, node: NodeId) -> bool {
-        self.doc.local_name(node) == Some("video")
+    /// Whether `node` is a video or audio element, drawn as a `DisplayItem::Video`.
+    pub(crate) fn is_media(&self, node: NodeId) -> bool {
+        matches!(self.doc.local_name(node), Some("video" | "audio"))
+    }
+
+    pub fn is_audio(&self, node: NodeId) -> bool {
+        self.doc.local_name(node) == Some("audio")
     }
 
     /// Absolute URL of a `<video>` element's poster.
@@ -41,11 +49,18 @@ impl Page {
     }
 
     pub(crate) fn poster(&self, node: NodeId) -> Option<ImageRef> {
+        if self.is_audio(node) {
+            return None;
+        }
         self.ready_image(&self.poster_url(node)?)
     }
 
     /// Natural size of a video box: the video's own, else the poster's, else 300×150.
+    /// An audio box has the size of its controls.
     pub(crate) fn video_box(&self, node: NodeId) -> (f32, f32) {
+        if self.is_audio(node) {
+            return AUDIO_SIZE;
+        }
         self.videos
             .get(&node)
             .copied()
@@ -141,6 +156,12 @@ mod tests {
         };
         assert!(p.set_image("https://example.org/p.png", Some(Arc::new(img))));
         assert_eq!(video(&p), Some((rect(0.0, 0.0, 40.0, 20.0), Some(40))));
+    }
+
+    #[test]
+    fn audio_with_controls_has_room_for_them() {
+        let p = page("<audio controls src=a.mp3 poster=p.png>No sound here</audio>");
+        assert_eq!(video(&p), Some((rect(0.0, 0.0, 300.0, 40.0), None)));
     }
 
     #[test]

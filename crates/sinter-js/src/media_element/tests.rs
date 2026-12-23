@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 
 use sinter_dom::{Document, NodeId};
 
+use super::MediaAction;
 use super::{CanPlay, MediaCommand, MediaEvent, MediaOp};
 use crate::{Realm, RealmOptions};
 
@@ -496,4 +497,54 @@ fn handler_attributes_run() {
         p.log(),
         "loadstart prop durationchange resize loadedmetadata attr"
     );
+}
+
+#[test]
+fn controls_act_like_the_user() {
+    let (mut p, load) = loaded("<video controls src=a.mp4></video>");
+    let node = p.node();
+    p.log();
+    p.ops();
+    // Sound may start: using the controls is a user gesture.
+    p.r.media_action(&mut p.d, node, MediaAction::TogglePlay);
+    assert_eq!(p.log(), "play playing");
+    assert_eq!(p.ops(), [MediaOp::Play]);
+    p.send(load, &[MediaEvent::Time(4.0)]);
+    p.log();
+    p.r.media_action(&mut p.d, node, MediaAction::TogglePlay);
+    assert_eq!(p.log(), "timeupdate pause");
+    assert_eq!(p.ops(), [MediaOp::Pause]);
+
+    p.r.media_action(&mut p.d, node, MediaAction::Seek(99.0));
+    assert_eq!(p.log(), "seeking");
+    assert_eq!(p.ops(), [MediaOp::Seek(10.0)], "limited to the end");
+
+    p.r.media_action(&mut p.d, node, MediaAction::Volume(0.5));
+    p.r.media_action(&mut p.d, node, MediaAction::ToggleMute);
+    assert_eq!(p.ops(), [MediaOp::Volume(0.5), MediaOp::Volume(0.0)]);
+    let s = p.r.media_state(node);
+    assert!(s.muted && s.paused && s.volume == 0.5 && s.duration == Some(10.0));
+    // Moving the slider is heard, also when it was muted.
+    p.r.media_action(&mut p.d, node, MediaAction::Volume(0.25));
+    assert_eq!(p.ops(), [MediaOp::Volume(0.25)]);
+    p.r.media_action(&mut p.d, node, MediaAction::Volume(7.0));
+    assert_eq!(p.ops(), [MediaOp::Volume(1.0)]);
+    assert!(!p.r.media_state(node).muted);
+}
+
+#[test]
+fn state_for_controls_before_and_after_loading() {
+    let p = Page::new("<audio controls></audio>");
+    let node = p.node();
+    let s = p.r.media_state(node);
+    assert_eq!(
+        (s.time, s.duration, s.paused, s.failed),
+        (0.0, None, true, false)
+    );
+    let mut p = Page::new("<video controls src=a.mp4></video>");
+    p.r.document_loaded(&mut p.d);
+    let load = p.commands()[0].load;
+    p.send(load, &[MediaEvent::Failed("no".into())]);
+    let node = p.node();
+    assert!(p.r.media_state(node).failed);
 }

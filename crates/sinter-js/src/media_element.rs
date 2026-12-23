@@ -70,6 +70,31 @@ pub enum MediaOp {
     Unload,
 }
 
+/// What the user did with the media controls.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MediaAction {
+    TogglePlay,
+    /// Position in seconds.
+    Seek(f64),
+    /// 0 to 1; also unmutes.
+    Volume(f64),
+    ToggleMute,
+}
+
+/// What media controls show.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MediaState {
+    pub paused: bool,
+    /// Position in seconds.
+    pub time: f64,
+    /// `None` while unknown and for live streams.
+    pub duration: Option<f64>,
+    pub volume: f64,
+    pub muted: bool,
+    /// Nothing can be played.
+    pub failed: bool,
+}
+
 /// What an embedder's player reports.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MediaEvent {
@@ -799,6 +824,58 @@ impl Realm {
     /// Work for media players since the last call, in order.
     pub fn take_media(&mut self) -> Vec<MediaCommand> {
         std::mem::take(&mut self.host.borrow_mut().media.commands)
+    }
+
+    /// State of `node` for its controls.
+    pub fn media_state(&self, node: NodeId) -> MediaState {
+        let h = self.host.borrow();
+        let state = |m: &Media| MediaState {
+            paused: m.paused,
+            time: m.now(),
+            duration: Some(m.duration).filter(|d| d.is_finite()),
+            volume: m.volume,
+            muted: m.muted,
+            failed: m.error.is_some(),
+        };
+        match h.media.elements.get(&node) {
+            Some(m) => state(m),
+            None => state(&Media::new(false)),
+        }
+    }
+
+    /// Does what the user asked for with the controls of `node`, a user gesture.
+    /// Scripts see the same events as if they had done it.
+    pub fn media_action(&mut self, doc: &mut Document, node: NodeId, action: MediaAction) {
+        self.host.borrow_mut().media.activated = true;
+        self.enter_as(doc, Some(("event", "media")), |ctx| match action {
+            MediaAction::TogglePlay => {
+                if !media(ctx, node, |m| m.paused) {
+                    pause(ctx, node);
+                } else if media(ctx, node, |m| m.error.is_none()) {
+                    start(ctx, node);
+                }
+            }
+            MediaAction::Seek(t) => {
+                if media(ctx, node, |m| m.ready) >= HAVE_METADATA {
+                    seek(ctx, node, t);
+                }
+            }
+            MediaAction::Volume(v) => {
+                let v = v.clamp(0.0, 1.0);
+                let changed = media(ctx, node, |m| {
+                    let old = (m.volume, m.muted);
+                    (m.volume, m.muted) = (v, false);
+                    old != (v, false)
+                });
+                if changed {
+                    volume_changed(ctx, node);
+                }
+            }
+            MediaAction::ToggleMute => {
+                media(ctx, node, |m| m.muted = !m.muted);
+                volume_changed(ctx, node);
+            }
+        });
     }
 
     /// Reports what the player of `node` did with resource number `load`.
