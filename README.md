@@ -148,11 +148,16 @@ with screenshots in [design/screenshots](design/screenshots).
   Yandex, Brave Search, Startpage, Ecosia, Mojeek and Wikipedia).
 - Light and dark mode, following Windows or set in settings, Mica window material.
 
-**Video and audio**
-- `<video>` and `<audio>` with their script API: MP4, MP3, AAC, WAV, FLAC and WebM files, with
-  the decoders Windows has installed (H.264, AAC and MP3; AV1, VP9 and HEVC when present).
-- HTTP files are fetched in ranges by Sinter's own network layer; Windows opens no connection.
-- Controls with play/pause, scrubber, times, volume and full screen, also by keyboard.
+**Video and audio** (new, M6)
+- `<video>` and `<audio>` with their script API and events: `<source>` selection, posters,
+  seeking, looping, volume; `canPlayType()` reports what the system can really decode.
+- MP4, MP3, AAC, WAV, FLAC and WebM files, with the decoders Windows has installed (H.264, AAC
+  and MP3; AV1, VP9 and HEVC when present).
+- HTTP files are fetched in ranges by Sinter's own network layer, so seeking does not download
+  the whole file; Windows opens no connection.
+- Sound through the default output device, with the picture following the sound.
+- Controls in light and dark: play/pause, scrubber, elapsed and remaining time, volume and full
+  screen, also by keyboard (Space, arrows, M, Esc).
 - Autoplay with sound waits for a click on the page; videos in background tabs wait.
 
 ## What does not work yet
@@ -168,8 +173,7 @@ Being honest about the gaps matters more than a long feature list:
   [docs/js-performance.md](docs/js-performance.md).
 - **Streaming video.** Video and audio files play, but YouTube and similar sites need Media
   Source Extensions, which are missing. Files are decoded inside the browser process, not in a
-  sandbox yet. The plan is in the [media roadmap](#video-and-audio). Protected streaming (DRM)
-  is not planned.
+  sandbox yet. Protected streaming (DRM) is not planned.
 - **Logins on modern sites.** POST forms and saved cookies work, but many sign-in pages are
   built with JavaScript Sinter cannot run yet, or need captchas or file uploads.
 - **Some search engines.** Google and Yandex result pages need more JavaScript than Sinter
@@ -192,28 +196,12 @@ Next, roughly in this order:
 1. **Network:** a disk cache, cookie controls in settings (clear, block third-party),
    the Public Suffix List.
 2. **Interactivity:** incremental restyling, `outline`, keyboard focus for links and buttons.
-3. **Script compatibility:** the browser APIs frameworks need most, import maps, elements
-   with an `id` as global variables.
+3. **Script compatibility:** the browser APIs frameworks need most, import maps.
 4. **Memory benchmarks:** a published comparison with mainstream browsers on a fixed set of
    sites, tracked per release.
 5. **Accessibility:** UI Automation provider (Narrator), high-contrast themes.
 6. **First preview release** for the reading web, with an "open in your default browser"
    button for sites Sinter cannot show yet.
-
-### Video and audio
-
-What is missing after M6d, in the planned order. Each step ends working and tested.
-
-| Step | What it adds | Done when |
-|---|---|---|
-| **M6e Everyday use** | `waiting` event and a buffering indicator, sound that follows a change of the default output device, controls reachable with Tab, rotated phone videos | A slow connection shows that it is loading; plugging in headphones moves the sound |
-| **M6f Sandboxed decoding** | The decoder runs in its own process with few rights, behind the existing `Decoder` trait. Needed before the first preview release: media files are untrusted input | A crash in the decoder stops one video, not the browser |
-| **M6g Missing media APIs** | Script Fullscreen API, `playbackRate`, `played`, `object-fit` and `crossorigin` for videos, WebVTT captions | Sites with their own player controls work |
-| **M6h Streaming** | Media Source Extensions (`MediaSource`, `SourceBuffer`) with adaptive quality chosen by the site. The largest step; it also depends on faster scripts | A YouTube video plays from start to end |
-| **M6i Speed and formats** | Hardware decoding (Direct3D 11), HDR tone mapping, Ogg, and pure-Rust decoders for formats Windows lacks where their licenses fit | 4K at 60 frames per second plays smoothly on a PC with hardware decoding |
-
-Screen reader support for the controls comes with the UI Automation provider (item 5 above).
-DRM (Encrypted Media Extensions) is not planned.
 
 ## Building from source
 
