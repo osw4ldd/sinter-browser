@@ -96,7 +96,7 @@ Details are in [What works today](#what-works-today) and
 | Platform | Windows 10/11 x64 only (the engine crates are platform-neutral; other shells may follow) |
 | Releases | None yet; build from source |
 | Daily use | Not recommended yet |
-| Tests | 292 unit tests; `cargo clippy` and `cargo deny` clean |
+| Tests | 296 unit tests; `cargo clippy` and `cargo deny` clean |
 
 Progress is tracked milestone by milestone in [docs/architecture.md](docs/architecture.md),
 with screenshots in [design/screenshots](design/screenshots).
@@ -254,7 +254,7 @@ Shortcuts:
 | Keys | Action |
 |---|---|
 | Ctrl+L | Focus the address field (type an address or search words) |
-| Ctrl+T / Ctrl+W | New tab / close tab |
+| Ctrl+T / Ctrl+W | New tab / close tab (or the middle mouse button on any tab) |
 | Ctrl+F | Find on page (Enter next, Shift+Enter previous, Esc closes) |
 | Ctrl+A / Ctrl+C | Select all page text / copy the selection |
 | Ctrl+plus / Ctrl+minus / Ctrl+0 | Zoom in / out / reset (also Ctrl+wheel and touchpad pinch) |

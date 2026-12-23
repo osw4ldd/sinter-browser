@@ -22,7 +22,8 @@ use sinter_render::{
 };
 use windows::UI::ViewManagement::{UIColorType, UISettings};
 use windows::Win32::Foundation::{
-    D2DERR_RECREATE_TARGET, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    D2DERR_RECREATE_TARGET, ERROR_CLASS_ALREADY_EXISTS, HGLOBAL, HWND, LPARAM, LRESULT, POINT,
+    RECT, WPARAM,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
@@ -50,6 +51,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient, ValidateRect};
+use windows::Win32::Graphics::Imaging::{IWICBitmap, IWICImagingFactory};
 use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
@@ -2329,6 +2331,19 @@ impl App {
 
     fn paint(&mut self) -> Result<()> {
         let target = self.ensure_target()?;
+        // Transparent: Mica shows through.
+        let result = self.draw(&target, D2D1_COLOR_F::default());
+        if let Err(e) = &result
+            && e.code() == D2DERR_RECREATE_TARGET
+        {
+            self.target = None;
+            self.bitmaps.borrow_mut().clear();
+            return Ok(());
+        }
+        result
+    }
+
+    fn draw(&mut self, target: &ID2D1RenderTarget, backdrop: D2D1_COLOR_F) -> Result<()> {
         let chrome = self.chrome();
         let content = chrome.content;
         let z = self.browser.zoom();
@@ -2350,12 +2365,12 @@ impl App {
         self.arm_js_timer();
         // SAFETY: `target` is live; every call inside goes to live COM objects
         // owned by `self` or created in this scope.
-        let result = unsafe {
+        unsafe {
             target.BeginDraw();
-            target.Clear(Some(&D2D1_COLOR_F::default())); // transparent: Mica shows through
+            target.Clear(Some(&backdrop));
             let brush = target.CreateSolidColorBrush(&self.theme.foreground, None)?;
             let p = Painter {
-                target: &target,
+                target,
                 brush: &brush,
                 stroke: &self.stroke,
                 fonts: &self.fonts,
@@ -2371,15 +2386,7 @@ impl App {
                 }
             }
             target.EndDraw(None, None)
-        };
-        if let Err(e) = &result
-            && e.code() == D2DERR_RECREATE_TARGET
-        {
-            self.target = None;
-            self.bitmaps.borrow_mut().clear();
-            return Ok(());
         }
-        result
     }
 
     fn paint_content(&self, p: &Painter<'_>, chrome: &Chrome, list: &DisplayList) -> Result<()> {
@@ -2800,6 +2807,7 @@ impl App {
         for slot in &chrome.tabs {
             if slot.active {
                 self.paint_field(p, chrome, slot.rect)?;
+                self.paint_tab_close(p, slot, true);
                 continue;
             }
             let tab_i = &self.browser.tabs[slot.index];
@@ -2814,26 +2822,24 @@ impl App {
                 },
             );
             let font = ui_font(12.0, 400);
-            let title = self
-                .fonts
-                .fit(&tab_i.display_title(), font, slot.rect.w - 44.0);
+            // Beside the close button, or all of a tab that is too narrow for one.
+            let side = slot.close.w + 8.0;
+            let label = R::new(
+                slot.rect.x + side,
+                slot.rect.y,
+                slot.rect.w - side - 8.0,
+                slot.rect.h,
+            );
+            let title = self.fonts.fit(&tab_i.display_title(), font, label.w);
             p.text(
                 &title,
-                slot.rect,
+                label,
                 UI_FONT,
                 font,
                 if hovered { t.foreground } else { t.secondary() },
                 true,
             )?;
-            if hovered {
-                let x = slot.close;
-                if self.hover == Hit::CloseTab(slot.index) {
-                    p.fill(x, 4.0, t.hover_fill());
-                }
-                let (cx, cy) = x.center();
-                p.line(cx - 3.5, cy - 3.5, cx + 3.5, cy + 3.5, 1.4, t.secondary());
-                p.line(cx - 3.5, cy + 3.5, cx + 3.5, cy - 3.5, 1.4, t.secondary());
-            }
+            self.paint_tab_close(p, slot, hovered);
         }
 
         // New tab.
@@ -2854,6 +2860,22 @@ impl App {
             true,
         )?;
         Ok(())
+    }
+
+    /// The close button of a tab. Always there, not only under the pointer, so that it can be
+    /// found; `strong` for the active tab and the one under the pointer.
+    fn paint_tab_close(&self, p: &Painter<'_>, slot: &crate::chrome::TabSlot, strong: bool) {
+        if slot.close.w <= 0.0 {
+            return;
+        }
+        let t = &self.theme;
+        if self.hover == Hit::CloseTab(slot.index) {
+            p.fill(slot.close, 4.0, t.hover_fill());
+        }
+        let color = if strong { t.secondary() } else { t.tertiary() };
+        let (cx, cy) = slot.close.center();
+        p.line(cx - 3.5, cy - 3.5, cx + 3.5, cy + 3.5, 1.4, color);
+        p.line(cx - 3.5, cy + 3.5, cx + 3.5, cy - 3.5, 1.4, color);
     }
 
     fn report(&self) -> browser::ConnectionReport {
@@ -3008,7 +3030,8 @@ impl App {
         )?;
 
         let font = ui_font(13.0, 400);
-        let text_r = R::new(f.x + 34.0, f.y, f.w - 68.0, FIELD_H);
+        let text_x = shield.right() + 4.0;
+        let text_r = R::new(text_x, f.y, f.right() - 34.0 - text_x, FIELD_H);
         if self.field_focused {
             let text = self.field.text();
             let caret_x = self.fonts.measure(&text[..self.field.caret()], font);
@@ -3328,17 +3351,13 @@ pub fn screenshot(
     scroll: Option<f32>,
     js: Option<JsOptions>,
 ) -> Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Foundation::{E_FAIL, GENERIC_WRITE};
     use windows::Win32::Graphics::Direct2D::D2D1_RENDER_TARGET_PROPERTIES;
     use windows::Win32::Graphics::Imaging::{
-        CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppPBGRA,
-        IWICImagingFactory, WICBitmapCacheOnLoad, WICBitmapEncoderNoCache,
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad,
     };
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
     };
-    use windows::core::PCWSTR;
 
     let settings_path = settings::Settings::default_path();
     let saved = settings_path
@@ -3470,6 +3489,24 @@ pub fn screenshot(
         }
         target.EndDraw(None, None)?;
         painted?;
+        save_png(&wic, &bitmap, (w, h), out)?;
+    }
+    Ok(())
+}
+
+fn save_png(
+    wic: &IWICImagingFactory,
+    bitmap: &IWICBitmap,
+    (w, h): (u32, u32),
+    out: &std::path::Path,
+) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::{E_FAIL, GENERIC_WRITE};
+    use windows::Win32::Graphics::Imaging::{
+        GUID_ContainerFormatPng, GUID_WICPixelFormat32bppPBGRA, WICBitmapEncoderNoCache,
+    };
+    // SAFETY: COM calls on live objects, with pointers to locals that outlive them.
+    unsafe {
         let stream = wic.CreateStream()?;
         let path: Vec<u16> = out.as_os_str().encode_wide().chain([0]).collect();
         stream.InitializeFromFilename(PCWSTR(path.as_ptr()), GENERIC_WRITE.0)?;
@@ -3482,7 +3519,7 @@ pub fn screenshot(
         frame.SetSize(w, h)?;
         let mut format = GUID_WICPixelFormat32bppPBGRA;
         frame.SetPixelFormat(&mut format)?;
-        frame.WriteSource(&bitmap, std::ptr::null())?;
+        frame.WriteSource(bitmap, std::ptr::null())?;
         frame.Commit()?;
         encoder.Commit()?;
     }
@@ -4251,7 +4288,11 @@ fn create(
             ..Default::default()
         };
         if RegisterClassExW(&wc) == 0 {
-            return Err(windows::core::Error::from_thread());
+            // Tests create several windows in one process.
+            let e = windows::core::Error::from_thread();
+            if e.code() != ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
+                return Err(e);
+            }
         }
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
@@ -4284,3 +4325,6 @@ fn create(
         Ok(app)
     }
 }
+
+#[cfg(test)]
+mod tab_tests;

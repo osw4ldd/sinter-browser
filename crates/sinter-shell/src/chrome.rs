@@ -3,8 +3,8 @@
 //! Units are DIPs (= CSS px). Reference: Safari 17+ compact tab layout —
 //! window controls at the leading edge, sidebar button, back/forward, tabs
 //! living in the toolbar where the active tab *is* the smart search field,
-//! new-tab button at the trailing edge. Focusing the field expands it over the
-//! other tabs.
+//! new-tab button at the trailing edge. Unlike in Safari, the other tabs stay visible
+//! while the field has the focus.
 
 /// Toolbar height (Safari's unified compact toolbar is 52pt).
 pub const TOOLBAR_H: f32 = 52.0;
@@ -15,6 +15,10 @@ pub const BUTTON: f32 = 28.0;
 /// Window-control ("traffic light") diameter and center spacing.
 pub const LIGHT_D: f32 = 12.0;
 pub const LIGHT_GAP: f32 = 20.0;
+/// Narrowest tab. When more are open than fit, those around the active one are shown.
+const MIN_TAB_W: f32 = 36.0;
+/// Narrowest tab with a close button; the middle mouse button closes any.
+const CLOSABLE_TAB_W: f32 = 72.0;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct R {
@@ -79,6 +83,7 @@ impl Hit {
 pub struct TabSlot {
     pub index: usize,
     pub rect: R,
+    /// Empty if the tab has no close button: the only tab and very narrow ones.
     pub close: R,
     pub active: bool,
 }
@@ -137,41 +142,52 @@ impl Chrome {
         let region_w = (new_tab.x - 12.0 - region_x).max(0.0);
         let y = (TOOLBAR_H - FIELD_H) / 2.0;
         let mut slots = Vec::with_capacity(tabs);
-        let close_of = |r: R| R::new(r.x + 6.0, r.y + (FIELD_H - 20.0) / 2.0, 20.0, 20.0);
-
-        if tabs == 1 || field_focused {
+        if tabs == 1 {
             // Field centered in the window (Safari keeps it optically centered), clamped to the region.
-            let w = if field_focused && tabs > 1 {
-                region_w
+            let w = if field_focused {
+                region_w * 0.8
             } else {
-                (region_w * 0.6).clamp(280.0_f32.min(region_w), 680.0)
-            };
+                region_w * 0.6
+            }
+            .clamp(280.0_f32.min(region_w), 680.0);
             let x = ((width - w) / 2.0).clamp(region_x, region_x + region_w - w);
-            let r = R::new(x, y, w, FIELD_H);
             slots.push(TabSlot {
                 index: active,
-                rect: r,
-                close: close_of(r),
+                rect: R::new(x, y, w, FIELD_H),
+                close: R::default(),
                 active: true,
             });
         } else if tabs > 1 {
+            // The other tabs stay in place while the field has the focus: a new tab starts
+            // focused, and they must remain visible and closable then.
             let gap = 6.0;
+            let least_active = 200.0_f32.min(region_w);
+            let room = ((region_w - least_active) / (MIN_TAB_W + gap)).max(0.0) as usize;
+            let shown = (room + 1).min(tabs);
+            let first = active.saturating_sub(shown / 2).min(tabs - shown);
+            let gaps = gap * (shown - 1) as f32;
             // Never narrower than an equal share: with few tabs they split the space evenly.
-            let equal = (region_w - gap * (tabs - 1) as f32) / tabs as f32;
+            let equal = (region_w - gaps) / shown as f32;
             let active_w = (region_w * 0.42)
-                .clamp(220.0_f32.min(region_w), 560.0)
+                .min(560.0)
+                .min(region_w - gaps - MIN_TAB_W * (shown - 1) as f32)
+                .max(least_active)
                 .max(equal);
-            let other_w =
-                ((region_w - active_w - gap * (tabs - 1) as f32) / (tabs - 1) as f32).max(28.0);
+            let other_w = (region_w - active_w - gaps) / (shown - 1).max(1) as f32;
             let mut x = region_x;
-            for i in 0..tabs {
-                let w = if i == active { active_w } else { other_w };
-                let r = R::new(x, y, w, FIELD_H);
+            for i in first..first + shown {
+                let active = i == active;
+                let w = if active { active_w } else { other_w };
                 slots.push(TabSlot {
                     index: i,
-                    rect: r,
-                    close: close_of(r),
-                    active: i == active,
+                    rect: R::new(x, y, w, FIELD_H),
+                    // On a narrow tab the button would take the place of the tab itself.
+                    close: if active || w >= CLOSABLE_TAB_W {
+                        R::new(x + 6.0, y + (FIELD_H - 20.0) / 2.0, 20.0, 20.0)
+                    } else {
+                        R::default()
+                    },
+                    active,
                 });
                 x += w + gap;
             }
@@ -214,7 +230,12 @@ impl Chrome {
 
     pub fn shield(&self) -> R {
         let f = self.field();
-        R::new(f.x + 6.0, f.y + 4.0, 24.0, FIELD_H - 8.0)
+        let close = self
+            .tabs
+            .iter()
+            .find(|t| t.active)
+            .map_or(0.0, |t| t.close.w);
+        R::new(f.x + 6.0 + close, f.y + 4.0, 24.0, FIELD_H - 8.0)
     }
 
     pub fn reload(&self) -> R {
@@ -250,6 +271,9 @@ impl Chrome {
                 if !t.rect.contains(x, y) {
                     continue;
                 }
+                if t.close.contains(x, y) {
+                    return Hit::CloseTab(t.index);
+                }
                 if t.active {
                     if self.reload().contains(x, y) {
                         return Hit::Reload;
@@ -258,9 +282,6 @@ impl Chrome {
                         return Hit::Shield;
                     }
                     return Hit::Field;
-                }
-                if t.close.contains(x, y) {
-                    return Hit::CloseTab(t.index);
                 }
                 return Hit::Tab(t.index);
             }
@@ -329,11 +350,47 @@ mod tests {
             c.hit(t0.close.center().0, t0.close.center().1),
             Hit::CloseTab(0)
         );
+        // A new tab opens with the field focused; the others must not disappear.
         let focused = Chrome::compute(1280.0, 800.0, 3, 1, false, true);
-        assert_eq!(focused.tabs.len(), 1);
-        assert!(
-            focused.field().w > c.field().w,
-            "focused field expands over the tabs"
+        assert_eq!(focused.tabs, c.tabs);
+        // The active tab can be closed too, and its other controls stay reachable.
+        let active = c.tabs[1];
+        assert_eq!(
+            c.hit(active.close.center().0, active.close.center().1),
+            Hit::CloseTab(1)
         );
+        let (x, y) = c.shield().center();
+        assert_eq!(c.hit(x, y), Hit::Shield);
+        assert_eq!(c.hit(active.rect.center().0, y), Hit::Field);
+    }
+
+    #[test]
+    fn many_tabs_stay_inside_the_toolbar() {
+        for width in [480.0, 700.0, 1280.0, 1920.0] {
+            for tabs in 2..60 {
+                for active in [0, tabs / 2, tabs - 1] {
+                    let c = Chrome::compute(width, 800.0, tabs, active, false, false);
+                    let at = format!("{tabs} tabs, {active} active, {width} wide");
+                    assert!(c.tabs.iter().any(|t| t.active && t.close.w > 0.0), "{at}");
+                    assert!(c.tabs[0].rect.x >= c.forward.right(), "{at}");
+                    let end = c.tabs.last().map_or(0.0, |t| t.rect.right());
+                    assert!(end <= c.new_tab.x, "{at}: ends at {end}");
+                    assert!(c.tabs.iter().all(|t| t.rect.w >= MIN_TAB_W - 0.01), "{at}");
+                    for t in &c.tabs {
+                        let (x, y) = (t.rect.right() - 3.0, t.rect.center().1);
+                        let want = if t.active {
+                            Hit::Reload
+                        } else {
+                            Hit::Tab(t.index)
+                        };
+                        assert_eq!(
+                            c.hit(x - if t.active { 10.0 } else { 0.0 }, y),
+                            want,
+                            "{at}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
