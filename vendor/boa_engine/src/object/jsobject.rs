@@ -217,7 +217,6 @@ impl JsObject {
             object: GcRefCell::new(Object {
                 data: ObjectData::new(data),
                 properties: PropertyMap::from_prototype_unique_shape(prototype.into()),
-                extensible: true,
                 private_elements: ThinVec::new(),
             }),
             vtable: internal_methods,
@@ -246,7 +245,6 @@ impl JsObject {
                     root_shape,
                     prototype.into(),
                 ),
-                extensible: true,
                 private_elements: ThinVec::new(),
             }),
             vtable: internal_methods,
@@ -953,7 +951,7 @@ impl<T: NativeObject> JsObject<T> {
     ///
     /// Panics if the object is currently mutably borrowed.
     pub(crate) fn extensible(&self) -> bool {
-        self.borrow().extensible
+        !self.borrow().properties.non_extensible
     }
 
     /// Set the prototype of the object.
@@ -1085,7 +1083,6 @@ impl<T: NativeObject> JsObject<T> {
                     root_shape,
                     prototype.into(),
                 ),
-                extensible: true,
                 private_elements: ThinVec::new(),
             }),
             vtable: internal_methods,
@@ -1117,7 +1114,6 @@ impl<T: NativeObject> JsObject<T> {
             object: GcRefCell::new(Object {
                 data: ObjectData::new(data),
                 properties: PropertyMap::from_prototype_unique_shape(prototype.into()),
-                extensible: true,
                 private_elements: ThinVec::new(),
             }),
             vtable: internal_methods,

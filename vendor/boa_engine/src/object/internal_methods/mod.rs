@@ -588,7 +588,7 @@ pub(crate) fn ordinary_set_prototype_of(
 #[allow(clippy::unnecessary_wraps)]
 pub(crate) fn ordinary_is_extensible(obj: &JsObject, _context: &mut Context) -> JsResult<bool> {
     // 1. Return O.[[Extensible]].
-    Ok(obj.borrow().extensible)
+    Ok(!obj.borrow().properties.non_extensible)
 }
 
 /// Abstract operation `OrdinaryPreventExtensions`.
@@ -603,7 +603,7 @@ pub(crate) fn ordinary_prevent_extensions(
     _context: &mut Context,
 ) -> JsResult<bool> {
     // 1. Set O.[[Extensible]] to false.
-    obj.borrow_mut().extensible = false;
+    obj.borrow_mut().properties.non_extensible = true;
 
     // 2. Return true.
     Ok(true)

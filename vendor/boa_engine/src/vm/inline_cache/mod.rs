@@ -10,6 +10,7 @@ use crate::{
     object::shape::{Shape, WeakShape, slot::Slot},
 };
 
+pub(crate) mod chain;
 #[cfg(test)]
 mod tests;
 

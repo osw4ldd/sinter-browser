@@ -8,10 +8,11 @@ use super::{
     },
 };
 use crate::value::JsVariant;
+use crate::vm::inline_cache::chain::chain_changed;
 use crate::{JsValue, property::PropertyDescriptorBuilder};
 use boa_gc::{Finalize, Trace};
 use rustc_hash::FxHashMap;
-use std::{collections::hash_map, iter::FusedIterator};
+use std::{cell::Cell, collections::hash_map, iter::FusedIterator};
 use thin_vec::ThinVec;
 
 /// This represents all the indexed properties.
@@ -489,6 +490,15 @@ pub struct PropertyMap {
 
     pub(crate) shape: Shape,
     pub(crate) storage: ObjectStorage,
+
+    /// Whether no properties can be added to the object. Here rather than in `Object` so that
+    /// both flags share the space of one.
+    pub(crate) non_extensible: bool,
+
+    /// Whether a search kept in `vm::inline_cache::chain` went through this object. Its shape
+    /// must then not change without `chain_changed()`.
+    #[unsafe_ignore_trace]
+    pub(crate) in_chain: Cell<bool>,
 }
 
 impl PropertyMap {
@@ -500,6 +510,8 @@ impl PropertyMap {
             indexed_properties,
             shape,
             storage: Vec::default(),
+            non_extensible: false,
+            in_chain: Cell::new(false),
         }
     }
 
@@ -511,6 +523,8 @@ impl PropertyMap {
             indexed_properties: IndexedProperties::default(),
             shape: UniqueShape::new(prototype, PropertyTableInner::default()).into(),
             storage: Vec::default(),
+            non_extensible: false,
+            in_chain: Cell::new(false),
         }
     }
 
@@ -526,6 +540,8 @@ impl PropertyMap {
             indexed_properties: IndexedProperties::default(),
             shape: shape.into(),
             storage: Vec::default(),
+            non_extensible: false,
+            in_chain: Cell::new(false),
         }
     }
 
@@ -592,6 +608,14 @@ impl PropertyMap {
         self.insert_with_slot(key, property, &mut dummy_slot)
     }
 
+    /// Must be called when `shape` is about to change.
+    #[inline]
+    pub(crate) fn shape_changes(&self) {
+        if self.in_chain.get() {
+            chain_changed();
+        }
+    }
+
     /// Insert the given property descriptor with the given key [`PropertyMap`].
     pub(crate) fn insert_with_slot(
         &mut self,
@@ -609,6 +633,7 @@ impl PropertyMap {
             let index = slot.index as usize;
 
             if slot.attributes != attributes {
+                self.shape_changes();
                 let key = TransitionKey {
                     property_key: key.clone(),
                     attributes,
@@ -655,6 +680,7 @@ impl PropertyMap {
             property_key: key.clone(),
             attributes,
         };
+        self.shape_changes();
         self.shape = self.shape.insert_property_transition(transition_key);
 
         // Make Sure that if we are inserting, it has the correct slot index.
@@ -705,6 +731,7 @@ impl PropertyMap {
             }
             self.storage.remove(slot.index as usize);
 
+            self.shape_changes();
             self.shape = self.shape.remove_property_transition(key);
             return true;
         }

@@ -173,8 +173,6 @@ impl dyn NativeObject {
 pub struct Object<T: ?Sized> {
     /// The collection of properties contained in the object
     pub(crate) properties: PropertyMap,
-    /// Whether it can have new properties added to it.
-    pub(crate) extensible: bool,
     /// The `[[PrivateElements]]` internal slot.
     private_elements: ThinVec<(PrivateName, PrivateElement)>,
     /// The inner object data
@@ -185,7 +183,6 @@ impl<T: Default> Default for Object<T> {
     fn default() -> Self {
         Self {
             properties: PropertyMap::default(),
-            extensible: true,
             private_elements: ThinVec::new(),
             data: ObjectData::default(),
         }
@@ -264,7 +261,8 @@ impl<T: ?Sized> Object<T> {
     #[track_caller]
     pub fn set_prototype<O: Into<JsPrototype>>(&mut self, prototype: O) -> bool {
         let prototype = prototype.into();
-        if self.extensible {
+        if !self.properties.non_extensible {
+            self.properties.shape_changes();
             self.properties.shape = self.properties.shape.change_prototype_transition(prototype);
             true
         } else {
@@ -631,13 +629,11 @@ impl<'ctx> ConstructorBuilder<'ctx> {
             constructor_object: Object {
                 data: ObjectData::new(OrdinaryObject),
                 properties: PropertyMap::default(),
-                extensible: true,
                 private_elements: ThinVec::new(),
             },
             prototype: Object {
                 data: ObjectData::new(OrdinaryObject),
                 properties: PropertyMap::default(),
-                extensible: true,
                 private_elements: ThinVec::new(),
             },
             length: 0,
@@ -903,7 +899,6 @@ impl<'ctx> ConstructorBuilder<'ctx> {
             let internal_methods = data.internal_methods();
             let mut constructor = Object {
                 properties: self.constructor_object.properties,
-                extensible: self.constructor_object.extensible,
                 private_elements: self.constructor_object.private_elements,
                 data: ObjectData::new(data),
             };

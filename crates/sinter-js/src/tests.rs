@@ -1676,3 +1676,94 @@ fn functions_compiled_on_first_call_behave_like_others() {
         "innerouterinner",
     );
 }
+
+#[test]
+fn remembered_prototype_searches_notice_changes() {
+    let (mut r, mut d) = realm("");
+    let mut is = |code: &str, want: &str| {
+        // `read` is one access site that all steps share; it runs often enough to be cached.
+        let setup = "class A { m() { return 'A' } } class B extends A {} class C extends B {} \
+                     class D extends C {} const o = new D(); \
+                     const read = (x = o) => { let v; for (let i = 0; i < 9; i++) v = x.m; \
+                     return typeof v === 'function' ? v.call(x) : String(v) }; \
+                     const out = [read()];";
+        let got = ev(
+            &mut r,
+            &mut d,
+            &format!("(() => {{ {setup} {code}; return out.join() }})()"),
+        );
+        assert_eq!(got, want, "{code}");
+    };
+    is("A.prototype.m = () => 'new'; out.push(read())", "A,new");
+    is(
+        "B.prototype.m = () => 'B'; out.push(read()); delete B.prototype.m; out.push(read())",
+        "A,B,A",
+    );
+    is(
+        "o.m = () => 'own'; out.push(read(), read(new D()))",
+        "A,own,A",
+    );
+    is("delete A.prototype.m; out.push(read())", "A,undefined");
+    is(
+        "Object.setPrototypeOf(C.prototype, { m() { return 'other' } }); out.push(read())",
+        "A,other",
+    );
+    is(
+        "Object.defineProperty(A.prototype, 'm', { get() { return () => this === o } }); \
+         out.push(read())",
+        "A,true",
+    );
+    // Not there at first, then added at the very end of the chain.
+    is(
+        "const p = Object.create(Object.create({ __proto__: null })); out.push(read(p)); \
+         Object.setPrototypeOf(Object.getPrototypeOf(Object.getPrototypeOf(p)), A.prototype); \
+         out.push(read(p))",
+        "A,undefined,A",
+    );
+    // A proxy on the way answers for itself every time.
+    is(
+        "let n = 0; const p = Object.create(Object.create(new Proxy({}, \
+         { get() { return () => ++n } }))); out.push(read(p), read(p))",
+        "A,1,2",
+    );
+    // More shapes at one site than an inline cache holds.
+    is(
+        "for (let i = 0; i < 12; i++) { const x = new D(); x['p' + i] = 1; \
+         if (i % 2) x.m = () => i; out.push(read(x)) }",
+        "A,A,1,A,3,A,5,A,7,A,9,A,11",
+    );
+    // Objects of one shape, read at such a site, keep their own values.
+    is(
+        "const make = (i, v) => { const x = {}; x['q' + i] = 0; x.m = () => v; return x }; \
+         for (let i = 0; i < 12; i++) read(make(i, i)); \
+         out.push(read(make(3, 'x')), read(make(3, 'y')))",
+        "A,x,y",
+    );
+    // A proxy can have the shape of an object that was read at the same place.
+    is(
+        "out.push(read(Object.create(null)), read(new Proxy(Object.create(null), \
+         { get: () => () => 'proxy' })))",
+        "A,undefined,proxy",
+    );
+    // Setters further up get the object that is written to.
+    is(
+        "Object.defineProperty(A.prototype, 's', { set(v) { this.got = v } }); \
+         const p = new D(); for (const x of [o, p, o]) x.s = x === o ? 1 : 2; \
+         out.push(o.got, p.got, Object.hasOwn(o, 's')); \
+         Object.defineProperty(B.prototype, 's', { value: 3 }); \
+         const w = x => { try { x.s = 5 } catch {} return x.s }; out.push(w(o))",
+        "A,1,2,false,3",
+    );
+}
+
+#[test]
+fn regexp_literals_share_no_state() {
+    let (mut r, mut d) = realm("");
+    let got = ev(
+        &mut r,
+        &mut d,
+        "(() => { const f = () => /a/g; const x = f(), y = f(); x.test('aa'); \
+         return [x === y, x.lastIndex, y.lastIndex, /a/i.test('A'), /a/.test('A')].join() })()",
+    );
+    assert_eq!(got, "false,1,0,true,false");
+}

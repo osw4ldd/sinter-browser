@@ -29,6 +29,7 @@ use std::{
     cell::{Cell, RefCell},
     mem,
     ptr::NonNull,
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 pub use crate::trace::{Finalize, Trace, Tracer};
@@ -40,6 +41,10 @@ pub use pointers::{Ephemeron, Gc, GcErased, WeakGc, WeakMap};
 type GcErasedPointer = NonNull<GcBox<NonTraceable>>;
 type EphemeronPointer = NonNull<dyn ErasedEphemeronBox>;
 type ErasedWeakMapBoxPointer = NonNull<dyn ErasedWeakMapBox>;
+
+/// Number of threads that are dropping garbage. Reading it is much cheaper than a thread local,
+/// which matters because every dropped [`Gc`] asks.
+static SWEEPING: AtomicUsize = AtomicUsize::new(0);
 
 thread_local!(static GC_DROPPING: Cell<bool> = const { Cell::new(false) });
 thread_local!(static BOA_GC: RefCell<BoaGc> = RefCell::new( BoaGc {
@@ -103,6 +108,7 @@ struct DropGuard;
 
 impl DropGuard {
     fn new() -> Self {
+        SWEEPING.fetch_add(1, Ordering::Relaxed);
         GC_DROPPING.with(|dropping| dropping.set(true));
         Self
     }
@@ -111,6 +117,7 @@ impl DropGuard {
 impl Drop for DropGuard {
     fn drop(&mut self) {
         GC_DROPPING.with(|dropping| dropping.set(false));
+        SWEEPING.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -118,7 +125,8 @@ impl Drop for DropGuard {
 #[must_use]
 #[inline]
 pub fn finalizer_safe() -> bool {
-    GC_DROPPING.with(|dropping| !dropping.get())
+    // A thread always sees its own increment, so 0 means that this thread is not sweeping.
+    SWEEPING.load(Ordering::Relaxed) == 0 || GC_DROPPING.with(|dropping| !dropping.get())
 }
 
 /// The Allocator handles allocation of garbage collected values.
@@ -225,6 +233,7 @@ impl Collector {
     /// Run a collection on the full heap.
     fn collect(gc: &mut BoaGc) {
         gc.runtime.collections += 1;
+        COLLECTIONS.set(COLLECTIONS.get().wrapping_add(1));
 
         Self::trace_non_roots(gc);
 
@@ -529,6 +538,17 @@ impl Collector {
             let _unmarked_node = unsafe { Box::from_raw(node.as_ptr()) };
         }
     }
+}
+
+thread_local! {
+    static COLLECTIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Number of collections of this thread so far. No memory is freed while it stays the same.
+#[inline]
+#[must_use]
+pub fn collections() -> usize {
+    COLLECTIONS.get()
 }
 
 /// Forcefully runs a garbage collection of all inaccessible nodes.

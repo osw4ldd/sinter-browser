@@ -7,7 +7,7 @@ use crate::{
     builtins::function::set_function_name,
     object::{internal_methods::InternalMethodPropertyContext, shape::slot::SlotAttributes},
     property::{PropertyDescriptor, PropertyKey},
-    vm::opcode::Operation,
+    vm::{inline_cache::chain::{self, Holder}, opcode::Operation},
 };
 use boa_macros::js_str;
 
@@ -58,9 +58,28 @@ fn set_by_name(
         }
         return Ok(());
     }
+    let shape = object_borrowed.shape().to_addr_usize();
+    let site = std::ptr::from_ref(ic).addr();
     drop(object_borrowed);
 
     let name: PropertyKey = ic.name.clone().into();
+
+    // Setters further up the prototype chain. Plain values become properties of the object
+    // itself, which the ordinary path below does and caches.
+    let known = context.vm.chain_cache.get(shape, site).is_some();
+    if !known && let Some(holder) = chain::search(&object, &name, false) {
+        context.vm.chain_cache.set(shape, site, holder);
+    }
+    if let Some(Holder::Prototype(holder, slot)) = context.vm.chain_cache.get(shape, site)
+        && slot.attributes.has_set()
+        && chain::is_ordinary(&object)
+    {
+        let setter = holder.borrow().properties().storage[slot.index as usize + 1].clone();
+        if let Some(setter) = setter.as_object() {
+            setter.call(receiver, std::slice::from_ref(&value), context)?;
+            return Ok(());
+        }
+    }
 
     let context = &mut InternalMethodPropertyContext::new(context);
     let succeeded = object.__set__(name.clone(), value.clone(), receiver.clone(), context)?;
@@ -170,7 +189,7 @@ impl SetPropertyByValue {
                 let mut object_borrowed = object.borrow_mut();
 
                 // Cannot modify if not extensible.
-                if !object_borrowed.extensible {
+                if object_borrowed.properties.non_extensible {
                     break 'fast_path;
                 }
 

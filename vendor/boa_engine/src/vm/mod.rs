@@ -46,7 +46,7 @@ pub(crate) use code_block::GlobalFunctionBinding;
 mod call_frame;
 pub(crate) mod code_block;
 mod completion_record;
-mod inline_cache;
+pub(crate) mod inline_cache;
 mod runtime_limits;
 
 pub(crate) mod opcode;
@@ -93,6 +93,9 @@ pub struct Vm {
     /// [`JsObject::call`](crate::object::JsObject::call) and
     /// [`JsObject::construct`](crate::object::JsObject::construct).
     pub(crate) host_call_depth: usize,
+
+    /// Properties found further up prototype chains.
+    pub(crate) chain_cache: inline_cache::chain::ChainCache,
 
     pub(crate) shadow_stack: ShadowStack,
 
@@ -420,6 +423,7 @@ impl Vm {
             runtime_limits: RuntimeLimits::default(),
             native_active_function: None,
             host_call_depth: 0,
+            chain_cache: inline_cache::chain::ChainCache::default(),
             shadow_stack: ShadowStack::default(),
             #[cfg(feature = "trace")]
             trace: false,

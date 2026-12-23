@@ -26,7 +26,8 @@ use boa_gc::{Finalize, Trace};
 use boa_macros::{js_str, utf16};
 use boa_parser::lexer::regex::RegExpFlags;
 use regress::{Flags, Range, Regex};
-use std::str::FromStr;
+use rustc_hash::FxHashMap;
+use std::{cell::RefCell, rc::Rc, str::FromStr};
 
 use super::{BuiltInBuilder, BuiltInConstructor, IntrinsicObject};
 
@@ -35,13 +36,24 @@ pub(crate) use regexp_string_iterator::RegExpStringIterator;
 #[cfg(test)]
 mod tests;
 
+/// Most compiled patterns to keep; all are dropped when there would be more.
+const MAX_COMPILED: usize = 1024;
+
+/// Compiled patterns by source and flags. A literal creates a new object each time it is
+/// evaluated, and a compiled pattern never changes.
+type CompiledPatterns = FxHashMap<(JsString, JsString), (Rc<Regex>, RegExpFlags)>;
+
+thread_local! {
+    static COMPILED: RefCell<CompiledPatterns> = RefCell::default();
+}
+
 /// The internal representation of a `RegExp` object.
 #[derive(Debug, Clone, Trace, Finalize, JsData)]
 // Safety: `RegExp` does not contain any objects which needs to be traced, so this is safe.
 #[boa_gc(unsafe_empty_trace)]
 pub struct RegExp {
     /// Regex matcher.
-    matcher: Regex,
+    matcher: Rc<Regex>,
     flags: RegExpFlags,
     original_source: JsString,
     original_flags: JsString,
@@ -343,6 +355,18 @@ impl RegExp {
         // 5. If F contains any code unit other than "g", "i", "m", "s", "u", "v", or "y"
         //    or if it contains the same code unit more than once, throw a SyntaxError exception.
         // TODO: Should directly parse the JsString instead of converting to String
+        if let Some((matcher, flags)) = COMPILED.with_borrow(|all| {
+            all.get(&(p.clone(), f.clone()))
+                .map(|(matcher, flags)| (Rc::clone(matcher), *flags))
+        }) {
+            return Ok(RegExp {
+                matcher,
+                flags,
+                original_source: p,
+                original_flags: f,
+            });
+        }
+
         let flags = match RegExpFlags::from_str(&f.to_std_string_escaped()) {
             Err(msg) => return Err(JsNativeError::syntax().with_message(msg).into()),
             Ok(result) => result,
@@ -393,6 +417,13 @@ impl RegExp {
         //     [[CapturingGroupsCount]]: capturingGroupsCount }.
         // 20. Set obj.[[RegExpRecord]] to rer.
         // 21. Set obj.[[RegExpMatcher]] to CompilePattern of parseResult with argument rer.
+        let matcher = Rc::new(matcher);
+        COMPILED.with_borrow_mut(|all| {
+            if all.len() >= MAX_COMPILED {
+                all.clear();
+            }
+            all.insert((p.clone(), f.clone()), (Rc::clone(&matcher), flags));
+        });
         Ok(RegExp {
             matcher,
             flags,

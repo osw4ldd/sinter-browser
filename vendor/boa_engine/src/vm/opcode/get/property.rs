@@ -1,11 +1,42 @@
 use boa_string::StaticJsStrings;
 
 use crate::{
-    Context, JsResult, JsValue, js_string,
-    object::{internal_methods::InternalMethodPropertyContext, shape::slot::SlotAttributes},
+    Context, JsObject, JsResult, JsValue, js_string,
+    object::{
+        internal_methods::InternalMethodPropertyContext,
+        shape::slot::SlotAttributes,
+    },
     property::PropertyKey,
-    vm::opcode::{IndexOperand, Operation, RegisterOperand},
+    vm::{
+        inline_cache::chain::{self, Holder},
+        opcode::{IndexOperand, Operation, RegisterOperand},
+    },
 };
+
+/// The value at `holder` for `object`, and whether it is a getter to call.
+fn held_value(object: &JsObject, holder: &Holder) -> (JsValue, bool) {
+    let (object, slot) = match holder {
+        Holder::Own(slot) => (object, slot),
+        Holder::Prototype(prototype, slot) => (prototype, slot),
+        Holder::Missing => return Default::default(),
+    };
+    let value = object.borrow().properties().storage[slot.index as usize].clone();
+    let getter = slot.attributes.has_get() && value.is_object();
+    (value, getter)
+}
+
+fn finish(
+    dst: RegisterOperand,
+    (mut value, getter): (JsValue, bool),
+    receiver: &JsValue,
+    context: &mut Context,
+) -> JsResult<()> {
+    if getter && let Some(function) = value.as_object() {
+        value = function.call(receiver, &[], context)?;
+    }
+    context.vm.set_register(dst.into(), value);
+    Ok(())
+}
 
 fn get_by_name<const LENGTH: bool>(
     (dst, object, receiver, index): (RegisterOperand, &JsValue, &JsValue, IndexOperand),
@@ -60,9 +91,24 @@ fn get_by_name<const LENGTH: bool>(
         return Ok(());
     }
 
+    let shape = object_borrowed.shape().to_addr_usize();
+    let site = std::ptr::from_ref(ic).addr();
+    let nearby = ic.megamorphic.get();
     drop(object_borrowed);
 
+    if let Some(holder) = context.vm.chain_cache.get(shape, site)
+        && chain::is_ordinary(&object)
+    {
+        let value = held_value(&object, holder);
+        return finish(dst, value, receiver, context);
+    }
+
     let key: PropertyKey = ic.name.clone().into();
+    if let Some(holder) = chain::search(&object, &key, nearby) {
+        let value = held_value(&object, &holder);
+        context.vm.chain_cache.set(shape, site, holder);
+        return finish(dst, value, receiver, context);
+    }
 
     let context = &mut InternalMethodPropertyContext::new(context);
     let result = object.__get__(&key, receiver.clone(), context)?;

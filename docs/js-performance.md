@@ -279,5 +279,26 @@ identical pixel by pixel.
 | YouTube, search | 114.5 → 126.3 | 52.6 → 50.5 (both gave up) | 931 → 1,452 MB |
 
 YouTube's search results did not get faster: their scripts are busy for longer than the 45 s
-limit, now mostly in timers. That is the next thing to look at, then parsing (the remaining
-2.1 s of the bundle).
+limit, now mostly in timers.
+
+### YouTube's search results
+
+Their 40 s of script are spread over many small Polymer functions, so only the engine itself can
+make them faster. A native profile showed what `vendor/boa_engine` spent on looking up properties
+along the prototype chain, on compiling the same regular expressions and on allocating registers:
+
+- Its inline caches reach only the direct prototype. A second cache now remembers where the chain
+  holds a property, or that it does not, until any object used as a prototype changes.
+- Compiled regular expressions are shared by all literals with the same pattern and flags.
+- The register allocator no longer starts every search at the first register, and `vendor/boa_gc`
+  checks less when a pointer is dropped.
+
+| Page | Billion cycles |
+|---|---:|
+| Benchmark: inherited methods and getters, absent names, regular expressions | 6.6 → 3.0 |
+| YouTube's bundle alone | 6.1 → 5.8 |
+| YouTube, search (two runs each, 20 videos shown) | 118, 123 → 105, 111 |
+
+The search page now comes to rest within the 45 s limit, after 38 to 40 s. It is still far too
+slow for daily use. What remains is mostly plain interpretation, about 3 s of `importNode`, 2.7 s
+of garbage collection and 1.5 s of forced layout.
