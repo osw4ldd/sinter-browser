@@ -72,7 +72,7 @@ The engine is the `sinter-dom`, `sinter-style`, `sinter-layout`, `sinter-image` 
 |---|---|
 | Articles, news, documentation and other pages made mostly of text and images | Large web applications: webmail, office suites, banking |
 | Modern CSS: flexbox, grid with named areas, sticky, variables, `calc()`, layers, media queries, web fonts | Transforms, transitions, animations, shadows, filters |
-| PNG, JPEG, GIF (first frame), WebP, SVG and ICO images | Video, audio, Canvas, WebGL |
+| PNG, JPEG, GIF (first frame), WebP, SVG and ICO images; video and audio files | Streaming video (YouTube and similar sites), Canvas, WebGL |
 | Scripts and ES modules, single-page navigation, some React sites | Workers, IndexedDB, WebSocket, `Intl`; fast execution of heavy scripts (no JIT) |
 | Forms, selection, find on page, zoom, light and dark mode | Screen readers, extensions |
 
@@ -96,7 +96,7 @@ Details are in [What works today](#what-works-today) and
 | Platform | Windows 10/11 x64 only (the engine crates are platform-neutral; other shells may follow) |
 | Releases | None yet; build from source |
 | Daily use | Not recommended yet |
-| Tests | 219 unit tests; `cargo clippy` and `cargo deny` clean |
+| Tests | 288 unit tests; `cargo clippy` and `cargo deny` clean |
 
 Progress is tracked milestone by milestone in [docs/architecture.md](docs/architecture.md),
 with screenshots in [design/screenshots](design/screenshots).
@@ -148,6 +148,18 @@ with screenshots in [design/screenshots](design/screenshots).
   Yandex, Brave Search, Startpage, Ecosia, Mojeek and Wikipedia).
 - Light and dark mode, following Windows or set in settings, Mica window material.
 
+**Video and audio** (new, M6)
+- `<video>` and `<audio>` with their script API and events: `<source>` selection, posters,
+  seeking, looping, volume; `canPlayType()` reports what the system can really decode.
+- MP4, MP3, AAC, WAV, FLAC and WebM files, with the decoders Windows has installed (H.264, AAC
+  and MP3; AV1, VP9 and HEVC when present).
+- HTTP files are fetched in ranges by Sinter's own network layer, so seeking does not download
+  the whole file; Windows opens no connection.
+- Sound through the default output device, with the picture following the sound.
+- Controls in light and dark: play/pause, scrubber, elapsed and remaining time, volume and full
+  screen, also by keyboard (Space, arrows, M, Esc).
+- Autoplay with sound waits for a click on the page; videos in background tabs wait.
+
 ## What does not work yet
 
 Being honest about the gaps matters more than a long feature list:
@@ -159,7 +171,9 @@ Being honest about the gaps matters more than a long feature list:
 - **Speed of heavy scripts.** boa is an interpreter without a JIT, and it compiles every function
   of a script up front; script-heavy pages are slow. Measurements and plans are in
   [docs/js-performance.md](docs/js-performance.md).
-- **Video and audio** are not supported. Protected streaming (DRM) is not planned.
+- **Streaming video.** Video and audio files play, but YouTube and similar sites need Media
+  Source Extensions, which are missing. Files are decoded inside the browser process, not in a
+  sandbox yet. Protected streaming (DRM) is not planned.
 - **Logins on modern sites.** POST forms and saved cookies work, but many sign-in pages are
   built with JavaScript Sinter cannot run yet, or need captchas or file uploads.
 - **Some search engines.** Google and Yandex result pages need more JavaScript than Sinter
@@ -175,7 +189,7 @@ The full list of known gaps is kept in [docs/architecture.md](docs/architecture.
 
 Done (pre-alpha milestones): engine foundations (M1–M3), layout and images (M4), page
 fidelity, forms, selection and find, fixed/sticky/scrolling, web fonts, script APIs and the
-new start page (M5–M5g).
+new start page (M5–M5g), video and audio files with controls (M6a–M6d).
 
 Next, roughly in this order:
 
@@ -269,6 +283,7 @@ are visiting it, saved in `%APPDATA%\Sinter\icons`; opening the start page conta
 | `sinter-layout` | Block and inline formatting, floats, positioning, flexbox/grid via taffy |
 | `sinter-image` | PNG/JPEG/GIF/WebP/ICO decoding, SVG via resvg |
 | `sinter-render` | Display list, hit testing, text index, forms, web font unpacking |
+| `sinter-media` | Media decoding (Windows Media Foundation) and the playback clock |
 | `sinter-js` | JavaScript realm on boa_engine: ES modules, DOM, events, timers, `fetch`, XHR, geometry, storage |
 | `sinter-shell` | Windows shell: Win32, Direct2D/DirectWrite, Mica, tabs, built-in pages |
 

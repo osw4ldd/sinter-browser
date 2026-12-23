@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Media test page</title>
+<meta name="color-scheme" content="light dark">
+<style>body { font: 16px sans-serif; margin: 16px } video { border: 1px solid gray } pre { font-size: 13px }</style>
+<h1>Media test page</h1>
+<p>A muted clip that starts by itself, a clip that only shows its poster, a wide one and sound; the last three have controls.</p>
+<video id="clip" src="clip.mp4" muted autoplay></video>
+<video id="still" src="clip.mp4" poster="poster.svg" preload="none" controls width="320" height="180"></video>
+<p><video id="wide" src="clip.mp4" controls style="width: 640px"></video></p>
+<p><audio id="sound" src="tone.mp3" controls></audio></p>
+<pre id="log"></pre>
+<script>
+const log = document.getElementById("log");
+const say = (line) => { log.textContent += line + "\n"; };
+for (const el of document.querySelectorAll("video, audio")) {
+  for (const type of ["loadedmetadata", "playing", "seeked", "ended", "error"]) {
+    el.addEventListener(type, () => {
+      let line = el.id + ": " + type + " duration=" + el.duration.toFixed(2);
+      if (el.videoWidth) line += " size=" + el.videoWidth + "x" + el.videoHeight;
+      if (el.error) line += " error=" + el.error.code + " " + el.error.message;
+      say(line);
+    });
+  }
+}
+document.getElementById("wide").addEventListener("loadedmetadata", (e) => { e.target.currentTime = 0.8; e.target.volume = 0.5; });
+const v = document.getElementById("clip");
+for (const t of ['video/mp4; codecs="avc1.42E01E, mp4a.40.2"', "audio/mpeg", "video/webm", "video/x-unknown"])
+  say("canPlayType " + t + ": " + (v.canPlayType(t) || "no"));
+</script>

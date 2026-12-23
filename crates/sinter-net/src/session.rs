@@ -178,6 +178,15 @@ pub enum Destination {
     Other,
 }
 
+/// A byte range counts the bytes on the wire, so it must be asked for uncompressed.
+fn accept_encoding(headers: &[(String, String)]) -> &'static str {
+    if headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("range")) {
+        "identity"
+    } else {
+        "gzip, deflate, br"
+    }
+}
+
 impl Destination {
     fn accept(self) -> &'static str {
         match self {
@@ -761,7 +770,7 @@ impl Session {
                 cache::header(out.headers, "accept").unwrap_or(out.dest.accept()),
             )
             .header("accept-language", &self.config.accept_language)
-            .header("accept-encoding", "gzip, deflate, br");
+            .header("accept-encoding", accept_encoding(out.headers));
         if out.cookies
             && let Some(c) = lock(&self.cookies).header_for(url, SystemTime::now())
         {
@@ -922,6 +931,13 @@ struct Outgoing<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ranges_are_requested_uncompressed() {
+        assert_eq!(accept_encoding(&[]), "gzip, deflate, br");
+        let range = [("Range".to_owned(), "bytes=0-9".to_owned())];
+        assert_eq!(accept_encoding(&range), "identity");
+    }
 
     fn lookup(ech: bool) -> Lookup {
         Lookup {

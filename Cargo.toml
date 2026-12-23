@@ -19,6 +19,7 @@ sinter-layout = { path = "crates/sinter-layout" }
 sinter-render = { path = "crates/sinter-render" }
 sinter-js = { path = "crates/sinter-js" }
 sinter-image = { path = "crates/sinter-image" }
+sinter-media = { path = "crates/sinter-media" }
 
 html5ever = "0.40"
 markup5ever_rcdom = "0.40.1"
@@ -54,6 +55,10 @@ incremental = false
 # Optimized dependencies: the JavaScript engine and the image, font and TLS code
 # are too slow for real pages without it. Workspace crates stay unoptimized.
 [profile.dev.package."*"]
+opt-level = 2
+
+# Copies whole pictures per frame; unoptimized it cannot keep up with playback.
+[profile.dev.package.sinter-media]
 opt-level = 2
 
 [profile.release]

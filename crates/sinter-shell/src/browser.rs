@@ -7,7 +7,9 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use sinter_dom::Document;
-use sinter_js::{FetchRequest, FetchResponse, HistoryOp, Realm, RealmOptions};
+use sinter_js::{
+    FetchRequest, FetchResponse, HistoryOp, MediaCommand, MediaEvent, Realm, RealmOptions,
+};
 use sinter_net::{Diagnostics, Url};
 use sinter_render::{Boxes, NodeId, Page, TextMeasurer};
 
@@ -122,6 +124,8 @@ pub struct JsEffects {
     pub fetches: Vec<FetchRequest>,
     /// Document scroll offset a script asked for.
     pub scroll: Option<f32>,
+    /// Work for the page's media players.
+    pub media: Vec<MediaCommand>,
 }
 
 impl Tab {
@@ -169,6 +173,7 @@ impl Tab {
             user_agent: user_agent.to_owned(),
             viewport,
         });
+        realm.set_media_support(crate::media::support);
         if let Some((boxes, height)) = layout {
             realm.set_layout(boxes, (0.0, self.scroll_y), (viewport.0, height));
         }
@@ -205,6 +210,7 @@ impl Tab {
             history: realm.take_history(),
             fetches: realm.take_fetches(),
             scroll: realm.take_scroll().map(|(_, y)| y),
+            media: realm.take_media(),
         }
     }
 
@@ -248,6 +254,16 @@ impl Tab {
 
     pub fn finish_fetch(&mut self, id: u32, result: Result<FetchResponse, String>) {
         self.enter(|realm, doc| realm.finish_fetch(doc, id, result));
+    }
+
+    /// The user did something with the controls of `node`.
+    pub fn media_action(&mut self, node: NodeId, action: sinter_js::MediaAction) {
+        self.enter(|realm, doc| realm.media_action(doc, node, action));
+    }
+
+    /// Reports what the player of `node` did to scripts.
+    pub fn media_event(&mut self, node: NodeId, load: u32, ev: MediaEvent) {
+        self.enter(|realm, doc| realm.media_event(doc, node, load, ev));
     }
 
     pub fn can_go_back(&self) -> bool {

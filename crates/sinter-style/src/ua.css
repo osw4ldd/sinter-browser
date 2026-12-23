@@ -10,7 +10,7 @@
 
 /* 15.3.1 Hidden elements */
 area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp,
-script, style, template, title, noscript, [hidden] { display: none }
+script, style, template, title, noscript, [hidden], audio:not([controls]), source, track { display: none }
 
 /* 15.3.3 Flow content */
 html, body { display: block }

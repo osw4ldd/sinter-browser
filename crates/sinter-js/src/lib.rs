@@ -22,6 +22,7 @@ mod history;
 mod host;
 mod interfaces;
 mod media;
+mod media_element;
 pub mod modules;
 mod observers;
 mod perf;
@@ -47,6 +48,9 @@ use sinter_dom::{Document, NodeId};
 
 use crate::events::Target;
 use crate::host::{Host, HostRef, Protos, host, report};
+pub use crate::media_element::{
+    CanPlay, MediaAction, MediaCommand, MediaEvent, MediaOp, MediaState, MediaSupport,
+};
 
 /// Settings for a new realm.
 #[derive(Debug, Clone)]
@@ -254,6 +258,7 @@ impl Realm {
             page_size: options.viewport,
             scroll_request: None,
             media_watches: Vec::new(),
+            media: media_element::State::default(),
             mutation_observers: Vec::new(),
             blob_urls: HashMap::new(),
             mutation_delivery_queued: false,
@@ -288,6 +293,9 @@ impl Realm {
             host::report(&ctx, &e);
         }
         if let Err(e) = interfaces::install(&mut ctx) {
+            host::report(&ctx, &e);
+        }
+        if let Err(e) = media_element::install(&mut ctx) {
             host::report(&ctx, &e);
         }
         if let Err(e) = traversal::install(&mut ctx) {
@@ -470,6 +478,7 @@ impl Realm {
     pub fn document_loaded(&mut self, doc: &mut Document) {
         self.enter_as(doc, Some(("load", "DOMContentLoaded+load")), |ctx| {
             host(ctx).borrow_mut().ready_state = "interactive";
+            media_element::start_all(ctx);
             let ev = events::make_event(ctx, "DOMContentLoaded", true, false, true);
             let _ = events::dispatch(ctx, Target::Node(NodeId::ROOT), &ev);
             perf::record_loaded(ctx, 0);
@@ -483,6 +492,7 @@ impl Realm {
 
     /// A user click on `target`. Returns `false` if a listener called `preventDefault()`.
     pub fn click(&mut self, doc: &mut Document, target: NodeId) -> bool {
+        self.host.borrow_mut().media.activated = true;
         self.enter_as(doc, Some(("event", "click")), |ctx| {
             dispatch_click(ctx, target)
         })

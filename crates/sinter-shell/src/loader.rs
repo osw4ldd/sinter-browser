@@ -408,6 +408,43 @@ fn fetch_bytes(url: &str, dest: Destination) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// Opens a media resource for the page at `page_url` (blocking until its first
+/// bytes are there). Only local pages may open local files.
+pub fn open_media(
+    url: &str,
+    page_url: &str,
+) -> Result<std::sync::Arc<dyn sinter_media::ByteSource>, String> {
+    let parsed = Url::parse(url).map_err(|e| e.to_string())?;
+    match parsed.scheme() {
+        "file" if page_url.starts_with("file:") => {
+            let path = parsed
+                .to_file_path()
+                .map_err(|()| "invalid file URL".to_owned())?;
+            crate::media_source::open_file(&path).map_err(|e| e.kind().to_string())
+        }
+        "http" | "https" => {
+            let url = upgraded(parsed).to_string();
+            crate::media_source::open_ranges(Box::new(move |from, to| {
+                let mut req = sinter_net::Request::get(&url, Destination::Other);
+                req.headers
+                    .push(("range".to_owned(), format!("bytes={from}-{to}")));
+                let resp = runtime()
+                    .block_on(session().send(req))
+                    .map_err(|e| e.to_string())?;
+                Ok(crate::media_source::Reply {
+                    status: resp.status,
+                    content_range: resp.header("content-range").map(str::to_owned),
+                    body: resp.body,
+                })
+            }))
+        }
+        "data" => decode_data_url(url)
+            .map(|b| std::sync::Arc::new(b) as std::sync::Arc<dyn sinter_media::ByteSource>)
+            .ok_or_else(|| "invalid data: URL".to_owned()),
+        other => Err(format!("media from {other}: URLs is not allowed here")),
+    }
+}
+
 /// Request headers scripts may not set (Fetch "forbidden request-header").
 fn forbidden_header(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
