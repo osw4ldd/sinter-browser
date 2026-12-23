@@ -10,10 +10,13 @@
 //! [`Container::sniff`]. Playlist formats that make Media Foundation fetch other
 //! resources by itself are therefore refused.
 
+mod color;
 #[cfg(windows)]
 mod mf;
 pub mod mime;
 pub mod player;
+#[cfg(windows)]
+mod wasapi;
 
 use std::sync::Arc;
 
@@ -133,6 +136,15 @@ pub fn open(source: Arc<dyn ByteSource>) -> Result<Box<dyn Decoder>, MediaError>
         let _ = container;
         Err(MediaError::Decoder("this platform has no backend".into()))
     }
+}
+
+/// The default speakers for sound of this format. When there are none, or while they
+/// are missing, sound is consumed silently so that playback still advances.
+pub fn speakers(format: AudioInfo) -> Box<dyn player::AudioSink> {
+    #[cfg(windows)]
+    return Box::new(wasapi::Speakers::new(format));
+    #[cfg(not(windows))]
+    Box::new(player::NullSink::new(format))
 }
 
 /// Whether media of a MIME type, with optional `codecs` parameter, can be played

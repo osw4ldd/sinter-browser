@@ -18,6 +18,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Variant::{VARENUM, VT_LPWSTR, VT_VECTOR};
 use windows::core::{GUID, HRESULT, HSTRING, Interface, Ref, implement};
 
+use crate::color::{Matrix, Nv12};
 use crate::{
     AudioChunk, AudioInfo, ByteSource, Codec, Container, Decoder, MediaError, MediaInfo,
     VideoFrame, VideoInfo,
@@ -41,7 +42,7 @@ fn failed(e: windows::core::Error) -> MediaError {
 }
 
 /// Starts COM on this thread and Media Foundation once per process.
-fn start() -> Result<(), MediaError> {
+pub fn start() -> Result<(), MediaError> {
     static STARTED: OnceLock<Result<(), MediaError>> = OnceLock::new();
     // SAFETY: plain initialization calls. COM may already be initialized on this
     // thread with either model; Media Foundation works with both.
@@ -276,6 +277,8 @@ impl IStream_Impl for SourceStream_Impl {
 /// Where the picture is in a decoded surface, and how it is shown.
 #[derive(Debug, Clone, Copy)]
 struct Geometry {
+    /// NV12 colors; RGB32 when `None`.
+    yuv: Option<(Matrix, bool)>,
     /// Rows of the surface (coded height).
     rows: u32,
     /// Bytes from one row to the next, negative for bottom-up surfaces.
@@ -326,13 +329,16 @@ pub fn open(
         let mut options = None;
         MFCreateAttributes(&mut options, 2).map_err(failed)?;
         let options = options.ok_or(MediaError::Format)?;
-        // Converts decoded pictures to RGB.
+        // Converts pictures of decoders without NV12 output, such as 10-bit ones.
         options
             .SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)
             .map_err(failed)?;
         let reader = MFCreateSourceReaderFromByteStream(&bytes, &options).map_err(explain)?;
         reader.SetStreamSelection(ALL, false).map_err(failed)?;
-        let video = select(&reader, VIDEO, MFMediaType_Video, MFVideoFormat_RGB32);
+        let video = match select(&reader, VIDEO, MFMediaType_Video, MFVideoFormat_NV12) {
+            Some(Err(_)) => select(&reader, VIDEO, MFMediaType_Video, MFVideoFormat_RGB32),
+            other => other,
+        };
         let audio = select(&reader, AUDIO, MFMediaType_Audio, MFAudioFormat_Float);
         let duration = reader
             .GetPresentationAttribute(WHOLE, &MF_PD_DURATION)
@@ -427,7 +433,7 @@ fn geometry(reader: &IMFSourceReader) -> Result<Geometry, MediaError> {
     let mut area = MFVideoArea::default();
     // SAFETY: attribute reads on a live media type. `MFVideoArea` is plain old data,
     // so any bytes `GetBlob` writes into it (at most its size) are a valid value.
-    let (size, aspect, has_area, stride) = unsafe {
+    let (size, aspect, has_area, stride, nv12, matrix, range) = unsafe {
         let t = reader.GetCurrentMediaType(VIDEO).map_err(failed)?;
         let bytes =
             std::slice::from_raw_parts_mut((&raw mut area).cast::<u8>(), size_of::<MFVideoArea>());
@@ -441,6 +447,9 @@ fn geometry(reader: &IMFSourceReader) -> Result<Geometry, MediaError> {
             t.GetUINT64(&MF_MT_PIXEL_ASPECT_RATIO).map_or((1, 1), pair),
             has_area,
             t.GetUINT32(&MF_MT_DEFAULT_STRIDE).ok().map(|s| s as i32),
+            t.GetGUID(&MF_MT_SUBTYPE).map_err(failed)? == MFVideoFormat_NV12,
+            t.GetUINT32(&MF_MT_YUV_MATRIX).unwrap_or(0) as i32,
+            t.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).unwrap_or(0) as i32,
         )
     };
     let (columns, rows) = size;
@@ -470,8 +479,25 @@ fn geometry(reader: &IMFSourceReader) -> Result<Geometry, MediaError> {
         _ => u64::from(width),
     };
     Ok(Geometry {
+        yuv: nv12.then(|| {
+            let is = |m: MFVideoTransferMatrix| matrix == m.0;
+            let matrix = if is(MFVideoTransferMatrix_BT601) {
+                Matrix::Bt601
+            } else if is(MFVideoTransferMatrix_BT709) {
+                Matrix::Bt709
+            } else if is(MFVideoTransferMatrix_BT2020_10) || is(MFVideoTransferMatrix_BT2020_12) {
+                Matrix::Bt2020
+            } else {
+                Matrix::guess(height)
+            };
+            (matrix, MFNominalRange(range) == MFNominalRange_0_255)
+        }),
         rows,
-        stride: stride.unwrap_or(columns as i32 * 4),
+        stride: stride.unwrap_or(if nv12 {
+            columns as i32
+        } else {
+            columns as i32 * 4
+        }),
         x,
         y,
         width,
@@ -485,28 +511,43 @@ fn geometry(reader: &IMFSourceReader) -> Result<Geometry, MediaError> {
     })
 }
 
-/// Copies the visible part of a surface of `rows` rows into an opaque BGRA image.
-///
-/// # Safety
-/// `top` must point to the first (top) row of a readable surface with `g.rows` rows
-/// `pitch` bytes apart, each at least `(g.x + g.width) * 4` bytes long.
-unsafe fn copy_picture(top: *const u8, pitch: isize, g: &Geometry) -> Vec<u8> {
+/// The visible part of an RGB32 surface whose top row starts at `top`, as opaque BGRA.
+fn rgb_picture(bytes: &[u8], top: usize, pitch: isize, g: &Geometry) -> Option<Vec<u8>> {
     let row_len = g.width as usize * 4;
     let mut pixels = Vec::with_capacity(row_len * g.height as usize);
     for y in 0..g.height {
-        // SAFETY: `y + g.y < g.rows` and the row covers the columns read, so the
-        // slice lies within the surface the caller vouches for.
-        let row = unsafe {
-            let start = top.offset(pitch * (y + g.y) as isize).add(g.x as usize * 4);
-            std::slice::from_raw_parts(start, row_len)
-        };
-        pixels.extend_from_slice(row);
+        let start =
+            top.checked_add_signed(pitch.checked_mul((y + g.y) as isize)?)? + g.x as usize * 4;
+        pixels.extend_from_slice(bytes.get(start..start + row_len)?);
     }
     // The fourth byte is undefined in RGB32.
     for p in pixels.as_chunks_mut::<4>().0 {
         p[3] = 255;
     }
-    pixels
+    Some(pixels)
+}
+
+/// Converts a surface to opaque BGRA; `None` when it is smaller than announced.
+fn convert(bytes: &[u8], top: usize, pitch: isize, g: &Geometry) -> Option<Vec<u8>> {
+    let Some((matrix, full_range)) = g.yuv else {
+        return rgb_picture(bytes, top, pitch, g);
+    };
+    let stride = usize::try_from(pitch).ok()?;
+    let (luma, chroma) = bytes
+        .get(top..)?
+        .split_at_checked(stride.checked_mul(g.rows as usize)?)?;
+    Nv12 {
+        luma,
+        chroma,
+        stride,
+        x: g.x as usize,
+        y: g.y as usize,
+        width: g.width as usize,
+        height: g.height as usize,
+        matrix,
+        full_range,
+    }
+    .to_bgra()
 }
 
 impl Reader {
@@ -550,16 +591,27 @@ impl Reader {
 
     fn picture(&self, (time, sample): Sample) -> Result<VideoFrame, MediaError> {
         let g = self.geometry.ok_or(MediaError::Format)?;
-        // SAFETY: the buffer stays locked while `copy_picture` reads it. The checks
-        // against the pitch or the buffer length establish the surface size it needs.
+        // SAFETY: a successful lock reports the start and length of the readable
+        // memory of the buffer, which stays locked while the slice is in use.
         let pixels = unsafe {
             let buffer = sample.ConvertToContiguousBuffer().map_err(failed)?;
-            let needed = (g.x + g.width) as usize * 4;
-            if let Ok(surface) = buffer.cast::<IMF2DBuffer>() {
+            if let Ok(surface) = buffer.cast::<IMF2DBuffer2>() {
                 let (mut top, mut pitch) = (std::ptr::null_mut(), 0);
-                surface.Lock2D(&mut top, &mut pitch).map_err(failed)?;
-                let ok = !top.is_null() && pitch.unsigned_abs() as usize >= needed;
-                let pixels = ok.then(|| copy_picture(top, pitch as isize, &g));
+                let (mut start, mut len) = (std::ptr::null_mut(), 0);
+                surface
+                    .Lock2DSize(
+                        MF2DBuffer_LockFlags_Read,
+                        &mut top,
+                        &mut pitch,
+                        &mut start,
+                        &mut len,
+                    )
+                    .map_err(failed)?;
+                let offset = (top as usize).checked_sub(start as usize);
+                let pixels = offset.filter(|_| !start.is_null()).and_then(|top| {
+                    let bytes = std::slice::from_raw_parts(start, len as usize);
+                    convert(bytes, top, pitch as isize, &g)
+                });
                 let _ = surface.Unlock2D();
                 pixels
             } else {
@@ -567,17 +619,17 @@ impl Reader {
                 buffer
                     .Lock(&mut start, None, Some(&mut len))
                     .map_err(failed)?;
-                let pitch = g.stride.unsigned_abs() as usize;
-                let ok =
-                    !start.is_null() && pitch >= needed && len as usize >= pitch * g.rows as usize;
-                let pixels = ok.then(|| {
-                    let top = if g.stride < 0 {
-                        start.add(pitch * (g.rows as usize - 1))
-                    } else {
-                        start
-                    };
-                    copy_picture(top, g.stride as isize, &g)
-                });
+                let pixels = (!start.is_null())
+                    .then(|| std::slice::from_raw_parts(start, len as usize))
+                    .and_then(|bytes| {
+                        // Bottom-up surfaces end with their top row.
+                        let top = if g.stride < 0 {
+                            g.stride.unsigned_abs() as usize * (g.rows as usize - 1)
+                        } else {
+                            0
+                        };
+                        convert(bytes, top, g.stride as isize, &g)
+                    });
                 let _ = buffer.Unlock();
                 pixels
             }

@@ -46,12 +46,24 @@ struct Entry {
     video: Option<VideoInfo>,
     image: Option<ImageRef>,
     started: bool,
+    /// The page wants it to play.
+    playing: bool,
 }
 
-/// Players by page and element.
+impl Entry {
+    /// Videos of pages that are not shown wait; sound alone goes on.
+    fn held(&self, shown: bool) -> bool {
+        self.video.is_some() && !shown
+    }
+}
+
+/// Players by page and element. Silent by default, for headless runs and tests.
 #[derive(Default)]
 pub struct Players {
     entries: HashMap<(u64, NodeId), Entry>,
+    /// The page of the active tab.
+    shown_page: u64,
+    audible: bool,
 }
 
 /// `canPlayType()` for this system.
@@ -63,11 +75,41 @@ pub fn support(ty: &str) -> CanPlay {
     }
 }
 
-fn sink() -> OpenSink {
-    Box::new(|format| Box::new(NullSink::new(format)))
+fn sink(audible: bool) -> OpenSink {
+    if audible {
+        Box::new(sinter_media::speakers)
+    } else {
+        Box::new(|format| Box::new(NullSink::new(format)))
+    }
 }
 
 impl Players {
+    /// Players whose sound can be heard.
+    pub fn audible() -> Self {
+        Players {
+            audible: true,
+            ..Players::default()
+        }
+    }
+
+    /// Makes `page_id` the one the user sees: its videos go on, those of the page
+    /// before wait. Scripts are not told, as in other browsers.
+    pub fn show_page(&mut self, page_id: u64) {
+        let before = std::mem::replace(&mut self.shown_page, page_id);
+        if before == page_id {
+            return;
+        }
+        for ((page, _), e) in &self.entries {
+            if e.playing && e.video.is_some() {
+                if *page == page_id {
+                    e.player.send(Command::Play);
+                } else if *page == before {
+                    e.player.send(Command::Pause);
+                }
+            }
+        }
+    }
+
     /// Carries out `cmd` for the page at `page_url`. `notify` runs on player threads.
     pub fn command(
         &mut self,
@@ -87,7 +129,13 @@ impl Players {
             op => {
                 if let Some(e) = self.entries.get_mut(&key).filter(|e| e.load == load) {
                     e.started |= matches!(op, MediaOp::Play | MediaOp::Seek(_));
+                    match op {
+                        MediaOp::Play => e.playing = true,
+                        MediaOp::Pause => e.playing = false,
+                        _ => {}
+                    }
                     e.player.send(match op {
+                        MediaOp::Play if e.held(page_id == self.shown_page) => return,
                         MediaOp::Play => Command::Play,
                         MediaOp::Pause => Command::Pause,
                         MediaOp::Seek(t) => Command::Seek(t),
@@ -105,7 +153,7 @@ impl Players {
             }
             None => crate::loader::open_media(&url, &page_url),
         });
-        let player = Player::new(source, sink(), move |event| {
+        let player = Player::new(source, sink(self.audible), move |event| {
             notify(MediaMsg {
                 page_id,
                 node,
@@ -121,6 +169,7 @@ impl Players {
                 video: None,
                 image: None,
                 started: false,
+                playing: false,
             },
         );
     }
@@ -135,6 +184,10 @@ impl Players {
         r.script = Some(match msg.event {
             PlayerEvent::Opened(info) => {
                 e.video = info.video;
+                // It may have been told to play before it was known to be a video.
+                if e.playing && e.held(msg.page_id == self.shown_page) {
+                    e.player.send(Command::Pause);
+                }
                 r.size = info.video.map(|v| (v.width, v.height));
                 MediaEvent::Metadata {
                     duration: info.duration.unwrap_or(f64::INFINITY),
@@ -157,7 +210,10 @@ impl Players {
             PlayerEvent::Ready => MediaEvent::Ready,
             PlayerEvent::Time(t) => MediaEvent::Time(t),
             PlayerEvent::Seeked(t) => MediaEvent::Seeked(t),
-            PlayerEvent::Ended => MediaEvent::Ended,
+            PlayerEvent::Ended => {
+                e.playing = false;
+                MediaEvent::Ended
+            }
             PlayerEvent::Failed(m) => MediaEvent::Failed(m),
             PlayerEvent::Broken(m) => MediaEvent::Broken(m),
         });
@@ -177,5 +233,122 @@ impl Players {
     /// Drops the players of pages that are no longer shown.
     pub fn retain_pages(&mut self, open: impl Fn(u64) -> bool) {
         self.entries.retain(|(page, _), _| open(*page));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::{Receiver, channel};
+    use std::time::Duration;
+
+    struct Page {
+        players: Players,
+        node: NodeId,
+        events: Receiver<MediaMsg>,
+        tx: std::sync::mpsc::Sender<MediaMsg>,
+    }
+
+    impl Page {
+        /// Page 1, shown, with the test clip (2 s, sound and pictures) or its sound.
+        fn new(file: &str) -> Self {
+            let (tx, events) = channel();
+            let mut p = Page {
+                players: Players::default(),
+                node: sinter_dom::Document::parse_html("").create_element("video"),
+                events,
+                tx,
+            };
+            p.players.show_page(1);
+            let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../sinter-media/testdata/");
+            let data = std::fs::read(format!("{path}{file}")).unwrap();
+            p.op(MediaOp::Load {
+                url: String::new(),
+                data: Some(Arc::new(data)),
+            });
+            p
+        }
+
+        fn op(&mut self, op: MediaOp) {
+            let tx = self.tx.clone();
+            let cmd = MediaCommand {
+                node: self.node,
+                load: 1,
+                op,
+            };
+            self.players.command(1, "", cmd, move |m| drop(tx.send(m)));
+        }
+
+        /// Handles events until one matches; `None` when nothing comes for `ms`.
+        fn wait(&mut self, ms: u64, want: impl Fn(&MediaEvent) -> bool) -> Option<MediaEvent> {
+            loop {
+                let msg = self.events.recv_timeout(Duration::from_millis(ms)).ok()?;
+                let ev = self.players.event(msg).and_then(|r| r.script);
+                if let Some(ev) = ev.filter(&want) {
+                    return Some(ev);
+                }
+            }
+        }
+
+        fn time(&mut self) -> Option<f64> {
+            match self.wait(600, |e| matches!(e, MediaEvent::Time(_)))? {
+                MediaEvent::Time(t) => Some(t),
+                _ => None,
+            }
+        }
+    }
+
+    #[test]
+    fn videos_of_hidden_pages_wait() {
+        let mut p = Page::new("clip.mp4");
+        assert!(p.wait(5000, |e| *e == MediaEvent::Ready).is_some());
+        p.op(MediaOp::Play);
+        let before = p.time().unwrap();
+        assert!(p.players.shown(1, p.node).unwrap().started);
+
+        p.players.show_page(2);
+        while p.wait(100, |_| true).is_some() {}
+        assert_eq!(p.time(), None, "held");
+        p.players.show_page(1);
+        let after = p.time().unwrap();
+        assert!(
+            after - before < 0.6,
+            "went on where it was: {before}, {after}"
+        );
+
+        // A pause asked for while hidden holds after coming back.
+        p.players.show_page(2);
+        p.op(MediaOp::Pause);
+        p.players.show_page(1);
+        while p.wait(100, |_| true).is_some() {}
+        assert_eq!(p.time(), None, "paused");
+    }
+
+    #[test]
+    fn videos_started_by_hidden_pages_wait() {
+        let mut p = Page::new("clip.mp4");
+        p.players.show_page(2);
+        p.op(MediaOp::Play);
+        assert!(p.wait(5000, |e| *e == MediaEvent::Ready).is_some());
+        while p.wait(100, |_| true).is_some() {}
+        assert_eq!(p.time(), None);
+        p.players.show_page(1);
+        assert!(p.time().unwrap() < 0.6);
+    }
+
+    #[test]
+    fn sound_of_hidden_pages_goes_on() {
+        let mut p = Page::new("tone.mp3");
+        p.op(MediaOp::Play);
+        p.players.show_page(2);
+        assert!(p.wait(5000, |e| *e == MediaEvent::Ended).is_some());
+    }
+
+    #[test]
+    fn dropped_players_are_silent_and_forgotten() {
+        let mut p = Page::new("clip.mp4");
+        p.wait(5000, |e| *e == MediaEvent::Ready).unwrap();
+        p.players.retain_pages(|id| id != 1);
+        assert!(p.players.shown(1, p.node).is_none());
     }
 }

@@ -96,7 +96,7 @@ Details are in [What works today](#what-works-today) and
 | Platform | Windows 10/11 x64 only (the engine crates are platform-neutral; other shells may follow) |
 | Releases | None yet; build from source |
 | Daily use | Not recommended yet |
-| Tests | 236 unit tests; `cargo clippy` and `cargo deny` clean |
+| Tests | 247 unit tests; `cargo clippy` and `cargo deny` clean |
 
 Progress is tracked milestone by milestone in [docs/architecture.md](docs/architecture.md),
 with screenshots in [design/screenshots](design/screenshots).
@@ -159,7 +159,7 @@ Being honest about the gaps matters more than a long feature list:
 - **Speed of heavy scripts.** boa is an interpreter without a JIT, and it compiles every function
   of a script up front; script-heavy pages are slow. Measurements and plans are in
   [docs/js-performance.md](docs/js-performance.md).
-- **Video and audio** play silently and without controls so far, with the decoders Windows has installed (H.264, AAC, MP3; AV1, VP9 and HEVC when present). Streaming sites need Media Source Extensions, which are missing. Protected streaming (DRM) is not planned.
+- **Video and audio** play without controls so far, with the decoders Windows has installed (H.264, AAC, MP3; AV1, VP9 and HEVC when present). Streaming sites need Media Source Extensions, which are missing. Protected streaming (DRM) is not planned.
 - **Logins on modern sites.** POST forms and saved cookies work, but many sign-in pages are
   built with JavaScript Sinter cannot run yet, or need captchas or file uploads.
 - **Some search engines.** Google and Yandex result pages need more JavaScript than Sinter

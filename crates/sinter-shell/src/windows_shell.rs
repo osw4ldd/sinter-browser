@@ -791,7 +791,7 @@ impl App {
             .finish(msg.id, msg.location, msg.page, msg.diag)
         {
             let url = self.browser.tabs[i].url().to_string();
-            self.drop_closed_players();
+            self.sync_players();
             if let Some(page) = self.browser.tabs[i].page.as_mut() {
                 page.set_base_url(&url);
             }
@@ -835,6 +835,9 @@ impl App {
             self.invalidate();
         }
         let page_id = self.browser.tabs[tab].page_id;
+        if !fx.media.is_empty() {
+            self.sync_players();
+        }
         for cmd in fx.media {
             if matches!(cmd.op, sinter_js::MediaOp::Unload)
                 && let Some(page) = self.browser.tabs[tab].page.as_mut()
@@ -974,10 +977,14 @@ impl App {
         }
     }
 
-    fn drop_closed_players(&mut self) {
+    /// Matches the players to the open pages and the active tab.
+    fn sync_players(&mut self) {
         let tabs = &self.browser.tabs;
         self.players
             .retain_pages(|id| tabs.iter().any(|t| t.page_id == id));
+        if let Some(tab) = tabs.get(self.browser.active) {
+            self.players.show_page(tab.page_id);
+        }
     }
 
     fn on_media(&mut self, msg: media::MediaMsg) {
@@ -1322,6 +1329,7 @@ impl App {
     }
 
     fn switched_tab(&mut self) {
+        self.sync_players();
         self.form_focus = None;
         self.page_hover = None;
         self.page_pressed = None;
@@ -1350,7 +1358,6 @@ impl App {
             // SAFETY: `hwnd` is live.
             let _ = unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
         } else {
-            self.drop_closed_players();
             self.switched_tab();
         }
     }
@@ -3949,7 +3956,7 @@ pub fn run(
             target: None,
             cache: None,
             bitmaps: RefCell::new(HashMap::new()),
-            players: media::Players::default(),
+            players: media::Players::audible(),
             viewport_h: 0.0,
             form_focus: None,
             page_hover: None,

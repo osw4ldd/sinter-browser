@@ -363,7 +363,8 @@ fn end_and_loop() {
 
     p.ev("v.loop = true");
     p.send(load, &[MediaEvent::Ended]);
-    assert_eq!(p.ops(), [MediaOp::Seek(0.0)]);
+    // The player stops at the end by itself.
+    assert_eq!(p.ops(), [MediaOp::Seek(0.0), MediaOp::Play]);
     assert_eq!(p.log(), "seeking");
     assert_eq!(p.ev("[v.ended, v.paused].join()"), "false,false");
 }

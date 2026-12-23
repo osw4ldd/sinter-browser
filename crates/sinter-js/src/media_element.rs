@@ -59,6 +59,7 @@ pub enum MediaOp {
         url: String,
         data: Option<Arc<Vec<u8>>>,
     },
+    /// Also starts again after [`MediaEvent::Ended`], which stops the player.
     Play,
     Pause,
     /// Continue from this time in seconds, keeping the playing state.
@@ -689,7 +690,11 @@ fn on_event(ctx: &mut Context, id: NodeId, ev: MediaEvent) {
         }
         MediaEvent::Ended => {
             if with_doc(ctx, |d| d.attr(id, "loop").is_some()) {
-                return seek(ctx, id, 0.0);
+                seek(ctx, id, 0.0);
+                if !media(ctx, id, |m| m.paused) {
+                    command(ctx, id, MediaOp::Play);
+                }
+                return;
             }
             let (was_playing, promises) = media(ctx, id, |m| {
                 if m.duration.is_finite() {
