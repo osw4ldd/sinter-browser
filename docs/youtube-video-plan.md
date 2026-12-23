@@ -1,6 +1,30 @@
 # Plan: playing YouTube videos
 
-Status: plan, nothing built yet. Findings from 23 December 2026.
+Status: V0 is done, nothing else is built. **YouTube sends Sinter about one minute of a video, then
+asks for proof of a genuine client and stops.** Findings from 23 December 2026.
+
+## Result of V0
+
+A throwaway `MediaSource`, written in JavaScript and given to the page before its own scripts,
+counted what the player hands over. It is not part of Sinter. Its clock ran four times as fast as
+a real one, so that the end of the buffer came sooner. Test video: `aqz-KE-bpKQ`.
+
+- The player starts, picks H.264 (`avc1.4D401E`) and AAC, and appends valid fragmented MP4. Times
+  and boxes are right, and the player reports "playing".
+- The data ended at 62 s of video in one run and at 59 s in another; sound was up to 10 s ahead.
+  The first of these runs ended with "Something went wrong. Refresh or try again later."
+- Every answer of the server carries a protection status (UMP part 58). It was 2 from the first
+  answer on and 3 in the last ones, which held no media. The projects that document this format
+  call these values "attestation pending" and "attestation required". YouTube does not document
+  them.
+- The recorded requests show none that looks like the page's own check (BotGuard). Whether it
+  failed, never started, or was missed by the recording is not known.
+- Also seen: `fetch()` of `data:` URLs is not supported, some requests to the video servers failed
+  in Sinter, and the page kept the main thread busy for up to 20 s at a time.
+
+This is the refusal that the plan names below as its end: V4 to V6 are on hold for YouTube. Sinter
+does not forge the proof, take one from another browser or pose as one. V1 to V3 do not depend on
+YouTube, since other sites with streaming video use the same interface.
 
 ## What stands in the way
 
@@ -33,11 +57,11 @@ Each step ends in something that can be checked without a window.
 
 | Step | Work | Done when | Size |
 |---|---|---|---|
-| V0 Does YouTube send data? | A throwaway `MediaSource` that accepts and counts bytes, and `response.body` with `getReader()` over a finished body | Bytes of valid MP4 segments arrive for a test video. If not, stop and report why | Small |
+| V0 Does YouTube send data? (done: for one minute) | A throwaway `MediaSource` that accepts and counts bytes, and `response.body` with `getReader()` over a finished body | Bytes of valid MP4 segments arrive for a test video. If not, stop and report why | Small |
 | V1 Demuxer | Fragmented MP4 in safe Rust (`sinter-media/src/fmp4.rs`): `moov`, `moof`, `trun`, `tfdt`; coded frames with times and key frames. Input is untrusted: every size checked, limits on tables | Frame times match those of generated files; damaged and truncated files give errors, not panics | Medium |
 | V2 Decoding frames | A decoder fed with single frames (Media Foundation transforms for H.264 and AAC) beside today's file reader, behind the existing `Decoder` trait, so `Player` stays as it is | The same pictures as the file reader for the same clip | Medium |
 | V3 MSE for scripts | `MediaSource`, `SourceBuffer`, `TimeRanges`: append, remove, `buffered`, `timestampOffset`, append window, `changeType`, `endOfStream`, events; eviction with a limit (150 MB video, 12 MB sound); `waiting` when data runs out; `blob:` URLs of a `MediaSource` | Unit tests after the specification; an own test page plays, seeks and changes quality | Large |
-| V4 YouTube | Fix what the player still misses; seeking, end of video, quality changes | A test video plays for 60 s headless, sound clock and pictures in step; then a check in the real window | Medium, uncertain |
+| V4 YouTube (on hold) | Fix what the player still misses; seeking, end of video, quality changes | A test video plays for 60 s headless, sound clock and pictures in step; then a check in the real window | Medium, uncertain |
 | V5 Smoothness | Watch page speed, `response.body` that streams while loading, `playbackRate` | No stop for data during a 5 minute video | Medium, uncertain |
 | V6 More formats | WebM demuxer, VP9 and Opus, then AV1 if Windows has the decoder; hardware decoding | Videos above 1080p play | Medium |
 
