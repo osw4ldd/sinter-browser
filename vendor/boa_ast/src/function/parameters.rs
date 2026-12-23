@@ -7,6 +7,7 @@ use crate::{
 use bitflags::bitflags;
 use boa_interner::{Interner, Sym, ToInternedString};
 use core::ops::ControlFlow;
+use std::rc::Rc;
 use rustc_hash::FxHashSet;
 
 /// A list of `FormalParameter`s that describes the parameters of a function, as defined by the [spec].
@@ -15,7 +16,8 @@ use rustc_hash::FxHashSet;
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FormalParameterList {
-    parameters: Box<[FormalParameter]>,
+    /// Shared like the statements of a function body.
+    parameters: Rc<Vec<FormalParameter>>,
     flags: FormalParameterListFlags,
     length: u32,
 }
@@ -25,7 +27,7 @@ impl FormalParameterList {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            parameters: Box::new([]),
+            parameters: Rc::default(),
             flags: FormalParameterListFlags::default(),
             length: 0,
         }
@@ -71,7 +73,7 @@ impl FormalParameterList {
         }
 
         Self {
-            parameters: parameters.into(),
+            parameters: Rc::new(parameters),
             flags,
             length,
         }
@@ -147,7 +149,7 @@ impl VisitWith for FormalParameterList {
     where
         V: Visitor<'a>,
     {
-        for parameter in &*self.parameters {
+        for parameter in self.parameters.iter() {
             visitor.visit_formal_parameter(parameter)?;
         }
 
@@ -158,7 +160,7 @@ impl VisitWith for FormalParameterList {
     where
         V: VisitorMut<'a>,
     {
-        for parameter in &mut *self.parameters {
+        for parameter in Rc::make_mut(&mut self.parameters) {
             visitor.visit_formal_parameter_mut(parameter)?;
         }
 

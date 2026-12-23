@@ -40,9 +40,11 @@ missing_debug_implementations = "warn"
 undocumented_unsafe_blocks = "deny"
 all = { level = "warn", priority = -1 }
 
-# See vendor/boa_ast/SINTER.md: indexed scope lookups for large scripts.
+# See SINTER.md in each: indexed scopes, functions compiled on first call, fewer collections.
 [patch.crates-io]
 boa_ast = { path = "vendor/boa_ast" }
+boa_engine = { path = "vendor/boa_engine" }
+boa_gc = { path = "vendor/boa_gc" }
 
 [profile.dev]
 # Full debug info for boa_engine and friends made PDBs huge (GBs under target/);

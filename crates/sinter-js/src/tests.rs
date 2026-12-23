@@ -1610,3 +1610,69 @@ fn chained_timers_run_together_until_they_nest_too_deep() {
     r.run_due_timers(&mut d, std::time::Duration::from_secs(1));
     assert_eq!(ev(&mut r, &mut d, "posted"), "50");
 }
+
+#[test]
+fn functions_compiled_on_first_call_behave_like_others() {
+    let (mut r, mut d) = realm("");
+    let mut is = |code: &str, want: &str| {
+        let got = ev(&mut r, &mut d, &format!("(() => {{ {code} }})()"));
+        assert_eq!(got, want, "{code}");
+    };
+    // What shows without a call.
+    is(
+        "function f(a, b = 1, ...c) { return a } return [f.name, f.length, f.toString()].join()",
+        "f,1,function f(a, b = 1, ...c) { return a }",
+    );
+    is(
+        "const f = () => 1, g = function* () {}, h = async () => {}; \
+         return [f, g, h].map(x => 'prototype' in x).join()",
+        "false,true,false",
+    );
+    is(
+        "class A { m() {} } try { new (new A().m)() } catch (e) { return e.name }",
+        "TypeError",
+    );
+    // Closures see later values of the scopes they were created in.
+    is(
+        "let x = 1; const f = () => x++; { let x = 9 } f(); f(); return x",
+        "3",
+    );
+    is(
+        "const fs = []; for (let i = 0; i < 3; i++) fs.push(() => i); return fs.map(f => f()).join()",
+        "0,1,2",
+    );
+    is(
+        "function F(v) { this.v = v } F.prototype.get = function () { return this.v }; \
+         return new F(4).get() + new F(5).get()",
+        "9",
+    );
+    is(
+        "const f = function fact(n) { return n < 2 ? 1 : n * fact(n - 1) }; return f(5)",
+        "120",
+    );
+    is(
+        "function* g(a = 2) { yield a; yield* [3, 4] } return [...g(), ...g(1)].join()",
+        "2,3,4,1,3,4",
+    );
+    is(
+        "class A { #p = 1; static s = () => 'S'; get p() { return this.#p } } \
+         class B extends A { get p() { return super.p + 1 } } return B.s() + new B().p",
+        "S2",
+    );
+    is(
+        "function f(a) { arguments[0] = 7; return a } return f(1)",
+        "7",
+    );
+    // Strictness and `this`.
+    is(
+        "function f() { 'use strict'; return this === undefined } \
+         function g() { return this === window } return f() + ',' + g()",
+        "true,true",
+    );
+    // A direct `eval` adds a binding to only one of the calls.
+    is(
+        "var y = 'outer'; function f(add) { if (add) eval('var y = \"inner\"'); \
+         const g = () => y; return g() } return f(true) + f(false) + f(true)",
+        "innerouterinner",
+    );
+}

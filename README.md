@@ -83,7 +83,7 @@ How some real sites did in December 2026, rendered headless with scripts on:
 | Wikipedia, MDN, docs.rs, the Rust book | Render |
 | BBC News, react.dev | Render, with their scripts running; loading is slow |
 | GitHub | Repository pages render with their layout; parts filled in by scripts (last commits, dates) stay empty |
-| YouTube | The start page and search results show, with icons, thumbnails, titles and channels, after up to a minute of loading; no video |
+| YouTube | The start page and search results show, with icons, thumbnails, titles and channels; the start page takes about 15 seconds, search up to a minute; no video |
 | The Verge | Did not finish loading |
 
 Details are in [What works today](#what-works-today) and
@@ -96,7 +96,7 @@ Details are in [What works today](#what-works-today) and
 | Platform | Windows 10/11 x64 only (the engine crates are platform-neutral; other shells may follow) |
 | Releases | None yet; build from source |
 | Daily use | Not recommended yet |
-| Tests | 288 unit tests; `cargo clippy` and `cargo deny` clean |
+| Tests | 292 unit tests; `cargo clippy` and `cargo deny` clean |
 
 Progress is tracked milestone by milestone in [docs/architecture.md](docs/architecture.md),
 with screenshots in [design/screenshots](design/screenshots).
@@ -325,8 +325,9 @@ Unless you state otherwise, any contribution you submit for inclusion is dual-li
 same way, without additional terms.
 
 Third-party dependencies keep their own licenses; see
-[THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md). `vendor/boa_ast` is a patched copy of boa's
-syntax tree crate ([what changed](vendor/boa_ast/SINTER.md)). The user-agent stylesheet follows the
+[THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md). `vendor` holds patched
+copies of three boa crates; what changed: [boa_ast](vendor/boa_ast/SINTER.md),
+[boa_engine](vendor/boa_engine/SINTER.md), [boa_gc](vendor/boa_gc/SINTER.md). The user-agent stylesheet follows the
 WHATWG HTML Living Standard's rendering section, available under
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The Rust logo is by the Rust
 Foundation, also under CC BY 4.0. The site logos in `crates/sinter-shell/pages/icons` belong to

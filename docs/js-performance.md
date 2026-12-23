@@ -230,7 +230,7 @@ A faster allocator (mimalloc, tried outside the repository) made no difference.
 
 Next, in this order:
 
-1. **Lazy compilation:** compile a function's bytecode on its first call. Parsing and early
+1. **Lazy compilation** (done, see the last section): compile a function's bytecode on its first call. Parsing and early
    errors stay eager. Removes most of the remaining compile time. Also discussed upstream in
    boa issue 5522.
 2. **Parser allocations and character classification**, the top entries of the new profile.
@@ -244,3 +244,40 @@ On the YouTube start page (18,383 rules, 3.2 MB of CSS) a restyle took 94 to 148
 which 64 to 106 ms was parsing the same style sheets again; a layout took 2 to 3 ms.
 Parsed sheets are now cached, so a script that asks for an element's size can have the
 page restyled and laid out on the spot.
+
+## Loading pages (23 December 2026)
+
+YouTube's start page was still busy when headless runs gave up after 45 s. Its profile showed
+157,157 timers and hundreds of restyles, not only script preparation:
+
+- Headless runs fired timers up to 250 ms early, so a polling page ran as fast as it could.
+  Timers now fire when due, and a chain of `setTimeout` waits 4 ms from the sixth on.
+- YouTube animates an element with `display: none` on every frame, and each change restyled the
+  page: 436 restyles, now 39. Changes that cannot show no longer count (hidden or detached
+  nodes, comments, attributes that no rule looks at).
+- Every restyle filed 18,383 rules again (now kept) and tried each rule that names an ancestor
+  the element does not have (now skipped by a Bloom filter).
+- The width of every word was measured by DirectWrite for every layout. With a cache, one layout
+  of a long Wikipedia article takes about 60 ms instead of 1,470 ms.
+- `vendor/boa_engine` compiles a function when it is first called: YouTube's 9.8 MB bundle takes
+  2.1 s instead of 3.0 s and 452 MB instead of 795 MB at its peak.
+- `vendor/boa_gc` collects garbage less often: 10 to 15 % fewer cycles on YouTube.
+
+Before and after, one headless run each on performance cores. Cycles are more reliable than
+seconds here, because other programs were running. The pictures of the first six sites are
+identical pixel by pixel.
+
+| Page | Billion cycles | Seconds, whole run | Peak memory |
+|---|---:|---:|---:|
+| Wikipedia, "Rust" | 20.5 → 6.9 | 12.3 → 5.6 | 178 → 201 MB |
+| MDN, HTML | 1.8 → 1.9 | 2.5 → 3.1 | 49 → 57 MB |
+| GitHub, rust-lang/rust | 10.3 → 10.0 | 5.8 → 6.1 | 262 → 252 MB |
+| react.dev | 34.5 → 13.5 | 16.6 → 10.2 | 133 → 173 MB |
+| BBC | 119.4 → 20.5 | 54.4 → 13.2 | 442 → 548 MB |
+| Rust book, ownership | 1.9 → 1.2 | 4.0 → 2.4 | 136 → 150 MB |
+| YouTube, start page | 99.3 → 31.9 | 49.9 (gave up) → 16.0 | 924 → 944 MB |
+| YouTube, search | 114.5 → 126.3 | 52.6 → 50.5 (both gave up) | 931 → 1,452 MB |
+
+YouTube's search results did not get faster: their scripts are busy for longer than the 45 s
+limit, now mostly in timers. That is the next thing to look at, then parsing (the remaining
+2.1 s of the bundle).
