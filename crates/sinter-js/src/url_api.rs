@@ -368,7 +368,7 @@ fn parse_args(args: &[JsValue], ctx: &mut Context) -> JsResult<(String, Option<u
 }
 
 /// The URL components as the standard serializes them.
-fn component(u: &url::Url, name: &str) -> String {
+pub(crate) fn component(u: &url::Url, name: &str) -> String {
     match name {
         "href" => u.as_str().to_owned(),
         "origin" => u.origin().ascii_serialization(),
@@ -398,7 +398,7 @@ fn component(u: &url::Url, name: &str) -> String {
 }
 
 /// Applies a setter; invalid values leave the URL unchanged, as the standard says.
-fn set_component(u: &mut url::Url, name: &str, v: &str) -> Result<(), &'static str> {
+pub(crate) fn set_component(u: &mut url::Url, name: &str, v: &str) -> Result<(), &'static str> {
     match name {
         "href" => *u = url::Url::parse(v).map_err(|_| "Invalid URL")?,
         "protocol" => {

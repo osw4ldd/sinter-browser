@@ -27,6 +27,7 @@ pub mod modules;
 mod perf;
 mod platform;
 mod profile;
+mod range;
 mod script_element;
 mod targets;
 mod traversal;
@@ -141,8 +142,20 @@ const LOOP_LIMIT: u64 = 10_000_000;
 
 /// The VM's value stack limit, in values. boa's default (10 240) is too small for
 /// React's commit phase on deep trees. The stack is a heap vector, so a larger
-/// limit costs no native stack; the recursion limit stays at boa's default.
+/// limit costs no native stack.
 const VALUE_STACK_LIMIT: usize = 1 << 20;
+
+/// Nested calls a script may make, about as many as other browsers allow. boa's
+/// default (512) is too small for pages built from nested components (YouTube).
+///
+/// Calls from script to script use no native stack, but calls that pass through
+/// the host (an `innerHTML` setter that runs a custom element's callback) do: up
+/// to about 4 KB per counted call in a debug build. The thread that runs a realm
+/// therefore needs [`STACK_SIZE`].
+const RECURSION_LIMIT: usize = 10_000;
+
+/// Native stack, in bytes, for a thread that runs a [`Realm`].
+pub const STACK_SIZE: usize = 64 << 20;
 /// Timers run per [`Realm::run_timers`] call before yielding back to the embedder.
 const TIMER_BUDGET: usize = 200;
 /// Time after which [`Realm::run_timers`] starts no further timer, so that a page
@@ -200,6 +213,8 @@ impl Realm {
             wrappers: HashMap::new(),
             protos: None,
             custom: custom_elements::State::default(),
+            selection: None,
+            all: None,
             listeners: Vec::new(),
             handlers: HashMap::new(),
             attr_handlers: HashMap::new(),
@@ -229,6 +244,8 @@ impl Realm {
             next_fetch: 0,
             console: Vec::new(),
             boxes: Arc::default(),
+            layouts: 0,
+            after_layout: Vec::new(),
             scroll: (0.0, 0.0),
             page_size: options.viewport,
             scroll_request: None,
@@ -249,6 +266,8 @@ impl Realm {
             .set_loop_iteration_limit(LOOP_LIMIT);
         ctx.runtime_limits_mut()
             .set_stack_size_limit(VALUE_STACK_LIMIT);
+        ctx.runtime_limits_mut()
+            .set_recursion_limit(RECURSION_LIMIT);
         ctx.insert_data(HostRef(host.clone()));
         let node = dom::node_proto(&mut ctx);
         let document = dom::document_proto(&mut ctx, &node);
@@ -272,6 +291,9 @@ impl Realm {
             host::report(&ctx, &e);
         }
         if let Err(e) = traversal::install(&mut ctx) {
+            host::report(&ctx, &e);
+        }
+        if let Err(e) = range::install(&mut ctx) {
             host::report(&ctx, &e);
         }
         webapi::install(&mut ctx);
@@ -622,8 +644,23 @@ impl Realm {
     /// Hands scripts the embedder's latest layout: element boxes, the document
     /// scroll offset and the scrollable size (all document CSS px). Boxes are a
     /// snapshot: DOM changes made since are not reflected until the next layout.
+    /// Observers of elements that had no box before report from the next timers.
     pub fn set_layout(&mut self, boxes: Arc<Geometry>, scroll: (f32, f32), page_size: (f32, f32)) {
         let mut h = self.host.borrow_mut();
+        if h.layouts == 0 || !Arc::ptr_eq(&h.boxes, &boxes) {
+            h.layouts += 1;
+            for callback in std::mem::take(&mut h.after_layout) {
+                h.next_timer += 1;
+                let id = h.next_timer;
+                let timer = host::Timer {
+                    due: Instant::now(),
+                    every: None,
+                    callback,
+                    args: Vec::new(),
+                };
+                h.timers.insert(id, timer);
+            }
+        }
         h.boxes = boxes;
         h.scroll = scroll;
         h.page_size = page_size;

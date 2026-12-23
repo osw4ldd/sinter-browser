@@ -148,17 +148,31 @@ fn host_of(url: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Path of a `file:` URL on this computer. A URL with a host is a network share on
+/// Windows, and opening one would send the user's sign-in hash to that host.
+fn local_path(url: &Url) -> Result<std::path::PathBuf, String> {
+    if url.host().is_some() {
+        return Err("files on other computers are not opened".to_owned());
+    }
+    url.to_file_path()
+        .map_err(|()| "invalid file URL".to_owned())
+}
+
 fn read_file(url: &Url) -> Result<String, String> {
-    let path = url
-        .to_file_path()
-        .map_err(|()| "invalid file URL".to_owned())?;
-    std::fs::read(path)
+    std::fs::read(local_path(url)?)
         .map(|b| String::from_utf8_lossy(&b).into_owned())
         .map_err(|e| e.to_string())
 }
 
+/// URL of a subresource of the document `base`; web pages get no local files.
+fn subresource(base: &Url, href: &str) -> Option<Url> {
+    base.join(href)
+        .ok()
+        .filter(|url| url.scheme() != "file" || base.scheme() == "file")
+}
+
 async fn fetch_sheet(base: &Url, href: &str) -> Option<String> {
-    let url = base.join(href).ok()?;
+    let url = subresource(base, href)?;
     match url.scheme() {
         "file" => read_file(&url).ok(),
         "http" | "https" => {
@@ -175,7 +189,7 @@ async fn fetch_sheet(base: &Url, href: &str) -> Option<String> {
 }
 
 async fn fetch_script(base: &Url, src: &str) -> Option<String> {
-    let url = base.join(src).ok()?;
+    let url = subresource(base, src)?;
     match url.scheme() {
         "file" => read_file(&url).ok(),
         "http" | "https" => {
@@ -374,12 +388,7 @@ pub fn fetch_font(url: &str) -> Result<Vec<u8>, String> {
 fn fetch_bytes(url: &str, dest: Destination) -> Result<Vec<u8>, String> {
     let parsed = Url::parse(url).map_err(|e| e.to_string())?;
     let bytes = match parsed.scheme() {
-        "file" => {
-            let path = parsed
-                .to_file_path()
-                .map_err(|()| "invalid file URL".to_owned())?;
-            std::fs::read(path).map_err(|e| e.to_string())?
-        }
+        "file" => std::fs::read(local_path(&parsed)?).map_err(|e| e.to_string())?,
         "http" | "https" => runtime().block_on(async {
             let resp = session()
                 .fetch(url, dest)
@@ -725,8 +734,11 @@ async fn apply_stylesheets(page: &mut Page, location: &str) {
         set.spawn(async move { (id, fetch_sheet(&base, &href).await) });
     }
     let mut sheets = HashMap::new();
-    while let Some(Ok((id, Some(css)))) = set.join_next().await {
-        sheets.insert(id, css);
+    // A sheet that fails to load must not stop the others.
+    while let Some(done) = set.join_next().await {
+        if let Ok((id, Some(css))) = done {
+            sheets.insert(id, css);
+        }
     }
     if !sheets.is_empty() {
         page.set_stylesheets(sheets);
@@ -800,13 +812,25 @@ fn load_inner(url: &str, post: Option<&Submission>) -> Loaded {
 mod tests {
     use super::{
         Credentials, FetchMode, FetchRequest, FetchResponse, ResponseType, cors, cors_fetch,
-        decode_data_url, document_request, script_request,
+        decode_data_url, document_request, local_path, script_request, subresource,
     };
     use crate::browser::Submission;
     use sinter_net::{Response, Url};
     use sinter_render::forms::Post;
     use std::cell::RefCell;
     use std::sync::Mutex;
+
+    #[test]
+    fn web_pages_get_no_local_files_and_nobody_gets_network_shares() {
+        let url = |s: &str| Url::parse(s).expect("url");
+        let (web, local) = (url("https://a.example/x"), url("file:///C:/dir/a.html"));
+        assert!(subresource(&web, "file:///C:/secret.txt").is_none());
+        assert!(subresource(&web, "file://evil.example/share/a.css").is_none());
+        assert!(subresource(&web, "b.css").is_some());
+        assert!(subresource(&local, "b.css").is_some());
+        assert!(local_path(&url("file://evil.example/share/a.css")).is_err());
+        assert!(local_path(&url("file:///C:/dir/a.css")).is_ok());
+    }
 
     #[test]
     fn script_requests_drop_forbidden_headers() {

@@ -1305,12 +1305,216 @@ fn attributes_and_adjacent_insertion() {
              const s = a.attributes;
              a.insertAdjacentElement('afterend', document.createElement('hr'));
              a.insertAdjacentText('beforeend', 'y'); a.normalize();
-             const list = [s.length, s[0].name, s.getNamedItem('class').value, s.item(9),
+             const plain = document.createElement('i');
+             const flags = [a.hasAttributes(), plain.hasAttributes(), a.tabIndex].join();
+             plain.setAttributeNode(a.getAttributeNode('class')); plain.tabIndex = 3;
+             const list = [flags, plain.outerHTML, s.length, s[0].name, s.getNamedItem('class').value, s.item(9),
                            a.childNodes.length, a.nextSibling.localName];
              a.replaceChildren('q', document.createElement('b'));
              list.push(a.innerHTML); a.outerHTML = '<u></u>'; 
              list.push(document.body.innerHTML); list.join('|')"
         ),
-        "2|id|k||1|hr|q<b></b>|<u></u><hr>"
+        "true,false,-1|<i class=\"k\" tabindex=\"3\"></i>|2|id|k||1|hr|q<b></b>|<u></u><hr>"
+    );
+}
+
+#[test]
+fn ranges_selection_and_rects() {
+    let (mut r, mut d) = realm("<p id=p>one<b>two</b>three</p>");
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "const p = document.getElementById('p'), g = document.createRange();
+             g.setStart(p.firstChild, 1); g.setEnd(p.lastChild, 2);
+             const whole = new Range(); whole.selectNodeContents(p);
+             const out = [String(g), String(whole), g.collapsed, g.commonAncestorContainer === p,
+               g.compareBoundaryPoints(Range.START_TO_START, whole),
+               g.compareBoundaryPoints(Range.END_TO_END, whole)];
+             const s = getSelection(); out.push(s.rangeCount, s.isCollapsed);
+             s.addRange(g); out.push(s.rangeCount, String(s), s === document.getSelection());
+             s.removeAllRanges(); out.push(s.type);
+             g.insertNode(document.createElement('i')); out.push(p.innerHTML);
+             whole.setStart(p.lastChild, 5); whole.setEnd(p, 0); out.push(whole.collapsed);
+             out.push(g.createContextualFragment('<u>x</u>').firstChild.localName);
+             const q = new DOMRect(1, 2, 3, 4);
+             out.push(q.right, q.bottom, JSON.stringify(q).length > 20,
+                      p.getBoundingClientRect() instanceof DOMRect);
+             out.join('|')"
+        ),
+        "netwoth|onetwothree|false|true|1|-1|0|true|1|netwoth|true|None|\
+         o<i></i>ne<b>two</b>three|true|u|4|6|true|true"
+    );
+}
+
+#[test]
+fn animation_and_drag_event_classes() {
+    let (mut r, mut d) = realm("");
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "const a = new AnimationEvent('animationend', {animationName: 'spin'});
+             const g = new DragEvent('drop', {clientX: 4});
+             [a instanceof Event, a.type, a.animationName, a.elapsedTime,
+              g instanceof MouseEvent, g.clientX, g.dataTransfer === null].join()"
+        ),
+        "true,animationend,spin,0,true,4,true"
+    );
+}
+
+#[test]
+fn links_expose_their_url_parts() {
+    let (mut r, mut d) = realm("<a href='https://x.test:8080/p/q?a=1#h'></a>");
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "const a = document.querySelector('a');
+             const l = [a.protocol, a.host, a.hostname, a.port, a.pathname, a.search, a.hash, a.origin];
+             a.pathname = '/z'; a.hash = '';
+             l.push(a.href, document.createElement('a').pathname === ''); l.join(' ')"
+        ),
+        "https: x.test:8080 x.test 8080 /p/q ?a=1 #h https://x.test:8080 \
+         https://x.test:8080/z?a=1 true"
+    );
+}
+
+#[test]
+fn style_and_class_list_can_be_assigned() {
+    let (mut r, mut d) = realm("<p id=p></p>");
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "const p = document.getElementById('p');
+             p.style = 'color: red'; p.classList = 'a b';
+             [p.style.color, p.classList.length, p.className].join()"
+        ),
+        "red,2,a b"
+    );
+}
+
+/// Endless recursion through the host stops at the recursion limit before the
+/// native stack ends (an overflow would abort the test process).
+#[test]
+fn endless_recursion_fits_the_native_stack() {
+    for body in [
+        "f()",
+        "[1].forEach(f)",
+        "({get x() { return f() }}).x",
+        "'a'.replace(/a/, f)",
+        "JSON.parse('1', f)",
+        "[...(function*() { f(); yield 1 })()]",
+        "const e = document.createElement('i'); e.onclick = f; e.click()",
+        "document.getElementById('h').innerHTML = '<z-z></z-z>'",
+    ] {
+        // Less than the shell's stack: the page's own work needs room as well.
+        std::thread::Builder::new()
+            .stack_size(STACK_SIZE / 4 * 3)
+            .spawn(move || {
+                let (mut r, mut d) = realm("<div id=h></div>");
+                let depth = ev(
+                    &mut r,
+                    &mut d,
+                    "var depth = 0; customElements.define('z-z', class extends HTMLElement {
+                         connectedCallback() { f() }
+                     }); depth",
+                );
+                assert_eq!(depth, "0");
+                let endless = format!("function f() {{ depth++; {body}; }} f()");
+                // Errors in listeners and callbacks are reported, not thrown.
+                if let Err(e) = r.eval(&mut d, &endless) {
+                    assert!(e.contains("recursive calls"), "{body}: {e}");
+                }
+                let depth: usize = ev(&mut r, &mut d, "depth").parse().unwrap();
+                assert!(depth > 2_000, "{body}: only {depth} calls deep");
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+}
+
+#[test]
+fn document_all_only_looks_undefined() {
+    let (mut r, mut d) = realm("<p id=a>x</p>");
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "const all = document.all;
+             [typeof all, !all, all == null, all === undefined, all === document.all,
+              all.length, all.item('a').textContent, all.item(0).tagName].join()"
+        ),
+        "undefined,true,true,false,true,4,x,HTML"
+    );
+}
+
+#[test]
+fn observer_entries_have_classes() {
+    let (mut r, mut d) = realm("<p id=a>x</p>");
+    ev(
+        &mut r,
+        &mut d,
+        "var out = [];
+         const p = document.getElementById('a');
+         new IntersectionObserver(e => out.push(e[0] instanceof IntersectionObserverEntry,
+             e[0].isIntersecting, e[0].target === p)).observe(p);
+         new ResizeObserver(e => out.push(e[0] instanceof ResizeObserverEntry,
+             e[0].contentRect instanceof DOMRect)).observe(p);",
+    );
+    r.run_timers(&mut d, Instant::now() + std::time::Duration::from_secs(1));
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "'intersectionRatio' in IntersectionObserverEntry.prototype && out.join()"
+        ),
+        "true,true,true,true,true"
+    );
+}
+
+#[test]
+fn observers_wait_for_the_layout_of_new_elements() {
+    let (mut r, mut d) = realm("<p id=a></p><p id=b></p>");
+    let (a, b) = (d.element_by_id("a").unwrap(), d.element_by_id("b").unwrap());
+    let size = (800.0, 600.0);
+    r.set_layout(Arc::default(), (0.0, 0.0), size);
+    ev(
+        &mut r,
+        &mut d,
+        "var out = [];
+         const io = new IntersectionObserver(l => l.forEach(e => out.push(
+             e.target.id + e.isIntersecting + e.intersectionRect.height)));
+         io.observe(document.getElementById('a')); io.observe(document.getElementById('b'));",
+    );
+    let step = |r: &mut Realm, d: &mut Document| {
+        r.run_timers(d, Instant::now() + std::time::Duration::from_secs(1));
+        ev(r, d, "out.splice(0).join()")
+    };
+    assert_eq!(step(&mut r, &mut d), "", "no layout since");
+    let boxes = Geometry::from([(a, [0.0, 0.0, 9.0, 7.0])]);
+    r.set_layout(Arc::new(boxes), (0.0, 0.0), size);
+    assert_eq!(step(&mut r, &mut d), "atrue7,bfalse0");
+    let boxes = Geometry::from([(b, [0.0, 0.0, 9.0, 5.0])]);
+    r.set_layout(Arc::new(boxes), (0.0, 0.0), size);
+    assert_eq!(step(&mut r, &mut d), "btrue5");
+}
+
+#[test]
+fn css_object_and_custom_properties() {
+    let (mut r, mut d) = realm("<p id=a>x</p>");
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "const p = document.getElementById('a');
+             p.style.setProperty('--Gap', '4px');
+             [p.style.getPropertyValue('--Gap'), p.style.getPropertyValue('--gap') === '',
+              CSS.supports('box-shadow', '0 0 0 var(--foo)'), CSS.supports('display', 'grid'),
+              CSS.supports('(--css: variables)'), CSS.escape('1a.b'), CSS.escape('-')].join()"
+        ),
+        "4px,true,true,true,true,\\31 a\\.b,\\-"
     );
 }

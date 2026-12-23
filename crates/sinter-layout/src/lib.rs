@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use sinter_dom::NodeId;
+use sinter_style::grid_areas::Areas;
 use sinter_style::{
     BOTTOM, BoxProps, BoxSizing, Clear, Color, ComputedStyle, Float, FontFamily, LEFT, Length,
     Position, RIGHT, Sides, StyledKind, StyledNode, TOP, TextAlign, WhiteSpace,
@@ -129,6 +130,8 @@ pub enum BoxKind {
         anchor: Anchor,
         /// `overflow: auto | scroll`: the clipped content scrolls vertically.
         scroller: bool,
+        /// `opacity` of the box and everything in it.
+        opacity: f32,
         /// Generating element (`None` for anonymous boxes).
         node: Option<NodeId>,
     },
@@ -1067,10 +1070,13 @@ impl<'e, 't> Ctx<'e, 't> {
                 radius: corner_radius(&b.style, rect),
                 clip: b.style.boxes.overflow_clip,
                 background_image: b.style.background_image.filter(|_| b.style.visible),
-                layer: b
-                    .boxes()
-                    .is_positioned()
-                    .then(|| b.boxes().z_index.unwrap_or(0)),
+                layer: if positioned {
+                    Some(b.boxes().z_index.unwrap_or(0))
+                } else {
+                    // A translucent box is a stacking context.
+                    (b.style.opacity < 1.0).then_some(0)
+                },
+                opacity: b.style.opacity,
                 anchor: match b.boxes().position {
                     Position::Fixed if !b.is_document => Anchor::Viewport,
                     Position::Sticky => {
@@ -1253,12 +1259,18 @@ impl<'e, 't> Ctx<'e, 't> {
         items.sort_by_key(|c| c.boxes().order);
         let mut tree: TaffyTree<usize> = TaffyTree::new();
         tree.disable_rounding();
+        let areas = b.boxes().grid_areas.map(Areas::new).unwrap_or_default();
+        let column = !b.style.display.is_grid()
+            && matches!(
+                b.boxes().flex_direction,
+                sinter_style::FlexDirection::Column | sinter_style::FlexDirection::ColumnReverse
+            );
         let leaves: Option<Vec<_>> = items
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                tree.new_leaf_with_context(taffy_bridge::item_style(&c.style), i)
-                    .ok()
+                let style = taffy_bridge::item_style(&c.style, (width, height), column, &areas);
+                tree.new_leaf_with_context(style, i).ok()
             })
             .collect();
         let root = leaves.as_ref().and_then(|leaves| {
@@ -1419,6 +1431,7 @@ impl<'e, 't> Ctx<'e, 't> {
                         layer: None,
                         anchor: Anchor::Flow,
                         scroller: false,
+                        opacity: 1.0,
                         node: Some(d.node),
                     },
                     children: Vec::new(),
@@ -1996,6 +2009,26 @@ mod tests {
         assert_eq!((r["b"].x, r["b"].width), (110.0, 100.0));
         assert_eq!(r["c"].x, 220.0);
         assert_eq!((r["d"].y, r["d"].width), (30.0, 320.0));
+    }
+
+    #[test]
+    fn named_grid_areas_and_calc() {
+        let r = by_id(
+            &format!(
+                "{RESET}<div style='display:grid;grid-template:\"head head\" 30px \"nav main\" / 100px 1fr'>\
+             <div id=m style='grid-area:main;height:20px'></div>\
+             <div id=n style='grid-area:nav'></div><div id=h style='grid-area:head'></div></div>\
+             <div style='display:flex'><div id=f style='width:calc(50% - 10px);height:1px'></div></div>\
+             <div id=b style='width:min(100%, 90px);margin-left:calc(10% + 1px);height:1px'></div>"
+            ),
+            300.0,
+            &NoImages,
+        );
+        assert_eq!((r["h"].x, r["h"].y, r["h"].width), (0.0, 0.0, 300.0));
+        assert_eq!((r["n"].x, r["n"].y, r["n"].width), (0.0, 30.0, 100.0));
+        assert_eq!((r["m"].x, r["m"].y, r["m"].width), (100.0, 30.0, 200.0));
+        assert_eq!(r["f"].width, 140.0);
+        assert_eq!((r["b"].x, r["b"].width), (31.0, 90.0));
     }
 
     #[test]

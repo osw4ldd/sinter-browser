@@ -4,6 +4,7 @@
 //! `Style::BuilderConverter` conversions.
 
 use crate::css::Value;
+use crate::grid_areas::Name;
 use crate::values::{Length, Units, parse_length};
 use crate::{LEFT, Sides};
 
@@ -75,6 +76,10 @@ pub enum Align {
 pub enum Breadth {
     Px(f32),
     Percent(f32),
+    /// `calc()` of both: px + fraction. (Kept small: every style holds many tracks.)
+    Sum(f32, f32),
+    /// `min()` of both: at most px, at most the fraction.
+    AtMost(f32, f32),
     Fr(f32),
     Auto,
     MinContent,
@@ -149,6 +154,8 @@ pub enum GridLine {
     /// 1-based line; negative counts from the end.
     Line(i16),
     Span(u16),
+    /// An area name, or an edge of one (`main-start`).
+    Named(Name),
 }
 
 /// Layout properties added in M4. None of them is inherited.
@@ -183,6 +190,8 @@ pub struct BoxProps {
     pub grid_columns: GridTemplate,
     pub grid_rows: GridTemplate,
     pub grid_auto_flow_column: bool,
+    /// `grid-template-areas`: the rows, one per line of the interned text.
+    pub grid_areas: Option<Name>,
     pub grid_column: (GridLine, GridLine),
     pub grid_row: (GridLine, GridLine),
     /// `z-index` (`None` = `auto`); used only by positioned boxes.
@@ -220,6 +229,7 @@ impl BoxProps {
         grid_columns: GridTemplate::NONE,
         grid_rows: GridTemplate::NONE,
         grid_auto_flow_column: false,
+        grid_areas: None,
         grid_column: (GridLine::Auto, GridLine::Auto),
         grid_row: (GridLine::Auto, GridLine::Auto),
         z_index: None,
@@ -286,6 +296,10 @@ fn breadth(v: &Value, em: f32, rem: &Units) -> Option<Breadth> {
         _ => match parse_length(v, em, rem, false)? {
             Length::Px(p) => Breadth::Px(p),
             Length::Percent(p) => Breadth::Percent(p),
+            Length::Calc(c) if c.min != f32::NEG_INFINITY => return None,
+            Length::Calc(c) if c.max == f32::INFINITY => Breadth::Sum(c.px, c.percent),
+            Length::Calc(c) if c.px == 0.0 => Breadth::AtMost(c.max, c.percent),
+            Length::Calc(_) => return None,
             Length::Auto => Breadth::Auto,
         },
     })
@@ -368,7 +382,8 @@ fn grid_line(v: &[Value]) -> Option<GridLine> {
         {
             GridLine::Span((*n).max(1.0) as u16)
         }
-        // Named lines are not supported.
+        // Area names. Lines named in the track list are not supported.
+        [Value::Ident(k)] if k != "span" => Name::new(k).map_or(GridLine::Auto, GridLine::Named),
         _ => GridLine::Auto,
     })
 }
@@ -378,9 +393,66 @@ fn grid_lines(v: &[Value]) -> Option<(GridLine, GridLine)> {
     let start = grid_line(halves.next()?)?;
     let end = match halves.next() {
         Some(h) => grid_line(h)?,
-        None => GridLine::Auto,
+        None => opposite(start),
     };
     Some((start, end))
+}
+
+/// The end of a placement that only gives the start: a name stands for both.
+fn opposite(start: GridLine) -> GridLine {
+    match start {
+        GridLine::Named(_) => start,
+        _ => GridLine::Auto,
+    }
+}
+
+/// `grid-template-areas`: `None` when invalid, `Some(None)` for `none`.
+fn grid_areas(v: &[Value]) -> Option<Option<Name>> {
+    if ident(v) == Some("none") {
+        return Some(None);
+    }
+    let rows: Option<Vec<&str>> = v
+        .iter()
+        .map(|x| match x {
+            Value::Str(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+    Some(Name::new(&rows.filter(|r| !r.is_empty())?.join("\n")))
+}
+
+/// The `grid-template` shorthand (also `grid`, without `auto-flow`).
+fn grid_template_shorthand(b: &mut BoxProps, v: &[Value], em: f32, rem: &Units) {
+    let mut halves = v.split(|x| *x == Value::Slash);
+    let (Some(rows), columns) = (halves.next(), halves.next()) else {
+        return;
+    };
+    b.grid_columns = columns
+        .and_then(|c| grid_template(c, em, rem))
+        .unwrap_or(GridTemplate::NONE);
+    let strings: Vec<Value> = rows
+        .iter()
+        .filter(|x| matches!(x, Value::Str(_)))
+        .cloned()
+        .collect();
+    b.grid_areas = grid_areas(&strings).flatten();
+    if strings.is_empty() {
+        b.grid_rows = grid_template(rows, em, rem).unwrap_or(GridTemplate::NONE);
+        return;
+    }
+    // `"a b" 40px "c d"`: each string is a row, followed by its size if not `auto`.
+    let mut template = GridTemplate::NONE;
+    let auto = Track {
+        min: Breadth::Auto,
+        max: Breadth::Auto,
+    };
+    for (i, x) in rows.iter().enumerate() {
+        if matches!(x, Value::Str(_)) {
+            let size = rows.get(i + 1).and_then(|n| track(n, em, rem));
+            template.push(size.unwrap_or(auto));
+        }
+    }
+    b.grid_rows = template;
 }
 
 /// Applies a box/positioning/flex/grid declaration. Returns `false` when `name`
@@ -594,6 +666,29 @@ pub(crate) fn apply(b: &mut BoxProps, name: &str, v: &[Value], em: f32, rem: &Un
             if let Some(t) = grid_template(v, em, rem) {
                 b.grid_rows = t;
             }
+        }
+        "grid-template-areas" => {
+            if let Some(a) = grid_areas(v) {
+                b.grid_areas = a;
+            }
+        }
+        "grid-template" => grid_template_shorthand(b, v, em, rem),
+        "grid"
+            if !v
+                .iter()
+                .any(|x| matches!(x, Value::Ident(i) if i == "auto-flow")) =>
+        {
+            grid_template_shorthand(b, v, em, rem);
+        }
+        "grid-area" => {
+            let mut parts = v.split(|x| *x == Value::Slash).map(grid_line);
+            let mut next = |default: GridLine| parts.next().flatten().unwrap_or(default);
+            let row = next(GridLine::Auto);
+            let column = next(opposite(row));
+            let row_end = next(opposite(row));
+            let column_end = next(opposite(column));
+            b.grid_row = (row, row_end);
+            b.grid_column = (column, column_end);
         }
         "grid-auto-flow" => {
             b.grid_auto_flow_column = v

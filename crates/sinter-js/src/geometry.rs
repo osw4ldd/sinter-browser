@@ -10,7 +10,7 @@ use boa_engine::object::builtins::JsArray;
 use boa_engine::{Context, JsArgs, JsObject, JsResult, JsString, JsValue, NativeFunction};
 use sinter_dom::NodeId;
 
-use crate::host::{define_accessor, define_fn, define_value, host, this_node, with_doc};
+use crate::host::{define_accessor, define_fn, host, this_node, with_doc};
 
 /// Border box of `id` in document px, if it was laid out.
 fn rect_of(ctx: &Context, id: NodeId) -> Option<[f32; 4]> {
@@ -33,21 +33,15 @@ fn is_root(ctx: &Context, id: NodeId) -> bool {
     })
 }
 
-fn dom_rect(ctx: &mut Context, r: [f32; 4]) -> JsObject {
+pub(crate) fn dom_rect(ctx: &mut Context, r: [f32; 4]) -> JsObject {
     let o = JsObject::with_object_proto(ctx.intrinsics());
-    let [x, y, w, h] = r.map(f64::from);
-    for (k, v) in [
-        ("x", x),
-        ("y", y),
-        ("width", w),
-        ("height", h),
-        ("top", y),
-        ("right", x + w),
-        ("bottom", y + h),
-        ("left", x),
-    ] {
-        define_value(ctx, &o, k, v.into());
+    let class = ctx.global_object().get(JsString::from("DOMRect"), ctx);
+    if let Some(class) = class.ok().and_then(|c| c.as_object())
+        && let Ok(proto) = class.get(JsString::from("prototype"), ctx)
+    {
+        o.set_prototype(proto.as_object());
     }
+    crate::range::fill_rect(ctx, &o, r.map(f64::from));
     o
 }
 

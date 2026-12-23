@@ -59,6 +59,8 @@ pub enum DisplayItem {
     Image {
         rect: Rect,
         image: ImageRef,
+        /// Paint the image's opaque parts in this color (mask images).
+        tint: Option<Color>,
         node: Option<NodeId>,
     },
     /// Box of a `<video>` element. The embedder paints the current frame into it,
@@ -87,6 +89,12 @@ pub enum DisplayItem {
         offset: Offset,
     },
     PopOffset,
+    /// Items up to the matching [`DisplayItem::PopOpacity`] are painted as one
+    /// group with this opacity. At 0 they are invisible but still clickable.
+    PushOpacity {
+        opacity: f32,
+    },
+    PopOpacity,
 }
 
 /// A scroll-dependent vertical shift of part of the display list.
@@ -247,7 +255,10 @@ impl DisplayList {
                 DisplayItem::PopClip => {
                     stack.pop();
                 }
-                DisplayItem::PushOffset { .. } | DisplayItem::PopOffset => {}
+                DisplayItem::PushOffset { .. }
+                | DisplayItem::PopOffset
+                | DisplayItem::PushOpacity { .. }
+                | DisplayItem::PopOpacity => {}
                 _ if stack.last().copied().unwrap_or(true) => out.push((x, y, item)),
                 _ => {}
             }
@@ -428,6 +439,7 @@ fn paint_background(
                             height: h,
                         },
                         image: image.clone(),
+                        tint: bg.tint,
                         node,
                     });
                 }
@@ -474,6 +486,13 @@ fn paint(b: &LayoutBox, parent: Rect, images: Images<'_>, out: &mut Vec<DisplayI
     if let Some(offset) = anchored.clone() {
         out.push(DisplayItem::PushOffset { offset });
     }
+    let opacity = match b.kind {
+        BoxKind::Block { opacity, .. } => opacity,
+        _ => 1.0,
+    };
+    if opacity < 1.0 {
+        out.push(DisplayItem::PushOpacity { opacity });
+    }
     paint_self(b, images, out);
     let mut flow = Vec::new();
     let mut layers: Vec<(i32, &LayoutBox, Rect)> = Vec::new();
@@ -502,6 +521,9 @@ fn paint(b: &LayoutBox, parent: Rect, images: Images<'_>, out: &mut Vec<DisplayI
     }
     if clip.is_some() {
         out.push(DisplayItem::PopClip);
+    }
+    if opacity < 1.0 {
+        out.push(DisplayItem::PopOpacity);
     }
     if anchored.is_some() {
         out.push(DisplayItem::PopOffset);
@@ -600,6 +622,7 @@ fn paint_self(b: &LayoutBox, images: Images<'_>, out: &mut Vec<DisplayItem>) {
                 out.push(DisplayItem::Image {
                     rect: b.rect,
                     image,
+                    tint: None,
                     node: Some(*node),
                 });
             }
@@ -869,11 +892,7 @@ impl Page {
                     .split_whitespace()
                     .next()
             })?;
-        let url = match &self.base {
-            Some(base) => base.join(src).ok()?,
-            None => url::Url::parse(src).ok()?,
-        };
-        matches!(url.scheme(), "http" | "https" | "file" | "data").then(|| url.to_string())
+        self.absolute_url(src)
     }
 
     /// Image URLs referenced by the document that have not been requested yet;
@@ -993,7 +1012,13 @@ impl Page {
             Some(base) => base.join(raw.trim()).ok()?,
             None => url::Url::parse(raw.trim()).ok()?,
         };
-        matches!(url.scheme(), "http" | "https" | "file" | "data").then(|| url.to_string())
+        let allowed = match url.scheme() {
+            "http" | "https" | "data" => true,
+            // Web pages must not reach local files (or, on Windows, network shares).
+            "file" => self.base.as_ref().is_none_or(|b| b.scheme() == "file"),
+            _ => false,
+        };
+        allowed.then(|| url.to_string())
     }
 
     pub fn document(&self) -> &Document {
@@ -1596,6 +1621,31 @@ mod tests {
             ..view
         };
         assert_eq!(list.scrollers_at(10.0, 310.0, &view)[0].1, 150.0, "clamped");
+    }
+
+    #[test]
+    fn opacity_groups_a_box_with_its_content() {
+        let page = Page::new(
+            "<body style='margin:0'><div style='opacity:0'><p style='margin:0'>x</p></div>\
+             <p style='opacity:1'>y</p></body>",
+        );
+        let list = page.layout(800.0, &ApproxMeasurer);
+        let at = |f: &dyn Fn(&DisplayItem) -> bool| list.items.iter().position(f).expect("item");
+        let push = at(&|i| matches!(i, DisplayItem::PushOpacity { opacity } if *opacity == 0.0));
+        let text = at(&|i| matches!(i, DisplayItem::Text { text, .. } if text == "x"));
+        let pop = at(&|i| matches!(i, DisplayItem::PopOpacity));
+        assert!(push < text && text < pop);
+        let groups = list
+            .items
+            .iter()
+            .filter(|i| matches!(i, DisplayItem::PushOpacity { .. }));
+        assert_eq!(groups.count(), 1);
+        let hits = list.hittable(2.0, 5.0, &View::default());
+        assert!(
+            hits.iter()
+                .any(|(.., i)| matches!(i, DisplayItem::Text { .. })),
+            "transparent content is still clickable"
+        );
     }
 
     #[test]

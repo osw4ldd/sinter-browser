@@ -3,6 +3,7 @@
 //! WebKit counterpart: `RenderFlexibleBox` and `RenderGrid` (here the algorithms come
 //! from `taffy`; sinter lays out each item's contents itself).
 
+use sinter_style::grid_areas::Areas;
 use sinter_style::{
     Align, BOTTOM, BoxSizing, Breadth, ComputedStyle, FlexDirection, FlexWrap, GridLine,
     GridTemplate, LEFT, Length, RIGHT, TOP, Track,
@@ -16,27 +17,37 @@ use taffy::style::{
     MinTrackSizingFunction, RepetitionCount, TrackSizingFunction,
 };
 
-fn dim(l: Length) -> Dimension {
+/// taffy resolves percentages itself; math functions are resolved here against the
+/// container (`basis`, `None` when it is not known yet). For grid items that is an
+/// approximation: CSS uses the item's grid area.
+fn resolved(l: Length, basis: Option<f32>) -> Length {
     match l {
+        Length::Calc(c) => basis.map_or(Length::Auto, |b| Length::Px(c.resolve(b))),
+        l => l,
+    }
+}
+
+fn dim(l: Length, basis: Option<f32>) -> Dimension {
+    match resolved(l, basis) {
         Length::Px(p) => Dimension::length(p),
         Length::Percent(p) => Dimension::percent(p),
-        Length::Auto => Dimension::auto(),
+        Length::Auto | Length::Calc(_) => Dimension::auto(),
     }
 }
 
-fn lpa(l: Length) -> LengthPercentageAuto {
-    match l {
+fn lpa(l: Length, basis: Option<f32>) -> LengthPercentageAuto {
+    match resolved(l, basis) {
         Length::Px(p) => LengthPercentageAuto::length(p),
         Length::Percent(p) => LengthPercentageAuto::percent(p),
-        Length::Auto => LengthPercentageAuto::auto(),
+        Length::Auto | Length::Calc(_) => LengthPercentageAuto::auto(),
     }
 }
 
-fn lp(l: Length) -> LengthPercentage {
-    match l {
+fn lp(l: Length, basis: Option<f32>) -> LengthPercentage {
+    match resolved(l, basis) {
         Length::Px(p) => LengthPercentage::length(p),
         Length::Percent(p) => LengthPercentage::percent(p),
-        Length::Auto => LengthPercentage::length(0.0),
+        Length::Auto | Length::Calc(_) => LengthPercentage::length(0.0),
     }
 }
 
@@ -68,13 +79,24 @@ fn content(a: Align) -> Option<AlignContent> {
     })
 }
 
+/// Resolves math functions against the container's size along the axis.
+fn resolved_track(b: Breadth, basis: Option<f32>) -> Breadth {
+    match b {
+        Breadth::Sum(px, f) => basis.map_or(Breadth::Auto, |b| Breadth::Px(px + f * b)),
+        Breadth::AtMost(px, f) => Breadth::Px(basis.map_or(px, |b| px.min(f * b))),
+        b => b,
+    }
+}
+
 fn min_track(b: Breadth) -> MinTrackSizingFunction {
     match b {
         Breadth::Px(p) => MinTrackSizingFunction::length(p),
         Breadth::Percent(p) => MinTrackSizingFunction::percent(p),
         Breadth::MinContent => MinTrackSizingFunction::min_content(),
         Breadth::MaxContent => MinTrackSizingFunction::max_content(),
-        Breadth::Fr(_) | Breadth::Auto => MinTrackSizingFunction::auto(),
+        Breadth::Fr(_) | Breadth::Auto | Breadth::Sum(..) | Breadth::AtMost(..) => {
+            MinTrackSizingFunction::auto()
+        }
     }
 }
 
@@ -85,22 +107,22 @@ fn max_track(b: Breadth) -> MaxTrackSizingFunction {
         Breadth::Fr(f) => MaxTrackSizingFunction::fr(f),
         Breadth::MinContent => MaxTrackSizingFunction::min_content(),
         Breadth::MaxContent => MaxTrackSizingFunction::max_content(),
-        Breadth::Auto => MaxTrackSizingFunction::auto(),
+        Breadth::Auto | Breadth::Sum(..) | Breadth::AtMost(..) => MaxTrackSizingFunction::auto(),
     }
 }
 
-fn track(t: Track) -> TrackSizingFunction {
+fn track(t: Track, basis: Option<f32>) -> TrackSizingFunction {
     TrackSizingFunction {
-        min: min_track(t.min),
-        max: max_track(t.max),
+        min: min_track(resolved_track(t.min, basis)),
+        max: max_track(resolved_track(t.max, basis)),
     }
 }
 
-fn template(t: &GridTemplate) -> Vec<GridTemplateComponent<String>> {
+fn template(t: &GridTemplate, basis: Option<f32>) -> Vec<GridTemplateComponent<String>> {
     let mut out: Vec<GridTemplateComponent<String>> = t
         .tracks()
         .iter()
-        .map(|tr| GridTemplateComponent::Single(track(*tr)))
+        .map(|tr| GridTemplateComponent::Single(track(*tr, basis)))
         .collect();
     if let Some((fit, at, tr)) = t.auto_repeat {
         let count = if fit {
@@ -109,14 +131,18 @@ fn template(t: &GridTemplate) -> Vec<GridTemplateComponent<String>> {
             RepetitionCount::AutoFill
         };
         let at = (at as usize).min(out.len());
-        out.insert(at, taffy::style_helpers::repeat(count, vec![track(tr)]));
+        out.insert(
+            at,
+            taffy::style_helpers::repeat(count, vec![track(tr, basis)]),
+        );
     }
     out
 }
 
 fn placement(g: GridLine) -> GridPlacement<String> {
     match g {
-        GridLine::Auto => GridPlacement::Auto,
+        // Names are resolved by `item_style`.
+        GridLine::Auto | GridLine::Named(_) => GridPlacement::Auto,
         GridLine::Line(i) => GridPlacement::from_line_index(i),
         GridLine::Span(n) => GridPlacement::from_span(n),
     }
@@ -130,34 +156,47 @@ fn box_sizing(s: &ComputedStyle) -> taffy::style::BoxSizing {
 }
 
 /// Style of a flex/grid item. Its contents are measured by sinter's own layout.
-pub(crate) fn item_style(s: &ComputedStyle) -> taffy::Style<String> {
+/// `container` is the container's content size, `column` whether it is a column flexbox.
+pub(crate) fn item_style(
+    s: &ComputedStyle,
+    container: (f32, Option<f32>),
+    column: bool,
+    areas: &Areas,
+) -> taffy::Style<String> {
     let b = &s.boxes;
+    let (cw, ch) = (Some(container.0), container.1);
+    let grid_column = areas.resolve(b.grid_column, false);
+    let grid_row = areas.resolve(b.grid_row, true);
     taffy::Style {
         display: taffy::style::Display::Block,
         box_sizing: box_sizing(s),
         size: Size {
-            width: dim(s.width),
-            height: dim(s.height),
+            width: dim(s.width, cw),
+            height: dim(s.height, ch),
         },
         min_size: Size {
-            width: lpa(b.min_width),
-            height: lpa(b.min_height),
+            width: lpa(b.min_width, cw),
+            height: lpa(b.min_height, ch),
         },
         max_size: Size {
-            width: s.max_width.map_or(LengthPercentageAuto::auto(), lpa),
-            height: b.max_height.map_or(LengthPercentageAuto::auto(), lpa),
+            width: s
+                .max_width
+                .map_or(LengthPercentageAuto::auto(), |l| lpa(l, cw)),
+            height: b
+                .max_height
+                .map_or(LengthPercentageAuto::auto(), |l| lpa(l, ch)),
         },
         margin: Rect {
-            left: lpa(s.margin[LEFT]),
-            right: lpa(s.margin[RIGHT]),
-            top: lpa(s.margin[TOP]),
-            bottom: lpa(s.margin[BOTTOM]),
+            left: lpa(s.margin[LEFT], cw),
+            right: lpa(s.margin[RIGHT], cw),
+            top: lpa(s.margin[TOP], cw),
+            bottom: lpa(s.margin[BOTTOM], cw),
         },
         padding: Rect {
-            left: lp(s.padding[LEFT]),
-            right: lp(s.padding[RIGHT]),
-            top: lp(s.padding[TOP]),
-            bottom: lp(s.padding[BOTTOM]),
+            left: lp(s.padding[LEFT], cw),
+            right: lp(s.padding[RIGHT], cw),
+            top: lp(s.padding[TOP], cw),
+            bottom: lp(s.padding[BOTTOM], cw),
         },
         border: Rect {
             left: LengthPercentage::length(s.border_width[LEFT]),
@@ -167,15 +206,15 @@ pub(crate) fn item_style(s: &ComputedStyle) -> taffy::Style<String> {
         },
         flex_grow: b.flex_grow,
         flex_shrink: b.flex_shrink,
-        flex_basis: dim(b.flex_basis),
+        flex_basis: dim(b.flex_basis, if column { ch } else { cw }),
         align_self: items(b.align_self),
         grid_column: Line {
-            start: placement(b.grid_column.0),
-            end: placement(b.grid_column.1),
+            start: placement(grid_column.0),
+            end: placement(grid_column.1),
         },
         grid_row: Line {
-            start: placement(b.grid_row.0),
-            end: placement(b.grid_row.1),
+            start: placement(grid_row.0),
+            end: placement(grid_row.1),
         },
         ..Default::default()
     }
@@ -215,11 +254,11 @@ pub(crate) fn container_style(
         align_items: items(b.align_items).unwrap_or(AlignItems::NORMAL),
         align_content: content(b.align_content).unwrap_or(AlignContent::NORMAL),
         gap: Size {
-            width: lp(b.column_gap),
-            height: lp(b.row_gap),
+            width: lp(b.column_gap, Some(width)),
+            height: lp(b.row_gap, height),
         },
-        grid_template_columns: template(&b.grid_columns),
-        grid_template_rows: template(&b.grid_rows),
+        grid_template_columns: template(&b.grid_columns, Some(width)),
+        grid_template_rows: template(&b.grid_rows, height),
         grid_auto_flow: if b.grid_auto_flow_column {
             GridAutoFlow::Column
         } else {

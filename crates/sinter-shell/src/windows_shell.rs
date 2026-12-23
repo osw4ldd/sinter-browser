@@ -30,7 +30,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND,
     D2D1_DASH_STYLE_SOLID, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LAYER_OPTIONS_NONE,
+    D2D1_LAYER_PARAMETERS, D2D1_LINE_JOIN_ROUND, D2D1_OPACITY_MASK_CONTENT_GRAPHICS,
     D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
     D2D1_STROKE_STYLE_PROPERTIES, D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory,
     ID2D1HwndRenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
@@ -2292,6 +2293,8 @@ impl App {
             t.scroll_y = t.scroll_y.clamp(0.0, max_scroll);
             t.set_layout(list.boxes.clone(), (vw, list.height));
         }
+        // Observers of newly laid out elements report from a timer.
+        self.arm_js_timer();
         // SAFETY: `target` is live; every call inside goes to live COM objects
         // owned by `self` or created in this scope.
         let result = unsafe {
@@ -2424,16 +2427,31 @@ impl App {
             let ox = 0.0;
             let dys = list.offsets(view);
             let c = R::new(0.0, 0.0, 0.0, view.height);
-            // Clips pushed so far; all are popped even when an item fails.
-            let mut clips = 0usize;
+            // Open clips and opacity groups (`true`); all are closed even when an
+            // item fails.
+            let mut open: Vec<bool> = Vec::new();
+            // Depth of nested groups inside an invisible one.
+            let mut invisible = 0usize;
             let res = (|| -> Result<()> {
                 for (item, dy) in list.items.iter().zip(&dys) {
                     let oy = dy - view.scroll_y;
                     match item {
+                        DisplayItem::PushOpacity { opacity }
+                            if invisible > 0 || *opacity <= 0.0 =>
+                        {
+                            invisible += 1;
+                        }
+                        DisplayItem::PopOpacity if invisible > 0 => invisible -= 1,
+                        _ if invisible > 0 => {}
+                        DisplayItem::PushOpacity { opacity } => {
+                            p.push_opacity(*opacity);
+                            open.push(true);
+                        }
+                        DisplayItem::PopOpacity | DisplayItem::PopClip => p.close(open.pop()),
                         DisplayItem::PushOffset { .. } | DisplayItem::PopOffset => {}
                         DisplayItem::PushClip { rect: r } => {
                             p.push_clip(R::new(ox + r.x, oy + r.y, r.width, r.height));
-                            clips += 1;
+                            open.push(false);
                         }
                         DisplayItem::Gradient {
                             rect: r,
@@ -2454,12 +2472,6 @@ impl App {
                                 *angle,
                                 &stops,
                             )?;
-                        }
-                        DisplayItem::PopClip => {
-                            if clips > 0 {
-                                p.pop_clip();
-                                clips -= 1;
-                            }
                         }
                         DisplayItem::Rect {
                             rect: r,
@@ -2500,11 +2512,21 @@ impl App {
                                 *width,
                             );
                         }
-                        DisplayItem::Image { rect: r, image, .. } => {
+                        DisplayItem::Image {
+                            rect: r,
+                            image,
+                            tint,
+                            ..
+                        } => {
                             if oy + r.y > c.bottom() || oy + r.y + r.height < c.y {
                                 continue;
                             }
                             let dst = R::new(ox + r.x, oy + r.y, r.width, r.height);
+                            if let Some(tint) = tint {
+                                let bmp = App::bitmap(bitmaps, p.target, &image.0)?;
+                                p.fill_mask(&bmp, &d2d_rect(dst), colors.resolve(*tint, t));
+                                continue;
+                            }
                             p.image(bitmaps, image, dst)?;
                         }
                         DisplayItem::Video {
@@ -2557,7 +2579,9 @@ impl App {
                 }
                 Ok(())
             })();
-            (0..clips).for_each(|_| p.pop_clip());
+            while let Some(group) = open.pop() {
+                p.close(Some(group));
+            }
             res?;
         }
         Ok(())
@@ -3014,6 +3038,43 @@ use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
 
 type BitmapCache = RefCell<HashMap<usize, (Weak<sinter_render::DecodedImage>, ID2D1Bitmap)>>;
 
+/// Fetches the images and web fonts a page refers to (headless rendering).
+fn load_resources(page: &mut sinter_render::Page) {
+    let wanted = page.take_image_requests();
+    let fetched: Vec<_> = std::thread::scope(|s| {
+        let jobs: Vec<_> = wanted
+            .chunks(wanted.len().div_ceil(6).max(1))
+            .map(|chunk| {
+                s.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|u| (u.clone(), crate::loader::fetch_image(u).ok()))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        jobs.into_iter()
+            .flat_map(|j| j.join().unwrap_or_default())
+            .collect()
+    });
+    for (u, img) in fetched {
+        page.set_image(&u, img);
+    }
+    let fonts: Vec<_> = std::thread::scope(|s| {
+        let jobs: Vec<_> = page
+            .take_font_requests()
+            .into_iter()
+            .map(|u| s.spawn(move || (u.clone(), crate::loader::fetch_font(&u).ok())))
+            .collect();
+        jobs.into_iter().filter_map(|j| j.join().ok()).collect()
+    });
+    for (u, data) in fonts {
+        if !page.set_font(&u, data) {
+            eprintln!("[font] {u}: not loaded");
+        }
+    }
+}
+
 /// Renders `url` without a window into a PNG at `out` (`width` CSS px wide, as
 /// tall as the page up to `max_height`). Scripts are not run. Used for checks
 /// that must not take over the screen.
@@ -3026,8 +3087,9 @@ fn run_scripts_headless(
     scripts: &sinter_js::PageScripts,
     viewport: (f32, f32),
     fonts: &Fonts,
-    profile: Option<&std::path::Path>,
+    options: &JsOptions,
 ) -> (media::Players, sinter_js::Realm) {
+    let profile = options.profile.as_deref();
     let before = page.layout(viewport.0, fonts);
     let mut realm = sinter_js::Realm::new(sinter_js::RealmOptions {
         url: url.to_owned(),
@@ -3051,7 +3113,11 @@ fn run_scripts_headless(
     // load event (frameworks run effects from 0 ms tasks); long timers are skipped.
     // Pages that poll never go idle, so the whole phase is capped as well.
     let window = std::time::Duration::from_millis(250);
-    let end = Instant::now() + std::time::Duration::from_secs(30);
+    let end = Instant::now() + std::time::Duration::from_secs(45);
+    // Like a window, lay out what scripts built: when they pause, and regularly while
+    // they are busy.
+    let relayout = std::time::Duration::from_secs(3);
+    let mut laid_out = Instant::now();
     // Media: wait for the first picture, then let started playback run a moment.
     const MEDIA_LOAD: std::time::Duration = std::time::Duration::from_secs(10);
     const MEDIA_PLAY: std::time::Duration = std::time::Duration::from_millis(500);
@@ -3060,8 +3126,9 @@ fn run_scripts_headless(
     let mut loading = 0u32;
     let mut seeking = std::collections::HashSet::new();
     let mut playing_until = None;
-    for _ in 0..256 {
+    loop {
         if Instant::now() >= end {
+            eprintln!("sinter: the page was still busy after 45 s");
             break;
         }
         let deadline = Instant::now() + window;
@@ -3080,21 +3147,29 @@ fn run_scripts_headless(
         let fetches = realm.take_fetches();
         let timers_due = realm.next_timer().is_some_and(|t| t <= deadline);
         let playing = playing_until.is_some_and(|t| Instant::now() < t);
-        if fetches.is_empty() && !timers_due {
+        let idle = fetches.is_empty() && !timers_due;
+        let mut msg = media_rx.try_recv().ok();
+        if msg.is_some() {
+            // Handled below.
+        } else if (idle || laid_out.elapsed() >= relayout) && page.refresh() {
+            let list = page.layout(viewport.0, fonts);
+            realm.set_layout(list.boxes.clone(), (0.0, 0.0), (viewport.0, list.height));
+            laid_out = Instant::now();
+        } else if idle {
             // Only media is left to wait for.
             let waiting = loading > 0 || !seeking.is_empty();
             if !waiting && !playing {
                 break;
             }
             let wait = if waiting { MEDIA_LOAD } else { window };
-            let Ok(msg) = media_rx.recv_timeout(wait) else {
-                if waiting {
-                    eprintln!("[media] no answer in {wait:?}");
-                    loading = 0;
-                    seeking.clear();
-                }
-                continue;
-            };
+            msg = media_rx.recv_timeout(wait).ok();
+            if msg.is_none() && waiting {
+                eprintln!("[media] no answer in {wait:?}");
+                loading = 0;
+                seeking.clear();
+            }
+        }
+        if let Some(msg) = msg {
             use sinter_media::player::PlayerEvent;
             if matches!(msg.event, PlayerEvent::Ready | PlayerEvent::Failed(_)) {
                 loading = loading.saturating_sub(1);
@@ -3111,7 +3186,6 @@ fn run_scripts_headless(
                     realm.media_event(page.document_mut(), node, load, ev);
                 }
             }
-            continue;
         }
         for req in fetches {
             let result = crate::loader::script_fetch(&req);
@@ -3124,6 +3198,13 @@ fn run_scripts_headless(
     {
         eprintln!("sinter: {}: {e}", path.display());
     }
+    if let Some(path) = &options.dom {
+        let doc = page.document_mut();
+        let html = doc.inner_html(sinter_dom::NodeId::ROOT);
+        if let Err(e) = std::fs::write(path, html) {
+            eprintln!("sinter: {}: {e}", path.display());
+        }
+    }
     page.refresh();
     (players, realm)
 }
@@ -3133,6 +3214,8 @@ fn run_scripts_headless(
 pub struct JsOptions {
     /// Where to write the script profile (`--js-profile`).
     pub profile: Option<std::path::PathBuf>,
+    /// Where to write the document as HTML once scripts ran (`--js-dom`).
+    pub dom: Option<std::path::PathBuf>,
 }
 
 pub fn screenshot(
@@ -3179,39 +3262,7 @@ pub fn screenshot(
     };
     let mut page = loaded.page;
     page.set_base_url(&loaded.location);
-    let wanted = page.take_image_requests();
-    let fetched: Vec<_> = std::thread::scope(|s| {
-        let jobs: Vec<_> = wanted
-            .chunks(wanted.len().div_ceil(6).max(1))
-            .map(|chunk| {
-                s.spawn(move || {
-                    chunk
-                        .iter()
-                        .map(|u| (u.clone(), crate::loader::fetch_image(u).ok()))
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        jobs.into_iter()
-            .flat_map(|j| j.join().unwrap_or_default())
-            .collect()
-    });
-    for (u, img) in fetched {
-        page.set_image(&u, img);
-    }
-    let fonts: Vec<_> = std::thread::scope(|s| {
-        let jobs: Vec<_> = page
-            .take_font_requests()
-            .into_iter()
-            .map(|u| s.spawn(move || (u.clone(), crate::loader::fetch_font(&u).ok())))
-            .collect();
-        jobs.into_iter().filter_map(|j| j.join().ok()).collect()
-    });
-    for (u, data) in fonts {
-        if !page.set_font(&u, data) {
-            eprintln!("[font] {u}: not loaded");
-        }
-    }
+    load_resources(&mut page);
     // SAFETY: COM initialization and factory creation on this thread; every COM
     // object below lives until the end of this block.
     unsafe {
@@ -3243,9 +3294,12 @@ pub fn screenshot(
                 &loaded.scripts,
                 (width, height),
                 &fonts,
-                js.profile.as_deref(),
+                &js,
             );
             (players, realm) = (ran.0, Some(ran.1));
+            // Scripts add images of their own.
+            load_resources(&mut page);
+            fonts.web.set_page_fonts(&fonts.dwrite, &page.web_fonts());
         }
         let list = page.layout(width, &fonts);
         let scroll_y = scroll.map_or(0.0, |s| s.clamp(0.0, (list.height - WINDOW_H).max(0.0)));
@@ -3570,6 +3624,58 @@ impl Painter<'_> {
     fn pop_clip(&self) {
         // SAFETY: only called to match an earlier `push_clip` on this target.
         unsafe { self.target.PopAxisAlignedClip() };
+    }
+
+    /// Fills `dst` with `color` where `mask` is opaque.
+    fn fill_mask(&self, mask: &ID2D1Bitmap, dst: &D2D_RECT_F, color: D2D1_COLOR_F) {
+        // SAFETY: `mask` belongs to this live target, `dst` is a local; the
+        // antialias mode, which the call requires to be aliased, is restored.
+        unsafe {
+            let mode = self.target.GetAntialiasMode();
+            self.target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+            self.brush.SetColor(&color);
+            self.target.FillOpacityMask(
+                mask,
+                self.brush,
+                D2D1_OPACITY_MASK_CONTENT_GRAPHICS,
+                Some(dst),
+                None,
+            );
+            self.target.SetAntialiasMode(mode);
+        }
+    }
+
+    /// Starts a group painted with `opacity`; needs a matching [`Painter::close`].
+    fn push_opacity(&self, opacity: f32) {
+        let all = D2D_RECT_F {
+            left: f32::MIN,
+            top: f32::MIN,
+            right: f32::MAX,
+            bottom: f32::MAX,
+        };
+        let params = D2D1_LAYER_PARAMETERS {
+            contentBounds: all,
+            geometricMask: std::mem::ManuallyDrop::new(None),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_ALIASED,
+            maskTransform: Matrix3x2::identity(),
+            opacity,
+            opacityBrush: std::mem::ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS_NONE,
+        };
+        // SAFETY: `params` is a local without interfaces to release; without a layer
+        // object Direct2D manages its own (Windows 8 and later). The caller balances
+        // this push with `close`.
+        unsafe { self.target.PushLayer(&params, None) };
+    }
+
+    /// Ends the innermost group (`true`) or clip (`false`).
+    fn close(&self, group: Option<bool>) {
+        match group {
+            // SAFETY: only called to match an earlier `push_opacity` on this target.
+            Some(true) => unsafe { self.target.PopLayer() },
+            Some(false) => self.pop_clip(),
+            None => {}
+        }
     }
 
     fn clip(&self, r: R, f: impl FnOnce(&Self) -> Result<()>) -> Result<()> {

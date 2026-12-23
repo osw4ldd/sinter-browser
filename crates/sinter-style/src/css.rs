@@ -4,6 +4,7 @@
 //! WebKit counterpart: `Source/WebCore/css/parser` (`CSSParser`, `CSSSelectorParser`).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use cssparser::{Parser, Token};
 
@@ -16,6 +17,7 @@ use crate::selector::{
 /// A component value with tokens owned (so rules outlive the source text).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
+    /// Lower-cased, except names of custom properties.
     Ident(String),
     Number(f32),
     /// Fraction: `50%` is `0.5`.
@@ -23,6 +25,7 @@ pub enum Value {
     Dimension(f32, String),
     Hash(String),
     Str(String),
+    /// Lower-cased name; plain parentheses have the name `""`.
     Function(String, Vec<Value>),
     Comma,
     Slash,
@@ -31,10 +34,12 @@ pub enum Value {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Declaration {
-    /// Lower-cased property name.
+    /// Lower-cased property name (custom properties keep their case).
     pub name: String,
     pub value: Vec<Value>,
     pub important: bool,
+    /// The value contains `var()` or `env()`.
+    pub uses_vars: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -45,6 +50,20 @@ pub struct Rule {
     pub media: Vec<Arc<MediaList>>,
     /// An `@font-face` rule (no selectors) instead of a style rule.
     pub font_face: Option<Arc<crate::fonts::FontFace>>,
+    /// The cascade layer (`a.b`), if any. A rule without selectors only declares it.
+    pub layer: Option<Arc<str>>,
+}
+
+impl Rule {
+    fn new(selectors: Vec<Selector>, declarations: Vec<Declaration>) -> Rule {
+        Rule {
+            selectors,
+            declarations,
+            media: Vec::new(),
+            font_face: None,
+            layer: None,
+        }
+    }
 }
 
 type PResult<T> = Result<T, cssparser::ParseError<()>>;
@@ -90,12 +109,7 @@ fn parse_rule_list(p: &mut Parser<'_>, out: &mut Vec<Rule>) {
                 prelude.clear();
                 let decls = p.parse_nested_block(|p| -> PResult<_> { Ok(parse_declarations(p)) });
                 if let (Some(selectors), Ok(declarations)) = (selectors, decls) {
-                    out.push(Rule {
-                        selectors,
-                        declarations,
-                        media: Vec::new(),
-                        font_face: None,
-                    });
+                    out.push(Rule::new(selectors, declarations));
                 }
             }
             Token::CDO | Token::CDC => {}
@@ -138,9 +152,44 @@ fn parse_at_rule(p: &mut Parser<'_>, name: &str, out: &mut Vec<Rule>) {
             Err(_) => return,
         };
         match tok {
-            Token::Semicolon => return,
+            Token::Semicolon => {
+                if name == "layer" {
+                    let names = p.slice_from(start).trim_end_matches(';').to_owned();
+                    out.extend(names.split(',').map(|n| Rule {
+                        layer: Some(n.trim().into()),
+                        ..Rule::new(Vec::new(), Vec::new())
+                    }));
+                }
+                return;
+            }
             Token::CurlyBracketBlock => {
-                if name == "media" {
+                if name == "supports" {
+                    let prelude = p.slice_from(start).trim_end_matches('{');
+                    if crate::supports::condition(prelude) {
+                        let _ = p.parse_nested_block(|p| -> PResult<_> {
+                            parse_rule_list(p, out);
+                            Ok(())
+                        });
+                    }
+                } else if name == "layer" {
+                    static UNNAMED: AtomicU32 = AtomicU32::new(0);
+                    let mut layer = p.slice_from(start).trim_end_matches('{').trim().to_owned();
+                    if layer.is_empty() {
+                        layer = format!("<{}>", UNNAMED.fetch_add(1, Ordering::Relaxed));
+                    }
+                    let mut inner = vec![Rule::new(Vec::new(), Vec::new())];
+                    let _ = p.parse_nested_block(|p| -> PResult<_> {
+                        parse_rule_list(p, &mut inner);
+                        Ok(())
+                    });
+                    out.extend(inner.into_iter().map(|r| Rule {
+                        layer: Some(match r.layer {
+                            Some(l) => format!("{layer}.{l}").into(),
+                            None => layer.as_str().into(),
+                        }),
+                        ..r
+                    }));
+                } else if name == "media" {
                     let prelude = p.slice_from(start).trim_end_matches('{');
                     let media = Arc::new(MediaList::parse(prelude));
                     let mut inner = Vec::new();
@@ -160,10 +209,8 @@ fn parse_at_rule(p: &mut Parser<'_>, name: &str, out: &mut Vec<Rule>) {
                         .and_then(|d| crate::fonts::FontFace::from_declarations(&d))
                     {
                         out.push(Rule {
-                            selectors: Vec::new(),
-                            declarations: Vec::new(),
-                            media: Vec::new(),
                             font_face: Some(Arc::new(face)),
+                            ..Rule::new(Vec::new(), Vec::new())
                         });
                     }
                 }
@@ -430,19 +477,23 @@ fn parse_nth(s: &str) -> Option<(i32, i32)> {
 }
 
 fn token_to_value(p: &mut Parser<'_>, tok: Token<'_>) -> Option<Value> {
-    Some(match tok {
+    Some(match &tok {
+        Token::Ident(s) if s.starts_with("--") => Value::Ident(s.to_string()),
         Token::Ident(s) => Value::Ident(s.to_ascii_lowercase()),
-        Token::Number { value, .. } => Value::Number(value),
-        Token::Percentage { unit_value, .. } => Value::Percentage(unit_value),
-        Token::Dimension { value, unit, .. } => Value::Dimension(value, unit.to_ascii_lowercase()),
+        Token::Number { value, .. } => Value::Number(*value),
+        Token::Percentage { unit_value, .. } => Value::Percentage(*unit_value),
+        Token::Dimension { value, unit, .. } => Value::Dimension(*value, unit.to_ascii_lowercase()),
         Token::Hash(s) | Token::IDHash(s) => Value::Hash(s.to_string()),
         Token::QuotedString(s) => Value::Str(s.to_string()),
         Token::UnquotedUrl(s) => Value::Function("url".into(), vec![Value::Str(s.to_string())]),
         Token::Comma => Value::Comma,
         Token::Delim('/') => Value::Slash,
-        Token::Delim(c) => Value::Delim(c),
-        Token::Function(name) => {
-            let name = name.to_ascii_lowercase();
+        Token::Delim(c) => Value::Delim(*c),
+        Token::Function(_) | Token::ParenthesisBlock => {
+            let name = match &tok {
+                Token::Function(name) => name.to_ascii_lowercase(),
+                _ => String::new(),
+            };
             let args = p
                 .parse_nested_block(|p| -> PResult<_> {
                     let mut v = Vec::new();
@@ -466,6 +517,7 @@ fn parse_declarations(p: &mut Parser<'_>) -> Vec<Declaration> {
     loop {
         // name
         let name = match p.next() {
+            Ok(Token::Ident(n)) if n.starts_with("--") => n.to_string(),
             Ok(Token::Ident(n)) => n.to_ascii_lowercase(),
             Ok(Token::Semicolon) => continue,
             Ok(_) => {
@@ -499,15 +551,71 @@ fn parse_declarations(p: &mut Parser<'_>) -> Vec<Declaration> {
         if important {
             value.truncate(value.len() - 2);
         }
-        if !value.is_empty() {
-            out.push(Declaration {
+        // Only custom properties may be empty (`--gap: ;`).
+        if value.is_empty() && !name.starts_with("--") {
+            continue;
+        }
+        let uses_vars = crate::vars::uses_vars(&value);
+        if !uses_vars {
+            crate::calc::simplify(&mut value);
+        }
+        push_physical(
+            &mut out,
+            Declaration {
                 name,
                 value,
                 important,
-            });
-        }
+                uses_vars,
+            },
+        );
     }
     out
+}
+
+/// Adds a declaration, with flow-relative properties (`margin-inline`) turned into the
+/// physical ones they mean in horizontal left-to-right text, the only writing mode.
+fn push_physical(out: &mut Vec<Declaration>, d: Declaration) {
+    let mut push = |name: String, value: Vec<Value>| {
+        out.push(Declaration {
+            name,
+            value,
+            ..d.clone()
+        });
+    };
+    for (logical, physical) in [("inline-size", "width"), ("block-size", "height")] {
+        if let Some(prefix) = d.name.strip_suffix(logical)
+            && matches!(prefix, "" | "min-" | "max-")
+        {
+            return push(format!("{prefix}{physical}"), d.value.clone());
+        }
+    }
+    for (axis, start, end) in [("-inline", "left", "right"), ("-block", "top", "bottom")] {
+        let Some((base, rest)) = d.name.split_once(axis) else {
+            continue;
+        };
+        if !matches!(base, "margin" | "padding" | "inset" | "border") {
+            continue;
+        }
+        let side = |s: &str, detail: &str| match base {
+            "inset" => s.to_owned(),
+            _ => format!("{base}-{s}{detail}"),
+        };
+        if let Some(detail) = rest.strip_prefix("-start") {
+            return push(side(start, detail), d.value.clone());
+        }
+        if let Some(detail) = rest.strip_prefix("-end") {
+            return push(side(end, detail), d.value.clone());
+        }
+        // Both sides: one value for both, or one each. `border-inline` is a shorthand
+        // whose whole value goes to each side.
+        let (a, b) = match d.value.as_slice() {
+            [a, b] if base != "border" || !rest.is_empty() => (vec![a.clone()], vec![b.clone()]),
+            v => (v.to_vec(), v.to_vec()),
+        };
+        push(side(start, rest), a);
+        return push(side(end, rest), b);
+    }
+    out.push(d);
 }
 
 fn skip_to_semicolon(p: &mut Parser<'_>) {
@@ -559,6 +667,40 @@ mod tests {
             .filter(|r| r.media.iter().all(|m| m.matches(vp)))
             .collect();
         assert_eq!((rules.len(), live.len()), (3, 1));
+    }
+
+    #[test]
+    fn supports_and_layer_blocks() {
+        let rules = parse_stylesheet(
+            "@supports (display: grid) { a {} } @supports (display: banana) { b {} } \
+             @layer base, theme; @layer theme { c {} @layer x { d {} } } @layer { e {} }",
+        );
+        let layers: Vec<_> = rules
+            .iter()
+            .filter(|r| !r.selectors.is_empty())
+            .map(|r| r.layer.as_deref().unwrap_or("-"))
+            .collect();
+        assert_eq!(layers[..3], ["-", "theme", "theme.x"]);
+        assert!(layers[3].starts_with('<'));
+    }
+
+    #[test]
+    fn flow_relative_properties_become_physical() {
+        let names = |css: &str| {
+            parse_declaration_list(css)
+                .into_iter()
+                .map(|d| format!("{}:{:?}", d.name, d.value))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names("margin-inline: 1px 2px; padding-block-start: 3px"),
+            names("margin-left: 1px; margin-right: 2px; padding-top: 3px")
+        );
+        assert_eq!(
+            names("inset-inline: 0; max-inline-size: 9px; border-inline-end-width: 1px"),
+            names("left: 0; right: 0; max-width: 9px; border-right-width: 1px")
+        );
+        assert_eq!(names("display: inline-block").len(), 1);
     }
 
     #[test]
