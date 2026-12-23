@@ -1767,3 +1767,37 @@ fn regexp_literals_share_no_state() {
     );
     assert_eq!(got, "false,1,0,true,false");
 }
+
+#[test]
+fn scripts_move_the_focus() {
+    let (mut r, mut d) =
+        realm("<body><input id=a><input id=b><p id=p>x</p><button id=off disabled>y</button>");
+    ev(
+        &mut r,
+        &mut d,
+        "var log = [];
+         for (const t of ['focus', 'blur', 'focusin', 'focusout'])
+           for (const e of document.querySelectorAll('input'))
+             e.addEventListener(t, ev => log.push(ev.type + ' ' + e.id));
+         var a = document.getElementById('a'), b = document.getElementById('b');",
+    );
+    let b = d.element_by_id("b").unwrap();
+    ev(
+        &mut r,
+        &mut d,
+        "a.focus(); a.focus(); document.getElementById('p').focus();
+         document.getElementById('off').focus();
+         log.push(document.activeElement.id); b.focus(); b.blur();
+         log.push(document.activeElement.tagName); b.focus();",
+    );
+    assert_eq!(r.take_focus(), Some(Some(b)));
+    assert_eq!(r.take_focus(), None);
+    // The user leaves the field.
+    r.fire(&mut d, b, "blur", false);
+    assert_eq!(r.take_focus(), None, "the embedder knows");
+    assert_eq!(
+        ev(&mut r, &mut d, "log.join()"),
+        "focus a,focusin a,a,blur a,focusout a,focus b,focusin b,blur b,focusout b,BODY,\
+         focus b,focusin b,blur b,focusout b"
+    );
+}

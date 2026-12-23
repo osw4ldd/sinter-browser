@@ -38,7 +38,8 @@ pub enum Activation {
     Unsupported(&'static str),
 }
 
-fn is_text_input(doc: &Document, el: NodeId) -> bool {
+/// Whether `el` is a field that text is typed into.
+pub fn is_text_input(doc: &Document, el: NodeId) -> bool {
     match doc.local_name(el) {
         Some("textarea") => true,
         Some("input") => !matches!(

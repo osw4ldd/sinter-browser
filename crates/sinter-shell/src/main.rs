@@ -22,6 +22,7 @@ mod media_source;
 mod scroll;
 mod settings;
 mod site_icons;
+mod tab_strip;
 mod textfield;
 #[cfg(windows)]
 mod web_fonts;

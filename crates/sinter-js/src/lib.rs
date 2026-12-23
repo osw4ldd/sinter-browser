@@ -258,6 +258,8 @@ impl Realm {
             scroll: (0.0, 0.0),
             page_size: options.viewport,
             scroll_request: None,
+            focused: None,
+            focus_request: None,
             media_watches: Vec::new(),
             media: media_element::State::default(),
             mutation_observers: Vec::new(),
@@ -688,22 +690,107 @@ impl Realm {
         self.host.borrow_mut().scroll_request.take()
     }
 
+    /// Focus change by `focus()` or `blur()`: the element that has it now, if any. Its
+    /// events have been fired.
+    pub fn take_focus(&mut self) -> Option<Option<NodeId>> {
+        self.host.borrow_mut().focus_request.take()
+    }
+
     /// Fires a trusted event of type `ty` at `target` (form `input`, `change`,
-    /// `submit`, `focus`, `blur`, …). `focus`/`blur` do not bubble, others do.
+    /// `submit`, …). `focus` and `blur` move the focus and do not bubble, others do.
     /// Returns `false` if a listener called `preventDefault()`.
     pub fn fire(&mut self, doc: &mut Document, target: NodeId, ty: &str, cancelable: bool) -> bool {
-        let bubbles = !matches!(ty, "focus" | "blur" | "load" | "error");
         self.enter_as(doc, Some(("event", ty)), |ctx| {
-            let ev = events::make_event(ctx, ty, bubbles, cancelable, true);
-            match events::dispatch(ctx, Target::Node(target), &ev) {
-                Ok(v) => v,
-                Err(e) => {
-                    report(ctx, &e);
-                    true
+            let focused = host(ctx).borrow().focused;
+            match ty {
+                "focus" => move_focus(ctx, Some(target)),
+                "blur" if focused == Some(target) => move_focus(ctx, None),
+                "blur" => {}
+                _ => {
+                    let bubbles = !matches!(ty, "load" | "error");
+                    return fire_trusted(ctx, target, ty, bubbles, cancelable);
                 }
             }
+            true
         })
     }
+}
+
+fn fire_trusted(
+    ctx: &mut Context,
+    target: NodeId,
+    ty: &str,
+    bubbles: bool,
+    cancelable: bool,
+) -> bool {
+    let ev = events::make_event(ctx, ty, bubbles, cancelable, true);
+    match events::dispatch(ctx, Target::Node(target), &ev) {
+        Ok(v) => v,
+        Err(e) => {
+            report(ctx, &e);
+            true
+        }
+    }
+}
+
+/// Moves the focus to `to` (`None`: to the body) and fires the events for it.
+fn move_focus(ctx: &mut Context, to: Option<NodeId>) {
+    let old = std::mem::replace(&mut host(ctx).borrow_mut().focused, to);
+    if old == to {
+        return;
+    }
+    if let Some(old) = old {
+        fire_trusted(ctx, old, "blur", false, false);
+        fire_trusted(ctx, old, "focusout", true, false);
+    }
+    // A listener may have moved the focus on.
+    if let Some(new) = to.filter(|_| host(ctx).borrow().focused == to) {
+        fire_trusted(ctx, new, "focus", false, false);
+        fire_trusted(ctx, new, "focusin", true, false);
+    }
+}
+
+/// `element.focus()`.
+pub(crate) fn script_focus(ctx: &mut Context, el: NodeId) {
+    if host::with_doc(ctx, |d| is_focusable(d, el)) {
+        move_focus(ctx, Some(el));
+        let h = host(ctx);
+        let mut h = h.borrow_mut();
+        h.focus_request = Some(h.focused);
+    }
+}
+
+/// `element.blur()`.
+pub(crate) fn script_blur(ctx: &mut Context, el: NodeId) {
+    if host(ctx).borrow().focused == Some(el) {
+        move_focus(ctx, None);
+        let h = host(ctx);
+        let mut h = h.borrow_mut();
+        h.focus_request = Some(h.focused);
+    }
+}
+
+/// Whether `el` can have the focus (HTML "focusable area", without looking at its boxes).
+fn is_focusable(d: &Document, el: NodeId) -> bool {
+    if !d.is_connected(el) {
+        return false;
+    }
+    let control = match d.local_name(el) {
+        Some("input") => !d
+            .attr(el, "type")
+            .is_some_and(|t| t.eq_ignore_ascii_case("hidden")),
+        Some("textarea" | "select" | "button") => true,
+        Some("a" | "area") if d.attr(el, "href").is_some() => return true,
+        Some("iframe" | "summary") => return true,
+        _ => false,
+    };
+    if control {
+        return d.attr(el, "disabled").is_none();
+    }
+    d.attr(el, "tabindex")
+        .is_some_and(|t| t.trim().parse::<i32>().is_ok())
+        || d.attr(el, "contenteditable")
+            .is_some_and(|c| !c.eq_ignore_ascii_case("false"))
 }
 
 /// Dispatches a trusted click and performs the link activation default action.

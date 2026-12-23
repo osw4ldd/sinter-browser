@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use sinter_dom::Document;
@@ -118,6 +119,8 @@ pub struct Tab {
     pub measurer: Option<Measurer>,
     /// Load id that produced the shown page (routes late fetch results).
     pub page_id: u64,
+    /// Tells this tab from all others, also after it moved or loaded another page.
+    pub id: u64,
 }
 
 /// What a script entry asks the embedder to do.
@@ -131,9 +134,13 @@ pub struct JsEffects {
     pub fetches: Vec<FetchRequest>,
     /// Document scroll offset a script asked for.
     pub scroll: Option<f32>,
+    /// Focus change by a script: the element that has it now, if any.
+    pub focus: Option<Option<NodeId>>,
     /// Work for the page's media players.
     pub media: Vec<MediaCommand>,
 }
+
+static NEXT_TAB: AtomicU64 = AtomicU64::new(1);
 
 impl Tab {
     fn new(url: String) -> Self {
@@ -152,6 +159,7 @@ impl Tab {
             realm: None,
             measurer: None,
             page_id: 0,
+            id: NEXT_TAB.fetch_add(1, Ordering::Relaxed),
         }
     }
 
@@ -217,6 +225,7 @@ impl Tab {
             history: realm.take_history(),
             fetches: realm.take_fetches(),
             scroll: realm.take_scroll().map(|(_, y)| y),
+            focus: realm.take_focus(),
             media: realm.take_media(),
         }
     }

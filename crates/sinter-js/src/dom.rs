@@ -1406,8 +1406,14 @@ pub(crate) fn node_proto(ctx: &mut Context) -> JsObject {
         crate::click(ctx, id);
         Ok(JsValue::undefined())
     });
-    method(ctx, &p, "focus", 0, |_, _, _| Ok(JsValue::undefined()));
-    method(ctx, &p, "blur", 0, |_, _, _| Ok(JsValue::undefined()));
+    method(ctx, &p, "focus", 0, |ctx, id, _| {
+        crate::script_focus(ctx, id);
+        Ok(JsValue::undefined())
+    });
+    method(ctx, &p, "blur", 0, |ctx, id, _| {
+        crate::script_blur(ctx, id);
+        Ok(JsValue::undefined())
+    });
     crate::geometry::install_element(ctx, &p);
     p
 }
@@ -1640,7 +1646,12 @@ pub(crate) fn document_proto(ctx: &mut Context, node_proto: &JsObject) -> JsObje
         &p,
         "activeElement",
         |ctx, id| {
-            let n = with_doc(ctx, |d| head_or_body(d, id, "body"));
+            let focused = host(ctx).borrow().focused;
+            let n = with_doc(ctx, |d| {
+                focused
+                    .filter(|&f| d.is_connected(f))
+                    .or_else(|| head_or_body(d, id, "body"))
+            });
             Ok(wrap_opt(ctx, n))
         },
         None,

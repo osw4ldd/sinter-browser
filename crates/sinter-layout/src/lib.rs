@@ -132,6 +132,8 @@ pub enum BoxKind {
         scroller: bool,
         /// `opacity` of the box and everything in it.
         opacity: f32,
+        /// Whether the pointer can hit the box itself.
+        hit: bool,
         /// Generating element (`None` for anonymous boxes).
         node: Option<NodeId>,
     },
@@ -143,9 +145,15 @@ pub enum BoxKind {
         link: Option<NodeId>,
         /// Text node (or list item, for markers) the run comes from.
         node: Option<NodeId>,
+        /// Whether the pointer can hit the run.
+        hit: bool,
     },
     /// Content box of a replaced image element.
-    Image { node: NodeId },
+    Image {
+        node: NodeId,
+        /// Whether the pointer can hit the image.
+        hit: bool,
+    },
 }
 
 /// How a box follows scrolling (CSS Positioned Layout 3 §2).
@@ -170,6 +178,11 @@ pub struct LayoutBox {
     pub rect: Rect,
     pub kind: BoxKind,
     pub children: Vec<LayoutBox>,
+}
+
+/// Whether the pointer can hit boxes of this style; transparent ones count.
+fn can_hit(s: &ComputedStyle) -> bool {
+    s.visible && s.pointer_events
 }
 
 fn translate(b: &mut LayoutBox, dx: f32, dy: f32) {
@@ -973,7 +986,10 @@ impl<'e, 't> Ctx<'e, 't> {
                             width: cw,
                             height: ch,
                         },
-                        kind: BoxKind::Image { node: *node },
+                        kind: BoxKind::Image {
+                            node: *node,
+                            hit: can_hit(&b.style),
+                        },
                         children: Vec::new(),
                     });
                 }
@@ -1031,6 +1047,7 @@ impl<'e, 't> Ctx<'e, 't> {
                         underline: false,
                         link: None,
                         node: b.node,
+                        hit: can_hit(&b.style),
                     },
                     children: Vec::new(),
                 },
@@ -1077,6 +1094,7 @@ impl<'e, 't> Ctx<'e, 't> {
                     (b.style.opacity < 1.0).then_some(0)
                 },
                 opacity: b.style.opacity,
+                hit: can_hit(&b.style),
                 anchor: match b.boxes().position {
                     Position::Fixed if !b.is_document => Anchor::Viewport,
                     Position::Sticky => {
@@ -1432,6 +1450,7 @@ impl<'e, 't> Ctx<'e, 't> {
                         anchor: Anchor::Flow,
                         scroller: false,
                         opacity: 1.0,
+                        hit: can_hit(s),
                         node: Some(d.node),
                     },
                     children: Vec::new(),
@@ -1456,6 +1475,7 @@ impl<'e, 't> Ctx<'e, 't> {
                         underline: r.style.underline,
                         link: r.style.link,
                         node: Some(r.node),
+                        hit: can_hit(r.style),
                     },
                     children: Vec::new(),
                 });
@@ -1946,7 +1966,7 @@ mod tests {
         fn walk(b: &LayoutBox, doc: &Document, out: &mut HashMap<String, Rect>) {
             let node = match &b.kind {
                 BoxKind::Block { node, .. } => *node,
-                BoxKind::Image { node } => Some(*node),
+                BoxKind::Image { node, .. } => Some(*node),
                 BoxKind::Text { .. } => None,
             };
             if let Some(id) = node.and_then(|n| doc.attr(n, "id")) {
@@ -2150,7 +2170,7 @@ mod tests {
         );
         let mut float = None;
         fn find(b: &LayoutBox, doc: &Document, out: &mut Option<Rect>) {
-            if let BoxKind::Image { node } = b.kind
+            if let BoxKind::Image { node, .. } = b.kind
                 && doc.attr(node, "class") == Some("float")
             {
                 *out = Some(b.rect);

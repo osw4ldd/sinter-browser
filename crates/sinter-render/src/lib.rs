@@ -34,7 +34,7 @@ pub enum DisplayItem {
         color: Color,
         /// Corner radius in px (0 = square).
         radius: f32,
-        /// Element whose box this paints (hit testing).
+        /// Element whose box this paints.
         node: Option<NodeId>,
     },
     /// Rounded border stroked inside `rect` (square borders are `Rect` sides).
@@ -54,6 +54,14 @@ pub enum DisplayItem {
         link: Option<NodeId>,
         /// Text node the run comes from (hit testing).
         node: Option<NodeId>,
+        /// Whether the pointer can hit the run.
+        hit: bool,
+    },
+    /// Paints nothing: the box of `node`, which the pointer can hit whether or not
+    /// anything of it is visible.
+    Hit {
+        rect: Rect,
+        node: NodeId,
     },
     /// Decoded image scaled into `rect`.
     Image {
@@ -608,7 +616,13 @@ fn paint_flow<'b>(
 /// The box's own background, borders, text run or image.
 fn paint_self(b: &LayoutBox, images: Images<'_>, out: &mut Vec<DisplayItem>) {
     match &b.kind {
-        BoxKind::Image { node } => {
+        BoxKind::Image { node, hit } => {
+            if *hit {
+                out.push(DisplayItem::Hit {
+                    rect: b.rect,
+                    node: *node,
+                });
+            }
             if let Some(poster) = (images.video)(*node) {
                 out.push(DisplayItem::Video {
                     rect: b.rect,
@@ -633,9 +647,13 @@ fn paint_self(b: &LayoutBox, images: Images<'_>, out: &mut Vec<DisplayItem>) {
             border_color: c,
             radius,
             node,
+            hit,
             background_image,
             ..
         } => {
+            if let Some(node) = node.filter(|_| *hit) {
+                out.push(DisplayItem::Hit { rect: b.rect, node });
+            }
             if !background.is_transparent() {
                 out.push(DisplayItem::Rect {
                     rect: b.rect,
@@ -711,6 +729,7 @@ fn paint_self(b: &LayoutBox, images: Images<'_>, out: &mut Vec<DisplayItem>) {
             underline,
             link,
             node,
+            hit,
         } => out.push(DisplayItem::Text {
             rect: b.rect,
             text: text.clone(),
@@ -719,6 +738,7 @@ fn paint_self(b: &LayoutBox, images: Images<'_>, out: &mut Vec<DisplayItem>) {
             underline: *underline,
             link: *link,
             node: *node,
+            hit: *hit,
         }),
     }
 }
@@ -1072,8 +1092,8 @@ impl Page {
             .collect()
     }
 
-    /// Element painted at document point (`x`, `y`): the topmost text run's parent
-    /// element or box, else `<body>`.
+    /// Element at document point (`x`, `y`): the topmost text run's parent element or
+    /// box, seen or not, else `<body>`.
     pub fn element_at(
         &self,
         list: &DisplayList,
@@ -1088,15 +1108,15 @@ impl Page {
             .find_map(|(x, y, item)| match item {
                 DisplayItem::Text {
                     rect,
-                    node: Some(n),
+                    node: Some(node),
+                    hit: true,
                     ..
                 }
-                | DisplayItem::Rect {
-                    rect,
-                    node: Some(n),
-                    ..
-                } if contains(rect, x, y) => Some(*n),
-                DisplayItem::Video { rect, node, .. } if contains(rect, x, y) => Some(*node),
+                | DisplayItem::Hit { rect, node }
+                    if contains(rect, x, y) =>
+                {
+                    Some(*node)
+                }
                 _ => None,
             });
         // Text runs report their text node; events target its parent element.
@@ -1206,19 +1226,19 @@ impl Page {
         self.doc.attr(link, "href")
     }
 
-    /// `href` of the link painted at document point (`x`, `y`), if any.
+    /// `href` of the link at document point (`x`, `y`), if any: that of the element
+    /// there or its nearest ancestor with one.
     pub fn link_at(&self, list: &DisplayList, x: f32, y: f32, view: &View<'_>) -> Option<&str> {
-        list.hittable(x, y, view)
-            .into_iter()
-            .rev()
-            .find_map(|(x, y, item)| match item {
-                DisplayItem::Text {
-                    rect,
-                    link: Some(l),
-                    ..
-                } if contains(rect, x, y) => self.href(*l),
-                _ => None,
-            })
+        let mut at = self.element_at(list, x, y, view);
+        while let Some(el) = at {
+            if matches!(self.doc.local_name(el), Some("a" | "area"))
+                && let Some(href) = self.href(el)
+            {
+                return Some(href);
+            }
+            at = self.doc.parent_element(el);
+        }
+        None
     }
 
     fn layout_boxes(&self, viewport_width: f32, measurer: &dyn TextMeasurer) -> (LayoutBox, Boxes) {
@@ -1277,7 +1297,7 @@ fn union(out: &mut HashMap<NodeId, [f32; 4]>, node: NodeId, r: &sinter_layout::R
 fn element_boxes(root: &LayoutBox, doc: &Document) -> HashMap<NodeId, [f32; 4]> {
     fn blocks(b: &LayoutBox, out: &mut HashMap<NodeId, [f32; 4]>) {
         match &b.kind {
-            BoxKind::Block { node: Some(n), .. } | BoxKind::Image { node: n } => {
+            BoxKind::Block { node: Some(n), .. } | BoxKind::Image { node: n, .. } => {
                 union(out, *n, &b.rect);
             }
             _ => {}
@@ -1334,10 +1354,12 @@ mod tests {
     #[test]
     fn hello_world_pipeline() {
         let list = render_html("<h1>Hello, sinter!</h1>", 800.0, &ApproxMeasurer);
-        assert_eq!(list.items.len(), 1);
+        let painted = |i: &&DisplayItem| !matches!(i, DisplayItem::Hit { .. });
+        let painted: Vec<_> = list.items.iter().filter(painted).collect();
+        assert_eq!(painted.len(), 1);
         let DisplayItem::Text {
             text, font, color, ..
-        } = &list.items[0]
+        } = painted[0]
         else {
             panic!()
         };
@@ -1703,14 +1725,46 @@ mod tests {
             .iter()
             .position(|i| matches!(i, DisplayItem::PushClip { .. }))
             .expect("clip");
-        assert!(matches!(list.items[clip + 1], DisplayItem::Text { .. }));
-        assert!(matches!(list.items[clip + 2], DisplayItem::PopClip));
+        let clipped = list.items[clip + 1..]
+            .iter()
+            .take_while(|i| !matches!(i, DisplayItem::PopClip));
+        let texts = clipped.filter(|i| matches!(i, DisplayItem::Text { .. }));
+        assert_eq!(texts.count(), 1);
         // Text outside the 5px clip is not hit.
         assert!(
             list.hittable(1.0, 47.0, &View::default())
                 .iter()
                 .all(|(_, _, i)| !matches!(i, DisplayItem::Text { .. }))
         );
+    }
+
+    #[test]
+    fn the_pointer_hits_boxes_that_paint_nothing() {
+        let page = Page::new(
+            "<style>body { margin: 0 } div, a { display: block; position: relative; height: 20px }
+             .over { position: absolute; inset: 0 }</style>
+             <a id=icon href=/search><span id=glyph class=over></span></a>
+             <div><input id=check type=checkbox class=over style='opacity: 0'></div>
+             <a id=below href=/below>text<i class=over style='pointer-events: none'></i></a>
+             <a id=seen href=/seen>text<i class=over style='visibility: hidden'></i></a>
+             <div style='pointer-events: none'><b id=back class=over style='pointer-events: auto'></b></div>
+             <a href=/covered>text<b id=cover class=over></b></a>",
+        );
+        let list = page.layout(400.0, &ApproxMeasurer);
+        let at = |line: f32| {
+            let y = line * 20.0 + 10.0;
+            let el = page.element_at(&list, 5.0, y, &View::default());
+            (
+                el.and_then(|e| page.document().attr(e, "id")),
+                page.link_at(&list, 5.0, y, &View::default()),
+            )
+        };
+        assert_eq!(at(0.0), (Some("glyph"), Some("/search")));
+        assert_eq!(at(1.0), (Some("check"), None));
+        assert_eq!(at(2.0), (Some("below"), Some("/below")));
+        assert_eq!(at(3.0), (Some("seen"), Some("/seen")));
+        assert_eq!(at(4.0), (Some("back"), None));
+        assert_eq!(at(5.0), (Some("cover"), Some("/covered")));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Tabs in the real window, never shown, driven by the messages Windows sends.
+//! Tabs and clicks in the real window, never shown, driven by the messages Windows sends.
 
 use std::path::Path;
 
@@ -59,12 +59,96 @@ fn picture(app: &mut App, out: &Path) -> Result<()> {
     save_png(&wic, &bitmap, size, out)
 }
 
+/// Paints until the tabs have reached their places.
+fn settle(app: &mut App) {
+    let end = Instant::now() + std::time::Duration::from_secs(10);
+    app.paint().unwrap();
+    while app.tab_strip.is_moving() {
+        assert!(Instant::now() < end, "still moving");
+        std::thread::sleep(std::time::Duration::from_millis(8));
+        app.paint().unwrap();
+    }
+}
+
+/// With `SINTER_PICTURES` set to a folder, also saves pictures of the movement there.
+#[test]
+fn tabs_move_when_one_opens_or_closes() {
+    let mut app = window("<title>First page</title><p>Hello</p>");
+    app.reduce_motion = false;
+    settle(&mut app);
+    let pictures = std::env::var_os("SINTER_PICTURES");
+    let run = |app: &mut App, name: &str| {
+        let (start, mut frames) = (Instant::now(), 0);
+        app.paint().unwrap();
+        assert!(app.tab_strip.is_moving(), "{name}");
+        while app.tab_strip.is_moving() {
+            assert!(start.elapsed().as_secs() < 10, "{name}: still moving");
+            std::thread::sleep(std::time::Duration::from_millis(16));
+            app.paint().unwrap();
+            if let Some(dir) = &pictures {
+                let file = Path::new(dir).join(format!("move-{name}-{frames:02}.png"));
+                picture(app, &file).unwrap();
+            }
+            frames += 1;
+        }
+        assert!(frames > 2, "{name}: {frames} frames");
+        println!("{name}: {frames} frames in {:?}", start.elapsed());
+    };
+    click(&app, app.chrome().new_tab.center());
+    run(&mut app, "open");
+    click(&app, app.chrome().new_tab.center());
+    run(&mut app, "open-third");
+    click(&app, app.chrome().tabs[1].close.center());
+    run(&mut app, "close-middle");
+    click(&app, app.chrome().tabs[1].close.center());
+    run(&mut app, "close");
+    assert_eq!(app.tab_strip.tabs().len(), 1);
+
+    app.reduce_motion = true;
+    click(&app, app.chrome().new_tab.center());
+    app.paint().unwrap();
+    assert!(!app.tab_strip.is_moving(), "reduced motion");
+    // SAFETY: the window was created by this thread; `app` is dropped after it.
+    unsafe { DestroyWindow(app.hwnd) }.unwrap();
+}
+
+/// A window that shows `html` at `https://one.example/`.
+fn window(html: &str) -> Box<App> {
+    let (browser, load) = Browser::new("https://one.example/".to_owned());
+    let settings = Settings::default();
+    let mut app = create(browser, settings, None, String::new(), Default::default()).unwrap();
+    app.on_loaded(LoadedMsg {
+        id: load.id,
+        location: load.url,
+        page: sinter_render::Page::new(html),
+        diag: None,
+        scripts: sinter_js::PageScripts::default(),
+    });
+    app.paint().unwrap();
+    app
+}
+
+/// Pressing the button restyles such a page before the click is handled.
+#[test]
+fn links_work_on_pages_with_active_styles() {
+    let app = window(
+        "<style>body { margin: 0 } a { display: block; height: 40px } a:active { color: red }
+         </style><a href=/next>next</a>",
+    );
+    let c = app.chrome().content;
+    click(&app, (c.x + 10.0, c.y + 10.0));
+    assert_eq!(app.browser.tab().url(), "https://one.example/next");
+    // SAFETY: the window was created by this thread; `app` is dropped after it.
+    unsafe { DestroyWindow(app.hwnd) }.unwrap();
+}
+
 /// With `SINTER_PICTURES` set to a folder, also saves pictures of the window there.
 #[test]
 fn other_tabs_stay_visible_and_every_tab_closes() {
     let pictures = std::env::var_os("SINTER_PICTURES");
     for (scheme, appearance) in [("light", Appearance::Light), ("dark", Appearance::Dark)] {
         let shot = |app: &mut App, name: &str| {
+            settle(app);
             if let Some(dir) = &pictures {
                 let file = Path::new(dir).join(format!("tabs-{scheme}-{name}.png"));
                 picture(app, &file).unwrap();

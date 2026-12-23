@@ -188,6 +188,8 @@ pub struct ComputedStyle {
     pub underline: bool,
     /// `visibility: visible` (inherited); hidden boxes keep their space but do not paint.
     pub visible: bool,
+    /// `pointer-events` other than `none` (inherited).
+    pub pointer_events: bool,
     /// `list-style-type` (inherited).
     pub list_style: ListStyle,
     /// SVG `fill` and `stroke` (inherited).
@@ -229,6 +231,7 @@ impl ComputedStyle {
         white_space: WhiteSpace::Normal,
         underline: false,
         visible: true,
+        pointer_events: true,
         list_style: ListStyle::Disc,
         fill: SvgPaint::Initial,
         stroke: SvgPaint::Initial,
@@ -260,6 +263,7 @@ impl ComputedStyle {
             white_space: parent.white_space,
             underline: parent.underline,
             visible: parent.visible,
+            pointer_events: parent.pointer_events,
             list_style: parent.list_style,
             fill: parent.fill,
             stroke: parent.stroke,
@@ -1154,6 +1158,11 @@ fn apply(s: &mut ComputedStyle, parent: &ComputedStyle, rem: &Units, d: &Declara
             Some("hidden" | "collapse") => s.visible = false,
             _ => {}
         },
+        "pointer-events" => {
+            if let Some(value) = ident(v) {
+                s.pointer_events = value != "none";
+            }
+        }
         "opacity" => {
             if let [Value::Number(n) | Value::Percentage(n)] = v {
                 s.opacity = n.clamp(0.0, 1.0);
@@ -1404,6 +1413,7 @@ fn copy_property(s: &mut ComputedStyle, p: &ComputedStyle, name: &str) {
         "max-width" => s.max_width = p.max_width,
         "font-style" => s.italic = p.italic,
         "visibility" => s.visible = p.visible,
+        "pointer-events" => s.pointer_events = p.pointer_events,
         "opacity" => s.opacity = p.opacity,
         "white-space" => s.white_space = p.white_space,
         "border" | "border-width" => s.border_width = p.border_width,

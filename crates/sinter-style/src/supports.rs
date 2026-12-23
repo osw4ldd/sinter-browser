@@ -85,7 +85,7 @@ const DIFFERENT: &str = "display: grid; position: absolute; color: #123456; floa
     align-content: flex-end; align-self: flex-end; gap: 7px; order: 7; fill: #123456; \
     stroke: #123456; grid-template-columns: 7px 7px; grid-template-rows: 7px 7px; \
     grid-auto-flow: column; grid-column: 2; grid-row: 2; border-collapse: collapse; \
-    border-spacing: 7px";
+    border-spacing: 7px; pointer-events: none";
 
 /// Whether `name` is a property that some sample value changes.
 fn understood_property(name: &str) -> bool {

@@ -109,6 +109,10 @@ pub(crate) struct Host {
     pub page_size: (f32, f32),
     /// `scrollTo()` asked for this document offset.
     pub scroll_request: Option<(f32, f32)>,
+    /// Element with the focus, if not the body.
+    pub focused: Option<NodeId>,
+    /// Where a script moved the focus, until the embedder takes it.
+    pub focus_request: Option<Option<NodeId>>,
     /// `matchMedia()` lists with `change` listeners.
     pub media_watches: Vec<crate::media::Watch>,
     /// `<video>` and `<audio>` elements.

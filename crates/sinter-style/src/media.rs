@@ -2,12 +2,16 @@
 //!
 //! Supported: media types `all`/`screen` (`print`, `speech` never match),
 //! `only`, `not`, `and`, comma lists, `(min-/max-)width|height` with px, em
-//! and rem (1em = 16px), range syntax (`(width >= 600px)`,
+//! and rem (1em = 16px) or math functions of them, range syntax (`(width >= 600px)`,
 //! `(400px < width <= 900px)`), `orientation`, `prefers-color-scheme`
 //! (always light: pages are shown light), `prefers-reduced-motion`
 //! (`no-preference`), `hover`/`any-hover` (`hover`), `pointer`/`any-pointer`
 //! (`fine`), and `(min-)resolution`/`-webkit-min-device-pixel-ratio` (1x).
 //! Anything else makes its query false, as the spec requires for unknown features.
+
+use crate::calc;
+use crate::css::parse_declaration_list;
+use crate::values::{Length, Units};
 
 /// The viewport a query is evaluated against, in CSS px.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -148,6 +152,9 @@ fn matching_paren(s: &str) -> Option<usize> {
 
 fn length(v: &str) -> Option<f32> {
     let v = v.trim();
+    if v.contains('(') {
+        return math(v);
+    }
     let split = v
         .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+'))
         .unwrap_or(v.len());
@@ -156,6 +163,23 @@ fn length(v: &str) -> Option<f32> {
         "px" => Some(n),
         "em" | "rem" => Some(n * 16.0),
         "" if n == 0.0 => Some(0.0),
+        _ => None,
+    }
+}
+
+/// `calc()` and its like. Units of the viewport are not supported here.
+fn math(v: &str) -> Option<f32> {
+    let units = Units {
+        rem: 16.0,
+        vw: f32::NAN,
+        vh: f32::NAN,
+    };
+    let declaration = parse_declaration_list(&format!("width: {v}"));
+    let [value] = declaration.first()?.value.as_slice() else {
+        return None;
+    };
+    match calc::length(value, 16.0, &units)? {
+        Length::Px(px) => px.is_finite().then_some(px),
         _ => None,
     }
 }
@@ -288,5 +312,15 @@ mod tests {
         assert!(m("(orientation: landscape)", 900.0));
         assert!(!m("(unknown-feature)", 900.0));
         assert!(!m("(min-width: 10vw)", 900.0), "unsupported unit");
+        // Wikipedia's narrow layout.
+        let narrow = "screen and (max-width:calc(1120px - 1px))";
+        assert!(m(narrow, 1119.0) && !m(narrow, 1120.0));
+        assert!(m("(calc(10em + 40px) <= width < max(300px, 20em))", 319.0));
+        assert!(!m("(calc(10em + 40px) <= width < max(300px, 20em))", 320.0));
+        assert!(
+            !m("(max-width: calc(100vw + 1px))", 900.0),
+            "unsupported unit"
+        );
+        assert!(!m("(max-width: calc(100% + 1px))", 900.0), "no percentages");
     }
 }

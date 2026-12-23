@@ -34,7 +34,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_DASH_STYLE_SOLID, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LAYER_OPTIONS_NONE,
     D2D1_LAYER_PARAMETERS, D2D1_LINE_JOIN_ROUND, D2D1_OPACITY_MASK_CONTENT_GRAPHICS,
-    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
+    D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
     D2D1_STROKE_STYLE_PROPERTIES, D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory,
     ID2D1HwndRenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
@@ -90,6 +90,7 @@ use crate::media;
 use crate::scroll::{self, SmoothScroll};
 use crate::settings::{self, Settings};
 use crate::site_icons;
+use crate::tab_strip::{Place, Shown, TabStrip};
 use crate::textfield::TextField;
 
 mod media_ui;
@@ -109,6 +110,8 @@ const JS_TIMER: usize = 2;
 const SCROLL_TIMER: usize = 3;
 /// Hides the transient status note.
 const NOTE_TIMER: usize = 4;
+/// Drives the tabs while they move.
+const TAB_TIMER: usize = 6;
 /// `WM_MOUSELEAVE` (winuser.h); not exported by the `windows` crate module we use.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const LINE_SCROLL: f32 = 40.0;
@@ -618,6 +621,7 @@ struct App {
     tracking_mouse: bool,
     window_active: bool,
     reduce_motion: bool,
+    tab_strip: TabStrip,
     animation_tick: u32,
     d2d: ID2D1Factory,
     stroke: ID2D1StrokeStyle,
@@ -930,6 +934,22 @@ impl App {
                     },
                 );
             });
+        }
+        // Typing into the address field goes on there.
+        if let Some(focus) = fx.focus
+            && tab == self.browser.active
+            && !self.field_focused
+        {
+            let page = self.browser.tabs[tab].page.as_ref();
+            let field = focus.filter(|&n| {
+                page.is_some_and(|p| sinter_render::forms::is_text_input(p.document(), n))
+            });
+            if field != self.form_focus {
+                self.form_focus = field;
+                self.form_dirty = false;
+                self.update_interaction();
+                self.invalidate();
+            }
         }
         if let Some(y) = fx.scroll {
             if tab == self.browser.active {
@@ -2300,12 +2320,21 @@ impl App {
                     width: rc.right as u32,
                     height: rc.bottom as u32,
                 },
-                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+                // Waiting for the display would hold up this thread, 40 ms a frame while other
+                // programs keep the GPU busy. Windows composes the window, so nothing tears.
+                presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
             };
             self.d2d.CreateHwndRenderTarget(&props, &hwnd_props)?
         };
         self.target = Some(target.clone());
         Ok(target)
+    }
+
+    /// Renews a dropped layout, as `:active` styles do on every press: what is at a point
+    /// is looked up in it.
+    fn ensure_layout(&mut self) {
+        let (c, z) = (self.chrome().content, self.browser.zoom());
+        self.display_list(c.w / z, c.h / z);
     }
 
     /// Lays the active page out at `width` unless the cached list already matches.
@@ -2343,6 +2372,31 @@ impl App {
         result
     }
 
+    /// Moves the tabs on towards their places in `chrome`.
+    fn move_tabs(&mut self, chrome: &Chrome) {
+        let places = chrome.tabs.iter().map(|slot| {
+            let tab = &self.browser.tabs[slot.index];
+            Place {
+                id: tab.id,
+                title: tab.display_title(),
+                active: slot.active,
+                rect: slot.rect,
+            }
+        });
+        let places = places.collect();
+        let was_moving = self.tab_strip.is_moving();
+        self.tab_strip.update(
+            places,
+            (self.client_size().0, chrome.content.x),
+            !self.reduce_motion,
+            Instant::now(),
+        );
+        if self.tab_strip.is_moving() && !was_moving {
+            // SAFETY: `hwnd` is live; the timer only triggers repaints.
+            unsafe { SetTimer(Some(self.hwnd), TAB_TIMER, 8, None) };
+        }
+    }
+
     fn draw(&mut self, target: &ID2D1RenderTarget, backdrop: D2D1_COLOR_F) -> Result<()> {
         let chrome = self.chrome();
         let content = chrome.content;
@@ -2363,6 +2417,7 @@ impl App {
         }
         // Observers of newly laid out elements report from a timer.
         self.arm_js_timer();
+        self.move_tabs(&chrome);
         // SAFETY: `target` is live; every call inside goes to live COM objects
         // owned by `self` or created in this scope.
         unsafe {
@@ -2508,7 +2563,9 @@ impl App {
                             open.push(true);
                         }
                         DisplayItem::PopOpacity | DisplayItem::PopClip => p.close(open.pop()),
-                        DisplayItem::PushOffset { .. } | DisplayItem::PopOffset => {}
+                        DisplayItem::PushOffset { .. }
+                        | DisplayItem::PopOffset
+                        | DisplayItem::Hit { .. } => {}
                         DisplayItem::PushClip { rect: r } => {
                             p.push_clip(R::new(ox + r.x, oy + r.y, r.width, r.height));
                             open.push(false);
@@ -2804,42 +2861,45 @@ impl App {
         }
 
         // Tabs; the active one is the smart search field.
-        for slot in &chrome.tabs {
-            if slot.active {
-                self.paint_field(p, chrome, slot.rect)?;
-                self.paint_tab_close(p, slot, true);
-                continue;
-            }
-            let tab_i = &self.browser.tabs[slot.index];
-            let hovered = matches!(self.hover, Hit::Tab(i) | Hit::CloseTab(i) if i == slot.index);
-            p.fill(
-                slot.rect,
-                8.0,
-                if hovered {
-                    t.hover_fill()
+        let (leaving, staying): (Vec<&Shown>, Vec<&Shown>) =
+            self.tab_strip.tabs().iter().partition(|t| t.leaving);
+        for shown in leaving {
+            self.paint_moving(p, shown, |p| {
+                let fill = if shown.place.active {
+                    t.field_fill(false)
                 } else {
                     t.inactive_tab_fill()
-                },
-            );
-            let font = ui_font(12.0, 400);
-            // Beside the close button, or all of a tab that is too narrow for one.
-            let side = slot.close.w + 8.0;
-            let label = R::new(
-                slot.rect.x + side,
-                slot.rect.y,
-                slot.rect.w - side - 8.0,
-                slot.rect.h,
-            );
-            let title = self.fonts.fit(&tab_i.display_title(), font, label.w);
-            p.text(
-                &title,
-                label,
-                UI_FONT,
-                font,
-                if hovered { t.foreground } else { t.secondary() },
-                true,
-            )?;
-            self.paint_tab_close(p, slot, hovered);
+                };
+                p.fill(shown.rect, 8.0, fill);
+                self.paint_tab_title(p, shown, 8.0, t.secondary())
+            })?;
+        }
+        for (i, shown) in staying.into_iter().enumerate() {
+            // The chrome as it is on the way there.
+            let mut moved = chrome.clone();
+            let slot = &mut moved.tabs[i];
+            slot.close.x += shown.rect.x - slot.rect.x;
+            slot.rect = shown.rect;
+            let slot = moved.tabs[i];
+            self.paint_moving(p, shown, |p| {
+                if slot.active {
+                    self.paint_field(p, &moved, slot.rect)?;
+                    self.paint_tab_close(p, &slot, true);
+                    return Ok(());
+                }
+                let hovered =
+                    matches!(self.hover, Hit::Tab(i) | Hit::CloseTab(i) if i == slot.index);
+                let (fill, text) = if hovered {
+                    (t.hover_fill(), t.foreground)
+                } else {
+                    (t.inactive_tab_fill(), t.secondary())
+                };
+                p.fill(slot.rect, 8.0, fill);
+                // Beside the close button, or all of a tab that is too narrow for one.
+                self.paint_tab_title(p, shown, slot.close.w + 8.0, text)?;
+                self.paint_tab_close(p, &slot, hovered);
+                Ok(())
+            })?;
         }
 
         // New tab.
@@ -2860,6 +2920,51 @@ impl App {
             true,
         )?;
         Ok(())
+    }
+
+    /// Paints one tab with `f`, cut off at its sides and faded while it moves.
+    fn paint_moving(
+        &self,
+        p: &Painter<'_>,
+        shown: &Shown,
+        f: impl FnOnce(&Painter<'_>) -> Result<()>,
+    ) -> Result<()> {
+        if !self.tab_strip.is_moving() {
+            return f(p);
+        }
+        if shown.rect.w < 1.0 || shown.opacity <= 0.0 {
+            return Ok(());
+        }
+        // Room for the focus ring.
+        let r = shown.rect;
+        let r = R::new(r.x - 3.0, r.y - 3.0, r.w + 6.0, r.h + 6.0);
+        p.clip(r, |p| {
+            if shown.opacity >= 1.0 {
+                return f(p);
+            }
+            p.push_opacity(shown.opacity);
+            let result = f(p);
+            p.close(Some(true));
+            result
+        })
+    }
+
+    /// Title of an inactive tab, in the middle of what is right of `side`.
+    fn paint_tab_title(
+        &self,
+        p: &Painter<'_>,
+        shown: &Shown,
+        side: f32,
+        color: D2D1_COLOR_F,
+    ) -> Result<()> {
+        let r = shown.rect;
+        let label = R::new(r.x + side, r.y, r.w - side - 8.0, r.h);
+        if label.w <= 0.0 {
+            return Ok(());
+        }
+        let font = ui_font(12.0, 400);
+        let title = self.fonts.fit(&shown.place.title, font, label.w);
+        p.text(&title, label, UI_FONT, font, color, true)
     }
 
     /// The close button of a tab. Always there, not only under the pointer, so that it can be
@@ -3031,7 +3136,7 @@ impl App {
 
         let font = ui_font(13.0, 400);
         let text_x = shield.right() + 4.0;
-        let text_r = R::new(text_x, f.y, f.right() - 34.0 - text_x, FIELD_H);
+        let text_r = R::new(text_x, f.y, (f.right() - 34.0 - text_x).max(0.0), FIELD_H);
         if self.field_focused {
             let text = self.field.text();
             let caret_x = self.fonts.measure(&text[..self.field.caret()], font);
@@ -4025,6 +4130,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         app.begin_selection(&chrome, x, y);
                         app.page_pressed = app.element_at(&chrome, x, y);
                         app.update_interaction();
+                        app.ensure_layout();
                     }
                     app.click(x, y);
                 }
@@ -4131,6 +4237,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                         app.on_js_timer();
                     } else if wparam.0 == SCROLL_TIMER {
                         app.scroll_tick();
+                    } else if wparam.0 == TAB_TIMER {
+                        if !app.tab_strip.is_moving() {
+                            let _ = KillTimer(Some(hwnd), TAB_TIMER);
+                        }
+                        app.invalidate();
                     } else if wparam.0 == media_ui::CONTROLS_TIMER {
                         app.media_timer();
                     } else if wparam.0 == NOTE_TIMER {
@@ -4252,6 +4363,7 @@ fn create(
             d2d,
             stroke,
             fonts: Rc::new(Fonts::new()?),
+            tab_strip: TabStrip::default(),
             target: None,
             cache: None,
             bitmaps: RefCell::new(HashMap::new()),

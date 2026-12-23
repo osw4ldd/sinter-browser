@@ -160,7 +160,7 @@ impl Chrome {
         } else if tabs > 1 {
             // The other tabs stay in place while the field has the focus: a new tab starts
             // focused, and they must remain visible and closable then.
-            let gap = 6.0;
+            let gap = crate::tab_strip::GAP;
             let least_active = 200.0_f32.min(region_w);
             let room = ((region_w - least_active) / (MIN_TAB_W + gap)).max(0.0) as usize;
             let shown = (room + 1).min(tabs);
