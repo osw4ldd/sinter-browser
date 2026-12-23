@@ -1,5 +1,6 @@
 //! Computed value types and parsing of individual property values.
 
+use crate::calc::{self, Calc};
 use crate::css::Value;
 
 /// Context for resolving font- and viewport-relative units.
@@ -73,6 +74,8 @@ pub enum Length {
     Px(f32),
     /// Fraction of the containing block width.
     Percent(f32),
+    /// A math function that mixes both (`calc(100% - 20px)`).
+    Calc(Calc),
     Auto,
 }
 
@@ -82,6 +85,7 @@ impl Length {
         match self {
             Length::Px(v) => Some(v),
             Length::Percent(p) => Some(p * basis),
+            Length::Calc(c) => Some(c.resolve(basis)),
             Length::Auto => None,
         }
     }
@@ -94,7 +98,7 @@ pub fn parse_length(v: &Value, em: f32, rem: &Units, allow_auto: bool) -> Option
         Value::Percentage(p) => Length::Percent(*p),
         Value::Ident(i) if allow_auto && i == "auto" => Length::Auto,
         Value::Dimension(n, unit) => Length::Px(n * unit_px(unit, em, rem)?),
-        _ => return None,
+        v => return calc::length(v, em, rem),
     })
 }
 

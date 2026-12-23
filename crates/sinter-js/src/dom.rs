@@ -263,10 +263,19 @@ fn style_decls(d: &Document, id: NodeId) -> Vec<(String, String)> {
         .split(';')
         .filter_map(|decl| {
             let (k, v) = decl.split_once(':')?;
-            let k = k.trim().to_ascii_lowercase();
+            let k = property_name(k.trim());
             (!k.is_empty()).then(|| (k, v.trim().to_owned()))
         })
         .collect()
+}
+
+/// Property names ignore case, names of custom properties do not.
+fn property_name(name: &str) -> String {
+    if name.starts_with("--") {
+        name.to_owned()
+    } else {
+        name.to_ascii_lowercase()
+    }
 }
 
 fn write_style(d: &mut Document, id: NodeId, decls: &[(String, String)]) {
@@ -331,17 +340,17 @@ pub(crate) fn style_proto(ctx: &mut Context) -> JsObject {
         }),
     );
     method(ctx, &proto, "setProperty", 2, |ctx, id, args| {
-        let name = arg_string(args, 0, ctx)?.to_ascii_lowercase();
+        let name = property_name(&arg_string(args, 0, ctx)?);
         let v = arg_string_or_empty(args, 1, ctx)?;
         set_style_prop(ctx, id, &name, &v);
         Ok(JsValue::undefined())
     });
     method(ctx, &proto, "getPropertyValue", 1, |ctx, id, args| {
-        let name = arg_string(args, 0, ctx)?.to_ascii_lowercase();
+        let name = property_name(&arg_string(args, 0, ctx)?);
         Ok(get_style_prop(ctx, id, &name))
     });
     method(ctx, &proto, "removeProperty", 1, |ctx, id, args| {
-        let name = arg_string(args, 0, ctx)?.to_ascii_lowercase();
+        let name = property_name(&arg_string(args, 0, ctx)?);
         let old = get_style_prop(ctx, id, &name);
         set_style_prop(ctx, id, &name, "");
         Ok(old)

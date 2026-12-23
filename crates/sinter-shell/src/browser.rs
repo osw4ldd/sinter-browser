@@ -133,6 +133,7 @@ impl Tab {
 
     /// Restyles after script work and collects the realm's requests.
     pub fn js_effects(&mut self) -> JsEffects {
+        let here = self.url().to_owned();
         let (Some(page), Some(realm)) = (self.page.as_mut(), self.realm.as_mut()) else {
             return JsEffects::default();
         };
@@ -143,7 +144,10 @@ impl Tab {
         }
         JsEffects {
             changed,
-            navigate: realm.take_navigation(),
+            // Scripts reach what the page's links reach.
+            navigate: realm
+                .take_navigation()
+                .and_then(|url| resolve_link(&here, &url)),
             history: realm.take_history(),
             fetches: realm.take_fetches(),
             scroll: realm.take_scroll().map(|(_, y)| y),
@@ -517,7 +521,9 @@ pub fn resolve_link(base: &str, href: &str) -> Option<String> {
     let base = Url::parse(base).ok()?;
     let url = base.join(href).ok()?;
     match url.scheme() {
-        "https" | "http" | "file" => Some(upgrade_to_https(url).to_string()),
+        "https" | "http" => Some(upgrade_to_https(url).to_string()),
+        // Web pages must not reach local files (or, on Windows, network shares).
+        "file" if base.scheme() == "file" => Some(url.to_string()),
         // Built-in pages (and their settings links) are reachable only from
         // built-in pages, so web content cannot change settings.
         "sinter" if base.scheme() == "sinter" => Some(url.to_string()),
@@ -804,6 +810,13 @@ mod tests {
             None
         );
         assert_eq!(resolve_link("file:///C:/a.html", "sinter://settings"), None);
+        for url in ["file:///C:/secret.txt", "file://evil.example/share"] {
+            assert_eq!(resolve_link("https://evil.example/", url), None);
+        }
+        assert_eq!(
+            resolve_link("file:///C:/a.html", "b.html").as_deref(),
+            Some("file:///C:/b.html")
+        );
         assert_eq!(
             interpret_input_with("rust lang", "https://www.mojeek.com/search?q="),
             "https://www.mojeek.com/search?q=rust+lang"

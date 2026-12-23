@@ -253,7 +253,8 @@ pub fn submit(doc: &Document, submitter: NodeId, page_url: &str) -> Activation {
     }) else {
         return Activation::None;
     };
-    if !matches!(target.scheme(), "http" | "https" | "file") {
+    let local = target.scheme() == "file" && base.scheme() == "file";
+    if !matches!(target.scheme(), "http" | "https") && !local {
         return Activation::Unsupported("This form sends to an unsupported address");
     }
     target.set_fragment(None);

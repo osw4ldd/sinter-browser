@@ -1450,3 +1450,71 @@ fn document_all_only_looks_undefined() {
         "undefined,true,true,false,true,4,x,HTML"
     );
 }
+
+#[test]
+fn observer_entries_have_classes() {
+    let (mut r, mut d) = realm("<p id=a>x</p>");
+    ev(
+        &mut r,
+        &mut d,
+        "var out = [];
+         const p = document.getElementById('a');
+         new IntersectionObserver(e => out.push(e[0] instanceof IntersectionObserverEntry,
+             e[0].isIntersecting, e[0].target === p)).observe(p);
+         new ResizeObserver(e => out.push(e[0] instanceof ResizeObserverEntry,
+             e[0].contentRect instanceof DOMRect)).observe(p);",
+    );
+    r.run_timers(&mut d, Instant::now() + std::time::Duration::from_secs(1));
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "'intersectionRatio' in IntersectionObserverEntry.prototype && out.join()"
+        ),
+        "true,true,true,true,true"
+    );
+}
+
+#[test]
+fn observers_wait_for_the_layout_of_new_elements() {
+    let (mut r, mut d) = realm("<p id=a></p><p id=b></p>");
+    let (a, b) = (d.element_by_id("a").unwrap(), d.element_by_id("b").unwrap());
+    let size = (800.0, 600.0);
+    r.set_layout(Arc::default(), (0.0, 0.0), size);
+    ev(
+        &mut r,
+        &mut d,
+        "var out = [];
+         const io = new IntersectionObserver(l => l.forEach(e => out.push(
+             e.target.id + e.isIntersecting + e.intersectionRect.height)));
+         io.observe(document.getElementById('a')); io.observe(document.getElementById('b'));",
+    );
+    let step = |r: &mut Realm, d: &mut Document| {
+        r.run_timers(d, Instant::now() + std::time::Duration::from_secs(1));
+        ev(r, d, "out.splice(0).join()")
+    };
+    assert_eq!(step(&mut r, &mut d), "", "no layout since");
+    let boxes = Geometry::from([(a, [0.0, 0.0, 9.0, 7.0])]);
+    r.set_layout(Arc::new(boxes), (0.0, 0.0), size);
+    assert_eq!(step(&mut r, &mut d), "atrue7,bfalse0");
+    let boxes = Geometry::from([(b, [0.0, 0.0, 9.0, 5.0])]);
+    r.set_layout(Arc::new(boxes), (0.0, 0.0), size);
+    assert_eq!(step(&mut r, &mut d), "btrue5");
+}
+
+#[test]
+fn css_object_and_custom_properties() {
+    let (mut r, mut d) = realm("<p id=a>x</p>");
+    assert_eq!(
+        ev(
+            &mut r,
+            &mut d,
+            "const p = document.getElementById('a');
+             p.style.setProperty('--Gap', '4px');
+             [p.style.getPropertyValue('--Gap'), p.style.getPropertyValue('--gap') === '',
+              CSS.supports('box-shadow', '0 0 0 var(--foo)'), CSS.supports('display', 'grid'),
+              CSS.supports('(--css: variables)'), CSS.escape('1a.b'), CSS.escape('-')].join()"
+        ),
+        "4px,true,true,true,true,\\31 a\\.b,\\-"
+    );
+}

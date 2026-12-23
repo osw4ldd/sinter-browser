@@ -129,6 +129,8 @@ pub enum BoxKind {
         anchor: Anchor,
         /// `overflow: auto | scroll`: the clipped content scrolls vertically.
         scroller: bool,
+        /// `opacity` of the box and everything in it.
+        opacity: f32,
         /// Generating element (`None` for anonymous boxes).
         node: Option<NodeId>,
     },
@@ -1067,10 +1069,13 @@ impl<'e, 't> Ctx<'e, 't> {
                 radius: corner_radius(&b.style, rect),
                 clip: b.style.boxes.overflow_clip,
                 background_image: b.style.background_image.filter(|_| b.style.visible),
-                layer: b
-                    .boxes()
-                    .is_positioned()
-                    .then(|| b.boxes().z_index.unwrap_or(0)),
+                layer: if positioned {
+                    Some(b.boxes().z_index.unwrap_or(0))
+                } else {
+                    // A translucent box is a stacking context.
+                    (b.style.opacity < 1.0).then_some(0)
+                },
+                opacity: b.style.opacity,
                 anchor: match b.boxes().position {
                     Position::Fixed if !b.is_document => Anchor::Viewport,
                     Position::Sticky => {
@@ -1253,12 +1258,17 @@ impl<'e, 't> Ctx<'e, 't> {
         items.sort_by_key(|c| c.boxes().order);
         let mut tree: TaffyTree<usize> = TaffyTree::new();
         tree.disable_rounding();
+        let column = !b.style.display.is_grid()
+            && matches!(
+                b.boxes().flex_direction,
+                sinter_style::FlexDirection::Column | sinter_style::FlexDirection::ColumnReverse
+            );
         let leaves: Option<Vec<_>> = items
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                tree.new_leaf_with_context(taffy_bridge::item_style(&c.style), i)
-                    .ok()
+                let style = taffy_bridge::item_style(&c.style, (width, height), column);
+                tree.new_leaf_with_context(style, i).ok()
             })
             .collect();
         let root = leaves.as_ref().and_then(|leaves| {
@@ -1419,6 +1429,7 @@ impl<'e, 't> Ctx<'e, 't> {
                         layer: None,
                         anchor: Anchor::Flow,
                         scroller: false,
+                        opacity: 1.0,
                         node: Some(d.node),
                     },
                     children: Vec::new(),

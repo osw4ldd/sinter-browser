@@ -88,6 +88,10 @@ pub(crate) struct Host {
     pub console: Vec<String>,
     /// Border boxes from the embedder's last layout, in document px.
     pub boxes: Arc<Geometry>,
+    /// How many different layouts the embedder has provided.
+    pub layouts: u32,
+    /// Callbacks to run after the next layout.
+    pub after_layout: Vec<JsValue>,
     /// Document scroll offset (x, y) and scrollable size (width, height).
     pub scroll: (f32, f32),
     pub page_size: (f32, f32),

@@ -75,6 +75,10 @@ pub enum Align {
 pub enum Breadth {
     Px(f32),
     Percent(f32),
+    /// `calc()` of both: px + fraction. (Kept small: every style holds many tracks.)
+    Sum(f32, f32),
+    /// `min()` of both: at most px, at most the fraction.
+    AtMost(f32, f32),
     Fr(f32),
     Auto,
     MinContent,
@@ -286,6 +290,10 @@ fn breadth(v: &Value, em: f32, rem: &Units) -> Option<Breadth> {
         _ => match parse_length(v, em, rem, false)? {
             Length::Px(p) => Breadth::Px(p),
             Length::Percent(p) => Breadth::Percent(p),
+            Length::Calc(c) if c.min != f32::NEG_INFINITY => return None,
+            Length::Calc(c) if c.max == f32::INFINITY => Breadth::Sum(c.px, c.percent),
+            Length::Calc(c) if c.px == 0.0 => Breadth::AtMost(c.max, c.percent),
+            Length::Calc(_) => return None,
             Length::Auto => Breadth::Auto,
         },
     })

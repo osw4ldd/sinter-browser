@@ -417,14 +417,101 @@ struct Observer {
     kind: ObserverKind,
 }
 
+impl ObserverKind {
+    fn entry_class(self) -> &'static str {
+        match self {
+            Self::Intersection => "IntersectionObserverEntry",
+            Self::Resize => "ResizeObserverEntry",
+        }
+    }
+
+    /// Members of the entry, `target` aside.
+    fn entry_members(self) -> &'static [&'static str] {
+        match self {
+            Self::Intersection => &[
+                "isIntersecting",
+                "intersectionRatio",
+                "boundingClientRect",
+                "intersectionRect",
+                "rootBounds",
+                "time",
+            ],
+            Self::Resize => &[
+                "contentRect",
+                "borderBoxSize",
+                "contentBoxSize",
+                "devicePixelContentBoxSize",
+            ],
+        }
+    }
+}
+
 fn observer_of(this: &JsValue) -> JsResult<JsObject> {
     this.as_object()
         .filter(|o| o.downcast_ref::<Observer>().is_some())
         .ok_or_else(|| type_error("Illegal invocation"))
 }
 
-/// The one report an observer makes for `target` after `observe`.
-fn report_once(observer: &JsObject, target: &JsObject, ctx: &mut Context) -> JsResult<()> {
+/// An observation that has not reported a box yet: observer, target, the layout count
+/// when it started, and whether "not visible" was reported.
+type Pending = (JsObject, JsObject, u32, bool);
+
+/// Reports `target` once it has a box. Elements added by scripts get theirs with the
+/// embedder's next layout; one without a box after that (`display: none`) is reported
+/// as not visible, then again when it appears.
+fn report_when_laid_out(pending: &Pending, ctx: &mut Context) -> JsResult<()> {
+    let (observer, target, started, reported) = pending;
+    let has_box = {
+        let node = node_of(ctx, &target.clone().into());
+        let h = host(ctx);
+        let h = h.borrow();
+        // Without an embedder that lays out, everything counts as visible.
+        h.layouts == 0
+            || node
+                .and_then(|n| h.boxes.get(&n))
+                .is_some_and(|b| b[2] > 0.0 || b[3] > 0.0)
+    };
+    if has_box {
+        return report_entry(observer, target, true, ctx);
+    }
+    let live = observer
+        .downcast_ref::<Observer>()
+        .is_some_and(|o| o.targets.iter().any(|t| JsObject::equals(t, target)));
+    if !live {
+        return Ok(());
+    }
+    let hidden = host(ctx).borrow().layouts > *started;
+    let next = (observer.clone(), target.clone(), *started, hidden);
+    let callback = pending_callback(next, ctx);
+    host(ctx).borrow_mut().after_layout.push(callback);
+    let is_intersection = observer
+        .downcast_ref::<Observer>()
+        .is_some_and(|o| o.kind == ObserverKind::Intersection);
+    if hidden && !reported && is_intersection {
+        report_entry(observer, target, false, ctx)?;
+    }
+    Ok(())
+}
+
+fn pending_callback(pending: Pending, ctx: &mut Context) -> JsValue {
+    NativeFunction::from_copy_closure_with_captures(
+        |_, _, pending: &Pending, ctx| {
+            report_when_laid_out(pending, ctx)?;
+            Ok(JsValue::undefined())
+        },
+        pending,
+    )
+    .to_js_function(ctx.realm())
+    .into()
+}
+
+/// Calls the observer with one entry for `target`.
+fn report_entry(
+    observer: &JsObject,
+    target: &JsObject,
+    visible: bool,
+    ctx: &mut Context,
+) -> JsResult<()> {
     let (live, callback, kind) = {
         let Some(o) = observer.downcast_ref::<Observer>() else {
             return Ok(());
@@ -440,14 +527,24 @@ fn report_once(observer: &JsObject, target: &JsObject, ctx: &mut Context) -> JsR
     }
     let el: JsValue = target.clone().into();
     let rect = call_method(&el, "getBoundingClientRect", &[], ctx)?;
-    let entry = JsObject::with_object_proto(ctx.intrinsics());
-    let set = |k: &str, v: JsValue, ctx: &mut Context| entry.set(JsString::from(k), v, false, ctx);
+    let class = global(kind.entry_class(), ctx)?;
+    let proto = class
+        .as_object()
+        .map(|c| c.get(js_string!("prototype"), ctx))
+        .transpose()?
+        .and_then(|p| p.as_object());
+    let proto = proto.unwrap_or_else(|| ctx.intrinsics().constructors().object().prototype());
+    let entry = JsObject::with_null_proto();
+    entry.set_prototype(Some(proto));
+    let set = |k: &str, v: JsValue, ctx: &mut Context| {
+        entry.create_data_property_or_throw(JsString::from(k), v, ctx)
+    };
     set("target", el, ctx)?;
     match kind {
         ObserverKind::Intersection => {
             let now = call_method(&global("performance", ctx)?, "now", &[], ctx)?;
-            set("isIntersecting", true.into(), ctx)?;
-            set("intersectionRatio", 1.into(), ctx)?;
+            set("isIntersecting", visible.into(), ctx)?;
+            set("intersectionRatio", i32::from(visible).into(), ctx)?;
             set("boundingClientRect", rect.clone(), ctx)?;
             set("intersectionRect", rect, ctx)?;
             set("rootBounds", JsValue::null(), ctx)?;
@@ -502,17 +599,11 @@ fn observe(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVa
         }
         o.targets.push(target.clone());
     }
-    let fire = NativeFunction::from_copy_closure_with_captures(
-        |_, _, (observer, target): &(JsObject, JsObject), ctx| {
-            report_once(observer, target, ctx)?;
-            Ok(JsValue::undefined())
-        },
-        (observer, target),
-    )
-    .to_js_function(ctx.realm());
+    let layouts = host(ctx).borrow().layouts;
+    let fire = pending_callback((observer, target, layouts, false), ctx);
     let set_timeout = global("setTimeout", ctx)?;
     if let Some(f) = set_timeout.as_callable() {
-        f.call(&JsValue::undefined(), &[fire.into(), 0.into()], ctx)?;
+        f.call(&JsValue::undefined(), &[fire, 0.into()], ctx)?;
     }
     Ok(JsValue::undefined())
 }
@@ -676,6 +767,19 @@ pub(crate) fn define_class(
 }
 
 fn install_observers(ctx: &mut Context) -> JsResult<()> {
+    for kind in [ObserverKind::Intersection, ObserverKind::Resize] {
+        let name = kind.entry_class();
+        let illegal = NativeFunction::from_fn_ptr(|_, _, _| Err(type_error("Illegal constructor")));
+        define_class(ctx, name, 0, illegal, Vec::new())?;
+        // Polyfills look for the members on the prototype (`"intersectionRatio" in
+        // IntersectionObserverEntry.prototype`) and replace the observer without them.
+        let class = global(name, ctx)?.to_object(ctx)?;
+        let proto = class.get(js_string!("prototype"), ctx)?.to_object(ctx)?;
+        for member in ["target"].iter().chain(kind.entry_members()) {
+            let none = NativeFunction::from_fn_ptr(|_, _, _| Ok(JsValue::undefined()));
+            crate::host::define_accessor(ctx, &proto, member, none, None);
+        }
+    }
     let methods = |intersection: bool| {
         let mut m = vec![
             ("observe", 1, NativeFunction::from_fn_ptr(observe)),

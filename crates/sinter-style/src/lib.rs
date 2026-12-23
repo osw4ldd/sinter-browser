@@ -10,22 +10,30 @@
 
 pub mod background;
 pub mod boxes;
+mod calc;
 pub mod css;
 pub mod fonts;
 pub mod forms;
 pub mod media;
+mod rules;
 pub mod selector;
+pub mod supports;
 pub mod table;
 pub mod values;
+mod vars;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 pub use boxes::{
     Align, BoxProps, BoxSizing, Breadth, Clear, FlexDirection, FlexWrap, Float, GridLine,
     GridTemplate, Position, Track,
 };
+pub use calc::Calc;
 use css::{Declaration, Rule, Value};
+use rules::RuleIndex;
 use selector::Selector;
 use sinter_dom::{Document, NodeId, NodeKind};
 pub use values::{Color, Length, Units};
@@ -194,6 +202,8 @@ pub struct ComputedStyle {
     pub width: Length,
     pub height: Length,
     pub max_width: Option<Length>,
+    /// `opacity`, 0 to 1.
+    pub opacity: f32,
     /// Positioning, sizing, flexbox and grid properties.
     pub boxes: BoxProps,
     /// Nearest ancestor-or-self hyperlink (`<a href>`, `<area href>`). Not a CSS
@@ -228,6 +238,7 @@ impl ComputedStyle {
         width: Length::Auto,
         height: Length::Auto,
         max_width: None,
+        opacity: 1.0,
         boxes: BoxProps::INITIAL,
         link: None,
     };
@@ -384,6 +395,42 @@ fn ua_rules() -> &'static [Rule] {
     UA.get_or_init(|| css::parse_stylesheet(include_str!("ua.css")))
 }
 
+fn ua_index() -> &'static RuleIndex {
+    static INDEX: OnceLock<RuleIndex> = OnceLock::new();
+    INDEX.get_or_init(|| RuleIndex::new(ua_rules(), false))
+}
+
+/// The rank of each author rule's cascade layer: later layers win, rules outside
+/// layers win over all of them (CSS Cascade 5 §6.4).
+fn layer_ranks(author: &[Rule]) -> Vec<u32> {
+    // Every layer and its enclosing ones, by first appearance.
+    let mut seen: HashMap<&str, u32> = HashMap::new();
+    for name in author.iter().filter_map(|r| r.layer.as_deref()) {
+        for end in name.match_indices('.').map(|(i, _)| i).chain([name.len()]) {
+            let next = seen.len() as u32;
+            seen.entry(&name[..end]).or_insert(next);
+        }
+    }
+    let mut names: Vec<&str> = seen.keys().copied().collect();
+    // Layers compare by their outermost difference; one that contains the other
+    // comes after it, because rules outside nested layers win.
+    names.sort_by_cached_key(|name| {
+        name.match_indices('.')
+            .map(|(i, _)| i)
+            .chain([name.len()])
+            .map(|end| seen[&name[..end]])
+            .chain([u32::MAX])
+            .collect::<Vec<u32>>()
+    });
+    let ranks: HashMap<&str, u32> = names.iter().zip(0..).map(|(n, i)| (*n, i)).collect();
+    author
+        .iter()
+        .map(|r| r.layer.as_deref().map_or(UNLAYERED, |l| ranks[l]))
+        .collect()
+}
+
+const UNLAYERED: u32 = u32::MAX;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Level {
     UaNormal,
@@ -398,8 +445,14 @@ struct Resolver<'d> {
     units: Units,
     /// Grid placements of table cells and captions, filled when their table is styled.
     table_cells: HashMap<NodeId, table::Place>,
-    /// Author rules with a `::before` / `::after` selector (matched only for those).
-    pseudo_author: Vec<Rule>,
+    /// Cascade layer rank of each author rule.
+    layers: Vec<u32>,
+    index: RuleIndex,
+    /// Author selectors with `::before` / `::after`.
+    pseudo_index: RuleIndex,
+    has_pseudos: bool,
+    /// Custom properties of the element being styled, inherited by its children.
+    vars: Rc<vars::Vars>,
     backgrounds: std::cell::RefCell<Vec<background::Background>>,
 }
 
@@ -415,46 +468,39 @@ impl Resolver<'_> {
         inline: &'r [Declaration],
         which: Option<selector::PseudoElement>,
     ) -> Vec<&'r Declaration> {
-        let mut out: Vec<((Level, u32, usize), &Declaration)> = Vec::new();
-        let mut order = 0usize;
-        let sources: [(&[Rule], bool); 2] = match which {
-            None => [(ua_rules(), true), (self.author.as_slice(), false)],
-            Some(_) => [(&[], true), (self.pseudo_author.as_slice(), false)],
+        // Sorted by origin and importance, layer, specificity, order.
+        type Rank = (Level, u32, u32, u32);
+        let mut out: Vec<(Rank, &Declaration)> = Vec::new();
+        let ua: &[Rule] = if which.is_none() { ua_rules() } else { &[] };
+        let author_index = match which {
+            None => &self.index,
+            Some(_) => &self.pseudo_index,
         };
-        for (rules, ua) in sources {
-            for rule in rules {
-                order += 1;
-                let Some(spec) = rule
-                    .selectors
-                    .iter()
-                    .filter(|s| match which {
-                        None => s.matches(self.doc, el),
-                        Some(w) => s.matches_element(self.doc, el, w),
-                    })
-                    .map(|s| s.specificity())
-                    .max()
-                else {
-                    continue;
-                };
-                for d in &rule.declarations {
-                    let level = match (ua, d.important) {
-                        (true, false) => Level::UaNormal,
-                        (false, false) => Level::AuthorNormal,
-                        (false, true) => Level::AuthorImportant,
-                        (true, true) => Level::UaImportant,
+        for (rules, index, is_ua) in [(ua, ua_index(), true), (&self.author, author_index, false)] {
+            if rules.is_empty() {
+                continue;
+            }
+            for (r, spec) in index.matching(rules, self.doc, el, which) {
+                let layer = if is_ua { 0 } else { self.layers[r as usize] };
+                for d in &rules[r as usize].declarations {
+                    let (level, layer) = match (is_ua, d.important) {
+                        (true, false) => (Level::UaNormal, layer),
+                        (false, false) => (Level::AuthorNormal, layer),
+                        // Important declarations win in the reverse order of layers.
+                        (false, true) => (Level::AuthorImportant, UNLAYERED - layer),
+                        (true, true) => (Level::UaImportant, layer),
                     };
-                    out.push(((level, spec, order), d));
+                    out.push(((level, layer, spec, r), d));
                 }
             }
         }
         for d in inline {
-            order += 1;
             let level = if d.important {
                 Level::AuthorImportant
             } else {
                 Level::AuthorNormal
             };
-            out.push(((level, u32::MAX, order), d));
+            out.push(((level, u32::MAX, u32::MAX, 0), d));
         }
         out.sort_by_key(|(k, _)| *k); // stable: declaration order kept within a rule
         out.into_iter().map(|(_, d)| d).collect()
@@ -467,9 +513,13 @@ impl Resolver<'_> {
             .map(css::parse_declaration_list)
             .unwrap_or_default();
         let decls = self.matched(el, &inline);
+        let vars = vars::Vars::cascade(&self.vars, &decls);
+        let decls = vars.apply(&decls);
+        let decls: Vec<&Declaration> = decls.iter().map(Cow::as_ref).collect();
         let mut s = ComputedStyle::inherit(parent);
         self.apply_presentational_hints(el, &mut s);
         self.apply_all(&mut s, parent, &decls);
+        settle_opacity(&mut s, &decls);
         self.apply_background(&mut s, &decls);
         if self.doc.parent_element(el).is_none() {
             self.units.rem = s.font_size;
@@ -479,6 +529,7 @@ impl Resolver<'_> {
         {
             s.link = Some(el);
         }
+        self.vars = vars;
         s
     }
 
@@ -492,6 +543,8 @@ impl Resolver<'_> {
         element_style: &ComputedStyle,
     ) -> Option<StyledNode> {
         let decls = self.cascade(el, &[], Some(which));
+        let decls = vars::Vars::cascade(&self.vars, &decls).apply(&decls);
+        let decls: Vec<&Declaration> = decls.iter().map(Cow::as_ref).collect();
         let content = decls.iter().rev().find(|d| d.name == "content")?;
         let mut text = String::new();
         for v in &content.value {
@@ -510,6 +563,7 @@ impl Resolver<'_> {
         }
         let mut s = ComputedStyle::inherit(element_style);
         self.apply_all(&mut s, element_style, &decls);
+        settle_opacity(&mut s, &decls);
         self.apply_background(&mut s, &decls);
         if s.display == Display::None {
             return None;
@@ -629,6 +683,14 @@ impl Resolver<'_> {
     }
 
     fn style_node(&mut self, id: NodeId, parent: &ComputedStyle) -> Option<StyledNode> {
+        let inherited = self.vars.clone();
+        let styled = self.style_subtree(id, parent);
+        self.vars = inherited;
+        styled
+    }
+
+    /// Styles `id` and its descendants; leaves `vars` at those of `id`.
+    fn style_subtree(&mut self, id: NodeId, parent: &ComputedStyle) -> Option<StyledNode> {
         let node = self.doc.node(id);
         let (kind, style) = match &node.kind {
             NodeKind::Document => (StyledKind::Element(String::new()), ComputedStyle::INITIAL),
@@ -686,7 +748,7 @@ impl Resolver<'_> {
         if let Some(synthetic) = forms::control_children(self.doc, id, &style) {
             children = synthetic;
         }
-        let generates = !self.pseudo_author.is_empty()
+        let generates = self.has_pseudos
             && !matches!(
                 self.doc.local_name(id),
                 Some("img" | "input" | "select" | "textarea" | "br" | "video" | "iframe") | None
@@ -844,22 +906,22 @@ pub fn resolve_with_sheets(
     let color_scheme = color_scheme_of(doc, &author);
     let mut r = Resolver {
         doc,
-        author,
         units: Units {
             rem: 16.0,
             vw: viewport_w,
             vh: viewport_h,
         },
         table_cells: HashMap::new(),
-        pseudo_author: Vec::new(),
+        layers: layer_ranks(&author),
+        index: RuleIndex::new(&author, false),
+        pseudo_index: RuleIndex::new(&author, true),
+        has_pseudos: author
+            .iter()
+            .any(|rule| rule.selectors.iter().any(|s| s.element().is_some())),
+        vars: Rc::default(),
+        author,
         backgrounds: std::cell::RefCell::new(Vec::new()),
     };
-    r.pseudo_author = r
-        .author
-        .iter()
-        .filter(|rule| rule.selectors.iter().any(|s| s.element().is_some()))
-        .cloned()
-        .collect();
     let root = r
         .style_node(NodeId::ROOT, &ComputedStyle::INITIAL)
         .expect("document root is always rendered");
@@ -1049,6 +1111,11 @@ fn apply(s: &mut ComputedStyle, parent: &ComputedStyle, rem: &Units, d: &Declara
             Some("hidden" | "collapse") => s.visible = false,
             _ => {}
         },
+        "opacity" => {
+            if let [Value::Number(n) | Value::Percentage(n)] = v {
+                s.opacity = n.clamp(0.0, 1.0);
+            }
+        }
         "background-color" => {
             if let [x] = v
                 && let Some(c) = parse_color(x)
@@ -1232,6 +1299,26 @@ fn apply(s: &mut ComputedStyle, parent: &ComputedStyle, rem: &Units, d: &Declara
     }
 }
 
+/// Adjusts `opacity` to what painting supports.
+fn settle_opacity(s: &mut ComputedStyle, decls: &[&Declaration]) {
+    if s.opacity == 1.0 {
+        return;
+    }
+    // Animations do not run, and most that start transparent fade content in:
+    // show it rather than losing it.
+    let animation = decls
+        .iter()
+        .rfind(|d| d.name == "animation" || d.name == "animation-name");
+    if animation.is_some_and(|d| ident(&d.value) != Some("none")) {
+        s.opacity = 1.0;
+    }
+    // Only block-level and atomic boxes paint as a group; transparent inline text
+    // is hidden, translucent inline text stays opaque.
+    if s.display == Display::Inline && s.opacity == 0.0 {
+        s.visible = false;
+    }
+}
+
 fn side_index(side: &str) -> usize {
     match side {
         "top" => TOP,
@@ -1274,6 +1361,7 @@ fn copy_property(s: &mut ComputedStyle, p: &ComputedStyle, name: &str) {
         "max-width" => s.max_width = p.max_width,
         "font-style" => s.italic = p.italic,
         "visibility" => s.visible = p.visible,
+        "opacity" => s.opacity = p.opacity,
         "white-space" => s.white_space = p.white_space,
         "border" | "border-width" => s.border_width = p.border_width,
         "border-radius" => s.border_radius = p.border_radius,
@@ -1338,6 +1426,94 @@ fn apply_font_shorthand(s: &mut ComputedStyle, parent: &ComputedStyle, rem: &Uni
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rgb(r: u8, g: u8, b: u8) -> Color {
+        Color::Rgba { r, g, b, a: 255 }
+    }
+
+    #[test]
+    fn custom_properties_inherit_and_substitute() {
+        let html = "<style>
+             :root { --Main: #010203; --gap: 4px; --twice: calc(2 * var(--gap)); --rgb: 7, 8, 9 }
+             div { --gap: 10px }
+             p { color: var(--Main); margin: var(--gap) var(--twice); width: var(--none, 5px);
+                 height: 3px; height: var(--none); background-color: rgb(var(--rgb)) }
+             </style><div><p>x</p></div>";
+        let s = style_of(html, "p");
+        assert_eq!(s.color, rgb(1, 2, 3));
+        // `--twice` was computed on the root, with the root's `--gap`.
+        assert_eq!(s.margin[TOP], Length::Px(10.0));
+        assert_eq!(s.margin[LEFT], Length::Px(8.0));
+        assert_eq!(s.width, Length::Px(5.0));
+        assert_eq!(s.height, Length::Auto, "a missing variable means unset");
+        assert_eq!(s.background, rgb(7, 8, 9));
+        let s = style_of(
+            "<style>p { color: var(--main, #040506) }</style><p style='--Main: red'>",
+            "p",
+        );
+        assert_eq!(s.color, rgb(4, 5, 6), "names are case-sensitive");
+    }
+
+    #[test]
+    fn custom_property_cycles_and_growth_are_invalid() {
+        let s = style_of(
+            "<style>p { --a: var(--b); --b: var(--a); --c: var(--a, 6px);
+                 width: var(--a, 7px); height: var(--c) }</style><p>",
+            "p",
+        );
+        assert_eq!((s.width, s.height), (Length::Px(7.0), Length::Px(6.0)));
+        let mut css = String::from("--x0: 1px 1px;");
+        for i in 1..64 {
+            css += &format!("--x{i}: var(--x{0}) var(--x{0});", i - 1);
+        }
+        let s = style_of(
+            &format!("<style>p {{ {css} width: var(--x63, 2px) }}</style><p>"),
+            "p",
+        );
+        assert_eq!(s.width, Length::Px(2.0));
+    }
+
+    #[test]
+    fn pseudo_elements_use_variables() {
+        let doc = Document::parse_html(
+            "<style>p { --t: 'hi' } p::before { content: var(--t); --c: #010203; color: var(--c) }
+             </style><p>",
+        );
+        let styled = resolve(&doc);
+        let p = find(&styled.root, &doc, "p").unwrap();
+        assert_eq!(p.children[0].style.color, rgb(1, 2, 3));
+        assert!(matches!(&p.children[0].children[0].kind, StyledKind::Text(t) if t == "hi"));
+    }
+
+    #[test]
+    fn opacity_values() {
+        let of = |css: &str| style_of(&format!("<p style='{css}'>x</p>"), "p").opacity;
+        assert_eq!(of("opacity: .5"), 0.5);
+        assert_eq!(of("opacity: 30%"), 0.3);
+        assert_eq!(of("opacity: 7"), 1.0);
+        assert_eq!(of("opacity: 0; animation: fade 1s"), 1.0);
+        assert_eq!(of("opacity: 0; animation: none"), 0.0);
+        let span = style_of("<span style='opacity: 0'>x</span>", "span");
+        assert!(!span.visible);
+    }
+
+    #[test]
+    fn cascade_layers() {
+        let html = "<style>
+             @layer base, theme;
+             @layer theme { p { width: 1px; height: 1px !important } @layer in { #x { width: 9px } } }
+             @layer base { #x { width: 2px; height: 2px !important; max-width: 2px } }
+             p { max-width: 3px }
+             </style><p id=x>";
+        let s = style_of(html, "p");
+        assert_eq!(
+            s.width,
+            Length::Px(1.0),
+            "later layer, outside nested layers"
+        );
+        assert_eq!(s.height, Length::Px(2.0), "important: the first layer wins");
+        assert_eq!(s.max_width, Some(Length::Px(3.0)), "unlayered wins");
+    }
 
     #[test]
     fn state_rules_decide_when_to_restyle() {

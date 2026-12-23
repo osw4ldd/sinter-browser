@@ -185,6 +185,25 @@ impl Selector {
         found.then_some(StateDependency { subject_only })
     }
 
+    /// A feature every matching element has, for looking rules up.
+    pub(crate) fn key(&self) -> crate::rules::Key<'_> {
+        use crate::rules::Key;
+        let Some(c) = self.compounds.first() else {
+            return Key::Any;
+        };
+        if let Some(id) = &c.id {
+            Key::Id(id)
+        } else if let Some(class) = c.classes.first() {
+            Key::Class(class)
+        } else if let Some(tag) = &c.tag {
+            Key::Tag(tag)
+        } else if let Some(a) = c.attrs.first() {
+            Key::Attr(&a.name)
+        } else {
+            Key::Any
+        }
+    }
+
     /// The pseudo-element this selector styles, if any.
     pub fn element(&self) -> Option<PseudoElement> {
         self.compounds.first().and_then(|c| c.element)

@@ -538,6 +538,26 @@ fn install_misc(ctx: &mut Context) {
     let perf = crate::perf::object(ctx);
     global_value(ctx, "performance", perf.into());
 
+    let css = JsObject::with_object_proto(ctx.intrinsics());
+    let supports = NativeFunction::from_fn_ptr(|_, args, ctx| {
+        let first = arg_string(args, 0, ctx)?;
+        Ok(match args.get(1) {
+            Some(_) => {
+                let value = arg_string(args, 1, ctx)?;
+                sinter_style::supports::declaration(&first, &value)
+            }
+            None => sinter_style::supports::condition(&first),
+        }
+        .into())
+    });
+    crate::host::define_fn(ctx, &css, "supports", 2, supports);
+    let escape = NativeFunction::from_fn_ptr(|_, args, ctx| {
+        let s = arg_string(args, 0, ctx)?;
+        Ok(js_str(&escape_ident(&s)))
+    });
+    crate::host::define_fn(ctx, &css, "escape", 1, escape);
+    global_value(ctx, "CSS", css.into());
+
     global_fn(ctx, "matchMedia", 1, crate::media::match_media);
     // Inline styles only (no computed values reach scripts yet).
     global_fn(ctx, "getComputedStyle", 1, |_, args, ctx| {
@@ -547,6 +567,28 @@ fn install_misc(ctx: &mut Context) {
             .ok_or_else(|| type_error("getComputedStyle needs an Element"))?;
         o.get(JsString::from("style"), ctx)
     });
+}
+
+/// `CSS.escape` (CSSOM "serialize an identifier").
+fn escape_ident(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for (i, c) in s.chars().enumerate() {
+        let leading_digit = c.is_ascii_digit() && (i == 0 || i == 1 && s.starts_with('-'));
+        match c {
+            '\0' => out.push('\u{FFFD}'),
+            '\u{1}'..='\u{1F}' | '\u{7F}' => out += &format!("\\{:x} ", c as u32),
+            c if leading_digit => out += &format!("\\{:x} ", c as u32),
+            '-' if s.len() == 1 => out += "\\-",
+            c if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') || !c.is_ascii() => {
+                out.push(c);
+            }
+            c => {
+                out.push('\\');
+                out.push(c);
+            }
+        }
+    }
+    out
 }
 
 /// Installs every window global. Prototypes must already be in the host.
