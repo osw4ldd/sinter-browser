@@ -109,6 +109,9 @@ pub struct Document {
     custom_changes: Option<Vec<CustomChange>>,
     /// The parser put the page in quirks mode (no or a legacy doctype).
     quirks: bool,
+    /// A media element was created: tree changes must be checked for them.
+    has_media: bool,
+    media_changes: Vec<MediaChange>,
 }
 
 /// One recorded tree change (DOM §4.3.2 mutation records, before observer matching).
@@ -144,6 +147,21 @@ pub enum CustomChange {
         old_value: Option<String>,
         new_value: Option<String>,
     },
+}
+
+/// A change that media elements (`<video>`, `<audio>`) react to (HTML §4.8.11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaChange {
+    /// The element's `src` attribute was set.
+    Source(NodeId),
+    /// The element, or a `<source>` child of it, was inserted.
+    Inserted(NodeId),
+    /// The element left its parent, alone or with an ancestor.
+    Removed(NodeId),
+}
+
+fn is_media_name(name: &str) -> bool {
+    matches!(name, "video" | "audio")
 }
 
 /// Whether `name` could name a custom element.
@@ -219,6 +237,9 @@ impl Document {
 
     fn push(&mut self, kind: NodeKind) -> NodeId {
         let id = NodeId(u32::try_from(self.nodes.len()).expect("DOM exceeds u32::MAX nodes"));
+        if let NodeKind::Element { local_name, .. } = &kind {
+            self.has_media |= is_media_name(local_name);
+        }
         self.nodes.push(Node {
             kind,
             parent: None,
@@ -593,6 +614,45 @@ impl Document {
         }
     }
 
+    /// Whether `id` is a `<video>` or `<audio>` element.
+    pub fn is_media(&self, id: NodeId) -> bool {
+        self.local_name(id).is_some_and(is_media_name)
+    }
+
+    /// Records the media elements in the subtrees of `roots`, which were just
+    /// inserted or are about to be removed.
+    fn note_media(&mut self, roots: &[NodeId], inserted: bool) {
+        if !self.has_media {
+            return;
+        }
+        for &root in roots {
+            let parent = self.node(root).parent;
+            if inserted
+                && self.local_name(root) == Some("source")
+                && let Some(p) = parent.filter(|&p| self.is_media(p))
+            {
+                self.media_changes.push(MediaChange::Inserted(p));
+            }
+            let mut stack = vec![root];
+            while let Some(id) = stack.pop() {
+                if self.is_media(id) {
+                    self.media_changes.push(if inserted {
+                        MediaChange::Inserted(id)
+                    } else {
+                        MediaChange::Removed(id)
+                    });
+                }
+                stack.extend(self.node(id).children.iter().rev());
+            }
+        }
+    }
+
+    /// Changes to media elements since the last call, in order. Parsing the
+    /// document itself is not a change.
+    pub fn take_media_changes(&mut self) -> Vec<MediaChange> {
+        std::mem::take(&mut self.media_changes)
+    }
+
     /// New detached element (`local_name` is lowercased, as in HTML documents).
     pub fn create_element(&mut self, local_name: &str) -> NodeId {
         let id = self.push(NodeKind::Element {
@@ -622,6 +682,7 @@ impl Document {
         }
         let (prev, next) = (self.previous_sibling(id), self.next_sibling(id));
         self.note_custom(&[id], false);
+        self.note_media(&[id], false);
         if let Some(p) = self.nodes[id.index()].parent.take() {
             self.nodes[p.index()].children.retain(|&c| c != id);
             self.record_children(p, Vec::new(), vec![id], prev, next);
@@ -663,6 +724,7 @@ impl Document {
         self.record_children(parent, vec![child], Vec::new(), prev, reference);
         self.note_inserted_scripts(child);
         self.note_custom(&[child], true);
+        self.note_media(&[child], true);
         self.touch();
         Ok(())
     }
@@ -722,6 +784,9 @@ impl Document {
             };
             // Setting an attribute to its current value is still a mutation (DOM §4.9.2).
             self.note_custom_attr(id, &name, old.as_deref(), Some(value));
+            if name == "src" && self.is_media(id) {
+                self.media_changes.push(MediaChange::Source(id));
+            }
             self.record(Mutation::Attribute {
                 target: id,
                 name,
@@ -778,7 +843,9 @@ impl Document {
     }
 
     fn remove_children(&mut self, id: NodeId) -> Vec<NodeId> {
-        self.note_custom(&self.node(id).children.clone(), false);
+        let children = self.node(id).children.clone();
+        self.note_custom(&children, false);
+        self.note_media(&children, false);
         let children = std::mem::take(&mut self.nodes[id.index()].children);
         for &c in &children {
             self.nodes[c.index()].parent = None;
@@ -811,6 +878,7 @@ impl Document {
         }
         let added = self.node(id).children.clone();
         self.note_custom(&added, true);
+        self.note_media(&added, true);
         self.record_children(id, added, removed, None, None);
         self.touch();
     }
@@ -1075,5 +1143,35 @@ mod tests {
         d.record_mutations(false);
         d.set_attr(a, "id", "z");
         assert!(d.take_mutations().is_empty());
+    }
+
+    #[test]
+    fn media_changes_are_tracked() {
+        let mut d = Document::parse_html("<body><video id=v></video><div id=box></div></body>");
+        let v = d.element_by_id("v").unwrap();
+        let body = d.find_element("body").unwrap();
+        assert!(d.take_media_changes().is_empty(), "parsing is not a change");
+
+        d.set_attr(v, "class", "x");
+        assert!(d.take_media_changes().is_empty(), "only src matters");
+        d.set_attr(v, "src", "a.mp4");
+        assert_eq!(d.take_media_changes(), [MediaChange::Source(v)]);
+
+        // A <source> child reports its media parent; elsewhere it is ignored.
+        let s = d.create_element("source");
+        d.append_child(body, s).unwrap();
+        assert!(d.take_media_changes().is_empty());
+        d.append_child(v, s).unwrap();
+        assert_eq!(d.take_media_changes(), [MediaChange::Inserted(v)]);
+
+        // Removal of an ancestor counts, as does media arriving through innerHTML.
+        let holder = d.element_by_id("box").unwrap();
+        d.append_child(holder, v).unwrap();
+        d.take_media_changes();
+        d.detach(holder);
+        assert_eq!(d.take_media_changes(), [MediaChange::Removed(v)]);
+        d.set_inner_html(body, "<p><audio src=x.mp3></audio></p>");
+        let a = d.find_element("audio").unwrap();
+        assert_eq!(d.take_media_changes(), [MediaChange::Inserted(a)]);
     }
 }

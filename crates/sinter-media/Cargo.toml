@@ -1,0 +1,11 @@
+[package]
+name = "sinter-media"
+description = "Media demuxing and decoding for sinter behind a platform-neutral trait. Current backend: Windows Media Foundation."
+version.workspace = true
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

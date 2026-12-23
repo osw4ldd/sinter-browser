@@ -250,9 +250,9 @@ enum Entry<'s> {
     Inline(InlineItem<'s>),
 }
 
-/// Replaced content painted from an image: `<img>` and inline `<svg>`.
+/// Replaced content: `<img>`, inline `<svg>` and `<video>`.
 fn is_image(c: &StyledNode) -> bool {
-    matches!(&c.kind, StyledKind::Element(t) if t == "img" || t == "svg")
+    matches!(&c.kind, StyledKind::Element(t) if t == "img" || t == "svg" || t == "video")
 }
 
 fn collect<'s>(children: &'s [StyledNode], out: &mut Vec<Entry<'s>>, depth: usize) {

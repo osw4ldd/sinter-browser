@@ -10,6 +10,7 @@
 pub mod forms;
 mod inline_svg;
 pub mod text_index;
+pub mod video;
 pub mod webfont;
 
 use std::collections::HashMap;
@@ -59,6 +60,13 @@ pub enum DisplayItem {
         rect: Rect,
         image: ImageRef,
         node: Option<NodeId>,
+    },
+    /// Box of a `<video>` element. The embedder paints the current frame into it,
+    /// or the poster while there is none (see [`video::contain`]).
+    Video {
+        rect: Rect,
+        node: NodeId,
+        poster: Option<ImageRef>,
     },
     /// `linear-gradient()` filling `rect`: angle in degrees (0 = to top,
     /// 90 = to right) and color stops at 0..=1 along the gradient line.
@@ -292,6 +300,8 @@ fn contains(r: &Rect, x: f32, y: f32) -> bool {
 pub struct Resources<'a> {
     /// Decoded image of an `<img>` element.
     pub image: &'a dyn Fn(NodeId) -> Option<ImageRef>,
+    /// `<video>` elements, with their poster if it is loaded.
+    pub video: &'a dyn Fn(NodeId) -> Option<Option<ImageRef>>,
     /// Background `i` of the styled document and its decoded image, if loaded.
     pub background: &'a dyn Fn(u32) -> Option<(Background, Option<ImageRef>)>,
 }
@@ -577,7 +587,13 @@ fn paint_flow<'b>(
 fn paint_self(b: &LayoutBox, images: Images<'_>, out: &mut Vec<DisplayItem>) {
     match &b.kind {
         BoxKind::Image { node } => {
-            if let Some(image) = (images.image)(*node)
+            if let Some(poster) = (images.video)(*node) {
+                out.push(DisplayItem::Video {
+                    rect: b.rect,
+                    node: *node,
+                    poster,
+                });
+            } else if let Some(image) = (images.image)(*node)
                 && b.rect.width > 0.0
                 && b.rect.height > 0.0
             {
@@ -707,6 +723,7 @@ pub fn build_display_list_with(
 ) -> DisplayList {
     let res = Resources {
         image: images,
+        video: &|_| None,
         background: &|_| None,
     };
     let mut items = Vec::new();
@@ -772,12 +789,17 @@ pub struct Page {
     decoded_svgs: HashMap<String, Option<ImageRef>>,
     /// Web font files by URL: `None` while loading or after failing.
     fonts: HashMap<String, FontEntry>,
+    /// Picture sizes of `<video>` elements with a loaded video.
+    videos: HashMap<NodeId, (f32, f32)>,
 }
 
 struct PageImages<'a>(&'a Page);
 
 impl ImageSizes for PageImages<'_> {
     fn natural_size(&self, node: NodeId) -> Option<(f32, f32)> {
+        if self.0.is_video(node) {
+            return Some(self.0.video_box(node));
+        }
         let image = self.0.image_for(node)?;
         Some(image.0.natural_size())
     }
@@ -799,6 +821,7 @@ impl Page {
             drawings: HashMap::new(),
             decoded_svgs: HashMap::new(),
             fonts: HashMap::new(),
+            videos: HashMap::new(),
         };
         page.draw_inline_svgs();
         page
@@ -859,8 +882,11 @@ impl Page {
         let wanted: Vec<String> = self
             .doc
             .elements()
-            .filter(|&e| self.doc.local_name(e) == Some("img"))
-            .filter_map(|e| self.image_url(e))
+            .filter_map(|e| match self.doc.local_name(e)? {
+                "img" => self.image_url(e),
+                "video" => self.poster_url(e),
+                _ => None,
+            })
             .chain(
                 self.styled
                     .backgrounds
@@ -1030,6 +1056,7 @@ impl Page {
                     node: Some(n),
                     ..
                 } if contains(rect, x, y) => Some(*n),
+                DisplayItem::Video { rect, node, .. } if contains(rect, x, y) => Some(*node),
                 _ => None,
             });
         // Text runs report their text node; events target its parent element.
@@ -1173,6 +1200,7 @@ impl Page {
             &root,
             &Resources {
                 image: &|n| self.image_for(n),
+                video: &|n| self.is_video(n).then(|| self.poster(n)),
                 background: &background,
             },
         );

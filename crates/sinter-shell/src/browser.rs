@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use sinter_js::{FetchRequest, FetchResponse, HistoryOp, Realm, RealmOptions};
+use sinter_js::{FetchRequest, FetchResponse, HistoryOp, MediaEvent, MediaOp, Realm, RealmOptions};
 use sinter_net::{Diagnostics, Url};
 use sinter_render::{NodeId, Page};
 
@@ -78,6 +78,16 @@ pub struct JsEffects {
     pub scroll: Option<f32>,
 }
 
+/// Answers every media load with an error: there is no decoder yet (milestone M6b).
+pub fn refuse_media(realm: &mut Realm, doc: &mut sinter_dom::Document) {
+    for c in realm.take_media() {
+        if let MediaOp::Load { .. } = c.op {
+            let ev = MediaEvent::Failed("Media playback is not supported yet.".to_owned());
+            realm.media_event(doc, c.node, c.load, ev);
+        }
+    }
+}
+
 /// Element boxes from the shell's latest layout, for script geometry queries.
 pub type Boxes = Arc<HashMap<NodeId, [f32; 4]>>;
 
@@ -137,6 +147,7 @@ impl Tab {
             return JsEffects::default();
         };
         realm.take_console(); // already echoed to stderr
+        refuse_media(realm, page.document_mut());
         let changed = page.refresh();
         if changed {
             self.title = page.title();

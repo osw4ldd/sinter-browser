@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Media test page</title>
+<style>body { font: 16px sans-serif; margin: 16px } video { border: 1px solid gray } pre { font-size: 13px }</style>
+<h1>Media test page</h1>
+<p>A muted clip that starts by itself, a clip that only shows its poster, and sound.</p>
+<video id="clip" src="clip.mp4" muted autoplay></video>
+<video id="still" src="clip.mp4" poster="poster.svg" preload="none" width="320" height="180"></video>
+<audio id="sound" src="tone.mp3"></audio>
+<pre id="log"></pre>
+<script>
+const log = document.getElementById("log");
+const say = (line) => { log.textContent += line + "\n"; };
+for (const el of document.querySelectorAll("video, audio")) {
+  for (const type of ["loadedmetadata", "playing", "seeked", "ended", "error"]) {
+    el.addEventListener(type, () => {
+      let line = el.id + ": " + type + " duration=" + el.duration.toFixed(2);
+      if (el.videoWidth) line += " size=" + el.videoWidth + "x" + el.videoHeight;
+      if (el.error) line += " error=" + el.error.code + " " + el.error.message;
+      say(line);
+    });
+  }
+}
+const v = document.getElementById("clip");
+for (const t of ['video/mp4; codecs="avc1.42E01E, mp4a.40.2"', "audio/mpeg", "video/webm", "video/x-unknown"])
+  say("canPlayType " + t + ": " + (v.canPlayType(t) || "no"));
+</script>

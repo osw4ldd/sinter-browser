@@ -2019,6 +2019,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sinter-media"
+version = "0.1.0"
+
+[[package]]
 name = "sinter-net"
 version = "0.1.0"
 dependencies = [

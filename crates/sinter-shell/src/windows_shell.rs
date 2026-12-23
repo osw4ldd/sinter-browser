@@ -2418,22 +2418,20 @@ impl App {
                             if oy + r.y > c.bottom() || oy + r.y + r.height < c.y {
                                 continue;
                             }
-                            let bmp = App::bitmap(bitmaps, p.target, &image.0)?;
-                            let dst = D2D_RECT_F {
-                                left: ox + r.x,
-                                top: oy + r.y,
-                                right: ox + r.x + r.width,
-                                bottom: oy + r.y + r.height,
-                            };
-                            // SAFETY: `bmp` was created by this render target; `dst` is a local.
-                            unsafe {
-                                p.target.DrawBitmap(
-                                    &bmp,
-                                    Some(&dst),
-                                    1.0,
-                                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                                    None,
-                                );
+                            let dst = R::new(ox + r.x, oy + r.y, r.width, r.height);
+                            p.image(bitmaps, image, dst)?;
+                        }
+                        DisplayItem::Video {
+                            rect: r, poster, ..
+                        } => {
+                            if oy + r.y > c.bottom() || oy + r.y + r.height < c.y {
+                                continue;
+                            }
+                            if let Some(image) = poster {
+                                let (w, h) = image.0.natural_size();
+                                let r = sinter_render::video::contain(r, w, h);
+                                let dst = R::new(ox + r.x, oy + r.y, r.width, r.height);
+                                p.image(bitmaps, image, dst)?;
                             }
                         }
                         DisplayItem::Text {
@@ -2966,6 +2964,7 @@ fn run_scripts_headless(
             break;
         }
         let deadline = Instant::now() + window;
+        browser::refuse_media(&mut realm, page.document_mut());
         let fetches = realm.take_fetches();
         let timers_due = realm.next_timer().is_some_and(|t| t <= deadline);
         if fetches.is_empty() && !timers_due {
@@ -3279,6 +3278,22 @@ impl Painter<'_> {
             } else {
                 self.target.FillRectangle(&d2d_rect(r), &brush);
             }
+        }
+        Ok(())
+    }
+
+    /// Draws `image` scaled into `dst`.
+    fn image(&self, bitmaps: &BitmapCache, image: &sinter_render::ImageRef, dst: R) -> Result<()> {
+        let bmp = App::bitmap(bitmaps, self.target, &image.0)?;
+        // SAFETY: `bmp` was created by this render target; the rectangle is a local.
+        unsafe {
+            self.target.DrawBitmap(
+                &bmp,
+                Some(&d2d_rect(dst)),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
         }
         Ok(())
     }
