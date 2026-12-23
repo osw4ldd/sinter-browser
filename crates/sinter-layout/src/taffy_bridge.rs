@@ -3,6 +3,7 @@
 //! WebKit counterpart: `RenderFlexibleBox` and `RenderGrid` (here the algorithms come
 //! from `taffy`; sinter lays out each item's contents itself).
 
+use sinter_style::grid_areas::Areas;
 use sinter_style::{
     Align, BOTTOM, BoxSizing, Breadth, ComputedStyle, FlexDirection, FlexWrap, GridLine,
     GridTemplate, LEFT, Length, RIGHT, TOP, Track,
@@ -140,7 +141,8 @@ fn template(t: &GridTemplate, basis: Option<f32>) -> Vec<GridTemplateComponent<S
 
 fn placement(g: GridLine) -> GridPlacement<String> {
     match g {
-        GridLine::Auto => GridPlacement::Auto,
+        // Names are resolved by `item_style`.
+        GridLine::Auto | GridLine::Named(_) => GridPlacement::Auto,
         GridLine::Line(i) => GridPlacement::from_line_index(i),
         GridLine::Span(n) => GridPlacement::from_span(n),
     }
@@ -159,9 +161,12 @@ pub(crate) fn item_style(
     s: &ComputedStyle,
     container: (f32, Option<f32>),
     column: bool,
+    areas: &Areas,
 ) -> taffy::Style<String> {
     let b = &s.boxes;
     let (cw, ch) = (Some(container.0), container.1);
+    let grid_column = areas.resolve(b.grid_column, false);
+    let grid_row = areas.resolve(b.grid_row, true);
     taffy::Style {
         display: taffy::style::Display::Block,
         box_sizing: box_sizing(s),
@@ -204,12 +209,12 @@ pub(crate) fn item_style(
         flex_basis: dim(b.flex_basis, if column { ch } else { cw }),
         align_self: items(b.align_self),
         grid_column: Line {
-            start: placement(b.grid_column.0),
-            end: placement(b.grid_column.1),
+            start: placement(grid_column.0),
+            end: placement(grid_column.1),
         },
         grid_row: Line {
-            start: placement(b.grid_row.0),
-            end: placement(b.grid_row.1),
+            start: placement(grid_row.0),
+            end: placement(grid_row.1),
         },
         ..Default::default()
     }

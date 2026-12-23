@@ -71,7 +71,7 @@ The engine is the `sinter-dom`, `sinter-style`, `sinter-layout`, `sinter-image` 
 | Can | Cannot yet |
 |---|---|
 | Articles, news, documentation and other pages made mostly of text and images | Large web applications: webmail, office suites, banking |
-| Modern CSS layout: flexbox, grid, sticky, media queries, web fonts | Transforms, transitions, animations, shadows, filters, `opacity` |
+| Modern CSS: flexbox, grid with named areas, sticky, variables, `calc()`, layers, media queries, web fonts | Transforms, transitions, animations, shadows, filters |
 | PNG, JPEG, GIF (first frame), WebP, SVG and ICO images | Video, audio, Canvas, WebGL |
 | Scripts and ES modules, single-page navigation, some React sites | Workers, IndexedDB, WebSocket, `Intl`; fast execution of heavy scripts (no JIT) |
 | Forms, selection, find on page, zoom, light and dark mode | Screen readers, extensions |
@@ -80,10 +80,10 @@ How some real sites did in December 2026, rendered headless with scripts on:
 
 | Site | Result |
 |---|---|
-| Wikipedia, docs.rs | Render |
+| Wikipedia, MDN, docs.rs, the Rust book | Render |
 | BBC News, react.dev | Render, with their scripts running; loading is slow |
-| GitHub | Loads and shows icons, but the layout is mostly unstyled |
-| YouTube | Its application starts without script errors and draws the top bar; the rest of the page is empty, no video |
+| GitHub | Repository pages render with their layout; parts filled in by scripts (last commits, dates) stay empty |
+| YouTube | Search results show with thumbnails, titles and channels, after about a minute of loading; most icons are missing, the start page is empty, no video |
 | The Verge | Did not finish loading |
 
 Details are in [What works today](#what-works-today) and
@@ -96,7 +96,7 @@ Details are in [What works today](#what-works-today) and
 | Platform | Windows 10/11 x64 only (the engine crates are platform-neutral; other shells may follow) |
 | Releases | None yet; build from source |
 | Daily use | Not recommended yet |
-| Tests | 193 unit tests; `cargo clippy` and `cargo deny` clean |
+| Tests | 215 unit tests; `cargo clippy` and `cargo deny` clean |
 
 Progress is tracked milestone by milestone in [docs/architecture.md](docs/architecture.md),
 with screenshots in [design/screenshots](design/screenshots).
@@ -165,7 +165,7 @@ Being honest about the gaps matters more than a long feature list:
 - **Some search engines.** Google and Yandex result pages need more JavaScript than Sinter
   runs today, and some sites show bot checks; they are marked "may need JavaScript".
 - **CSS gaps.** Transforms, transitions and animations, shadows,
-  filters, `opacity`, multiple backgrounds and more.
+  filters, multiple backgrounds and more.
 - **Accessibility.** No screen reader (UI Automation) support yet.
 - **Extensions, sync, password manager, downloads manager:** not available.
 

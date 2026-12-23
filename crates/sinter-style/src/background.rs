@@ -39,6 +39,38 @@ pub struct Background {
     pub position: (Length, Length),
     /// Repeat horizontally, vertically.
     pub repeat: (bool, bool),
+    /// The image is a mask: its opaque parts are painted in this color.
+    pub tint: Option<Color>,
+}
+
+/// The mask image (`mask`, `mask-*`, also with `-webkit-`) over a background of `color`.
+/// Only images are supported, not gradients or `url(#id)`; the mask applies to the
+/// background color, not to the content. That covers the common use, icons.
+pub(crate) fn mask(
+    decls: &[&Declaration],
+    color: Color,
+    em: f32,
+    units: &Units,
+) -> Option<Background> {
+    let renamed: Vec<Declaration> = decls
+        .iter()
+        .filter_map(|d| {
+            let name = d.name.strip_prefix("-webkit-").unwrap_or(&d.name);
+            let rest = name.strip_prefix("mask")?;
+            Some(Declaration {
+                name: format!("background{rest}"),
+                ..(*d).clone()
+            })
+        })
+        .collect();
+    if renamed.is_empty() {
+        return None;
+    }
+    let bg = from_declarations(&renamed.iter().collect::<Vec<_>>(), em, units)?;
+    matches!(&bg.image, BgImage::Url(u) if !u.starts_with('#')).then_some(Background {
+        tint: Some(color),
+        ..bg
+    })
 }
 
 #[derive(Default)]
@@ -102,6 +134,7 @@ pub fn from_declarations(decls: &[&Declaration], em: f32, units: &Units) -> Opti
         size,
         position,
         repeat,
+        tint: None,
     })
 }
 

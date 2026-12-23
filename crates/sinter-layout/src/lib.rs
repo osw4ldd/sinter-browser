@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use sinter_dom::NodeId;
+use sinter_style::grid_areas::Areas;
 use sinter_style::{
     BOTTOM, BoxProps, BoxSizing, Clear, Color, ComputedStyle, Float, FontFamily, LEFT, Length,
     Position, RIGHT, Sides, StyledKind, StyledNode, TOP, TextAlign, WhiteSpace,
@@ -1258,6 +1259,7 @@ impl<'e, 't> Ctx<'e, 't> {
         items.sort_by_key(|c| c.boxes().order);
         let mut tree: TaffyTree<usize> = TaffyTree::new();
         tree.disable_rounding();
+        let areas = b.boxes().grid_areas.map(Areas::new).unwrap_or_default();
         let column = !b.style.display.is_grid()
             && matches!(
                 b.boxes().flex_direction,
@@ -1267,7 +1269,7 @@ impl<'e, 't> Ctx<'e, 't> {
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                let style = taffy_bridge::item_style(&c.style, (width, height), column);
+                let style = taffy_bridge::item_style(&c.style, (width, height), column, &areas);
                 tree.new_leaf_with_context(style, i).ok()
             })
             .collect();
@@ -2007,6 +2009,26 @@ mod tests {
         assert_eq!((r["b"].x, r["b"].width), (110.0, 100.0));
         assert_eq!(r["c"].x, 220.0);
         assert_eq!((r["d"].y, r["d"].width), (30.0, 320.0));
+    }
+
+    #[test]
+    fn named_grid_areas_and_calc() {
+        let r = by_id(
+            &format!(
+                "{RESET}<div style='display:grid;grid-template:\"head head\" 30px \"nav main\" / 100px 1fr'>\
+             <div id=m style='grid-area:main;height:20px'></div>\
+             <div id=n style='grid-area:nav'></div><div id=h style='grid-area:head'></div></div>\
+             <div style='display:flex'><div id=f style='width:calc(50% - 10px);height:1px'></div></div>\
+             <div id=b style='width:min(100%, 90px);margin-left:calc(10% + 1px);height:1px'></div>"
+            ),
+            300.0,
+            &NoImages,
+        );
+        assert_eq!((r["h"].x, r["h"].y, r["h"].width), (0.0, 0.0, 300.0));
+        assert_eq!((r["n"].x, r["n"].y, r["n"].width), (0.0, 30.0, 100.0));
+        assert_eq!((r["m"].x, r["m"].y, r["m"].width), (100.0, 30.0, 200.0));
+        assert_eq!(r["f"].width, 140.0);
+        assert_eq!((r["b"].x, r["b"].width), (31.0, 90.0));
     }
 
     #[test]

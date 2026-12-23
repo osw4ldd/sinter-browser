@@ -14,6 +14,7 @@ mod calc;
 pub mod css;
 pub mod fonts;
 pub mod forms;
+pub mod grid_areas;
 pub mod media;
 mod rules;
 pub mod selector;
@@ -672,10 +673,19 @@ impl Resolver<'_> {
 
     /// Records the background image of `s` from its declarations, if any.
     fn apply_background(&self, s: &mut ComputedStyle, decls: &[&Declaration]) {
-        if !decls.iter().any(|d| d.name.starts_with("background")) {
-            return;
-        }
-        if let Some(bg) = background::from_declarations(decls, s.font_size, &self.units) {
+        let color = match s.background {
+            Color::CurrentColor => s.color,
+            c => c,
+        };
+        let bg = if let Some(mask) = background::mask(decls, color, s.font_size, &self.units) {
+            s.background = Color::TRANSPARENT;
+            Some(mask)
+        } else if decls.iter().any(|d| d.name.starts_with("background")) {
+            background::from_declarations(decls, s.font_size, &self.units)
+        } else {
+            None
+        };
+        if let Some(bg) = bg {
             let mut all = self.backgrounds.borrow_mut();
             s.background_image = Some(all.len() as u32);
             all.push(bg);
@@ -1483,6 +1493,27 @@ mod tests {
         let p = find(&styled.root, &doc, "p").unwrap();
         assert_eq!(p.children[0].style.color, rgb(1, 2, 3));
         assert!(matches!(&p.children[0].children[0].kind, StyledKind::Text(t) if t == "hi"));
+    }
+
+    #[test]
+    fn mask_images_tint_the_background() {
+        let doc = Document::parse_html(
+            "<style>p { color: red; background-color: currentColor;
+                 -webkit-mask: url(a.svg) no-repeat center / 20px }
+             div { background: red; mask-image: linear-gradient(red, blue) }</style><p></p><div>",
+        );
+        let styled = resolve(&doc);
+        let p = find(&styled.root, &doc, "p").unwrap().style;
+        assert_eq!(p.background, Color::TRANSPARENT);
+        let bg = &styled.backgrounds[p.background_image.unwrap() as usize];
+        assert_eq!(bg.tint, Some(rgb(255, 0, 0)));
+        assert_eq!(bg.image, background::BgImage::Url("a.svg".into()));
+        assert_eq!(bg.repeat, (false, false));
+        let div = find(&styled.root, &doc, "div").unwrap().style;
+        assert_eq!(
+            (div.background, div.background_image),
+            (rgb(255, 0, 0), None)
+        );
     }
 
     #[test]

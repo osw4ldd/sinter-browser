@@ -31,10 +31,10 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND,
     D2D1_DASH_STYLE_SOLID, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LAYER_OPTIONS_NONE,
-    D2D1_LAYER_PARAMETERS, D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_NONE,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
-    ID2D1StrokeStyle,
+    D2D1_LAYER_PARAMETERS, D2D1_LINE_JOIN_ROUND, D2D1_OPACITY_MASK_CONTENT_GRAPHICS,
+    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES, D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory,
+    ID2D1HwndRenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC,
@@ -2426,7 +2426,12 @@ impl App {
                                 *width,
                             );
                         }
-                        DisplayItem::Image { rect: r, image, .. } => {
+                        DisplayItem::Image {
+                            rect: r,
+                            image,
+                            tint,
+                            ..
+                        } => {
                             if oy + r.y > c.bottom() || oy + r.y + r.height < c.y {
                                 continue;
                             }
@@ -2437,6 +2442,10 @@ impl App {
                                 right: ox + r.x + r.width,
                                 bottom: oy + r.y + r.height,
                             };
+                            if let Some(tint) = tint {
+                                p.fill_mask(&bmp, &dst, colors.resolve(*tint, t));
+                                continue;
+                            }
                             // SAFETY: `bmp` was created by this render target; `dst` is a local.
                             unsafe {
                                 p.target.DrawBitmap(
@@ -3445,6 +3454,25 @@ impl Painter<'_> {
     fn pop_clip(&self) {
         // SAFETY: only called to match an earlier `push_clip` on this target.
         unsafe { self.target.PopAxisAlignedClip() };
+    }
+
+    /// Fills `dst` with `color` where `mask` is opaque.
+    fn fill_mask(&self, mask: &ID2D1Bitmap, dst: &D2D_RECT_F, color: D2D1_COLOR_F) {
+        // SAFETY: `mask` belongs to this live target, `dst` is a local; the
+        // antialias mode, which the call requires to be aliased, is restored.
+        unsafe {
+            let mode = self.target.GetAntialiasMode();
+            self.target.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+            self.brush.SetColor(&color);
+            self.target.FillOpacityMask(
+                mask,
+                self.brush,
+                D2D1_OPACITY_MASK_CONTENT_GRAPHICS,
+                Some(dst),
+                None,
+            );
+            self.target.SetAntialiasMode(mode);
+        }
     }
 
     /// Starts a group painted with `opacity`; needs a matching [`Painter::close`].

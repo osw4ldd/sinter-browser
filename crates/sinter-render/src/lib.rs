@@ -58,6 +58,8 @@ pub enum DisplayItem {
     Image {
         rect: Rect,
         image: ImageRef,
+        /// Paint the image's opaque parts in this color (mask images).
+        tint: Option<Color>,
         node: Option<NodeId>,
     },
     /// `linear-gradient()` filling `rect`: angle in degrees (0 = to top,
@@ -427,6 +429,7 @@ fn paint_background(
                             height: h,
                         },
                         image: image.clone(),
+                        tint: bg.tint,
                         node,
                     });
                 }
@@ -603,6 +606,7 @@ fn paint_self(b: &LayoutBox, images: Images<'_>, out: &mut Vec<DisplayItem>) {
                 out.push(DisplayItem::Image {
                     rect: b.rect,
                     image,
+                    tint: None,
                     node: Some(*node),
                 });
             }
