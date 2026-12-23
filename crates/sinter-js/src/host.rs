@@ -88,10 +88,18 @@ pub(crate) struct Host {
     pub console: Vec<String>,
     /// Border boxes from the embedder's last layout, in document px.
     pub boxes: Arc<Geometry>,
+    /// Lays out the document as it is now; set while the embedder can.
+    pub layout_hook: Option<crate::LayoutHook>,
+    /// Document generation of the last layout made for a script, how long that
+    /// layout took and when it ended.
+    pub forced_layout: Option<(u64, Duration, Instant)>,
     /// How many different layouts the embedder has provided.
     pub layouts: u32,
-    /// Callbacks to run after the next layout.
-    pub after_layout: Vec<JsValue>,
+    /// `IntersectionObserver`s and `ResizeObserver`s with targets, the function that
+    /// checks them, and whether a timer for it is queued.
+    pub observers: Vec<JsObject>,
+    pub observer_check: JsValue,
+    pub observer_check_queued: bool,
     /// Document scroll offset (x, y) and scrollable size (width, height).
     pub scroll: (f32, f32),
     pub page_size: (f32, f32),

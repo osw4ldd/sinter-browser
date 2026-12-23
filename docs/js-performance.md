@@ -237,3 +237,10 @@ Next, in this order:
 3. **Object allocation and classes**, the slowest part of execution in the microbenchmarks.
 4. **A baseline JIT** only after that, and only if profiles show time in hot loops. It needs
    generated machine code, which means `unsafe` and a larger attack surface.
+
+## Restyling (December 2026)
+
+On the YouTube start page (18,383 rules, 3.2 MB of CSS) a restyle took 94 to 148 ms, of
+which 64 to 106 ms was parsing the same style sheets again; a layout took 2 to 3 ms.
+Parsed sheets are now cached, so a script that asks for an element's size can have the
+page restyled and laid out on the spot.

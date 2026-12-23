@@ -775,6 +775,9 @@ fn is_module_script(doc: &Document, id: NodeId) -> bool {
         .is_some_and(|t| t.trim().eq_ignore_ascii_case("module"))
 }
 
+/// Border boxes of elements, in document px.
+pub type Boxes = Arc<HashMap<NodeId, [f32; 4]>>;
+
 /// A parsed and styled page; layout is redone per viewport width.
 #[derive(Debug, Clone)]
 pub struct Page {
@@ -785,6 +788,8 @@ pub struct Page {
     sheets: HashMap<NodeId, String>,
     /// Document generation the styled tree was built from.
     styled_generation: u64,
+    /// Styles were resolved during a script; the next [`Page::refresh`] reports it.
+    refreshed: bool,
     /// Document URL, for resolving image sources.
     base: Option<url::Url>,
     /// Images by absolute URL.
@@ -817,6 +822,7 @@ impl Page {
             styled,
             viewport: (1024.0, 768.0),
             sheets: HashMap::new(),
+            refreshed: false,
             base: None,
             images: HashMap::new(),
             drawings: HashMap::new(),
@@ -1007,11 +1013,20 @@ impl Page {
     /// Re-resolves styles if the DOM changed since the last resolution.
     /// Returns whether it did (callers should drop cached display lists).
     pub fn refresh(&mut self) -> bool {
+        let refreshed = std::mem::take(&mut self.refreshed);
         if self.doc.generation() == self.styled_generation {
-            return false;
+            return refreshed;
         }
         self.restyle();
         true
+    }
+
+    /// Element boxes and page size of the current DOM, for a script that asks for them
+    /// while it runs (CSSOM View "forced layout").
+    pub fn layout_for_script(&mut self, measurer: &dyn TextMeasurer) -> (Boxes, (f32, f32)) {
+        self.refreshed |= self.refresh();
+        let (root, boxes) = self.layout_boxes(self.viewport.0, measurer);
+        (boxes, (self.viewport.0, root.rect.height))
     }
 
     /// Classic and module scripts to run, in document order.
@@ -1177,8 +1192,7 @@ impl Page {
             })
     }
 
-    /// Lays out and paints at `viewport_width` CSS px.
-    pub fn layout(&self, viewport_width: f32, measurer: &dyn TextMeasurer) -> DisplayList {
+    fn layout_boxes(&self, viewport_width: f32, measurer: &dyn TextMeasurer) -> (LayoutBox, Boxes) {
         let env = LayoutEnv {
             viewport: (viewport_width, self.viewport.1),
             measurer,
@@ -1186,6 +1200,12 @@ impl Page {
         };
         let root = sinter_layout::layout_with(&self.styled.root, &env);
         let boxes = Arc::new(element_boxes(&root, &self.doc));
+        (root, boxes)
+    }
+
+    /// Lays out and paints at `viewport_width` CSS px.
+    pub fn layout(&self, viewport_width: f32, measurer: &dyn TextMeasurer) -> DisplayList {
+        let (root, boxes) = self.layout_boxes(viewport_width, measurer);
         let background = |i: u32| {
             let bg = self.styled.backgrounds.get(i as usize)?.clone();
             let image = match &bg.image {

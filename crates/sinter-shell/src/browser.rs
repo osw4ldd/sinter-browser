@@ -1,13 +1,15 @@
 //! Platform-independent browser state: tabs, session history, navigation and
 //! address-bar input interpretation.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::rc::Rc;
 use std::time::Instant;
 
+use sinter_dom::Document;
 use sinter_js::{FetchRequest, FetchResponse, HistoryOp, Realm, RealmOptions};
 use sinter_net::{Diagnostics, Url};
-use sinter_render::{NodeId, Page};
+use sinter_render::{Boxes, NodeId, Page, TextMeasurer};
 
 /// Key that page zoom is remembered under: the host, or the scheme for hostless URLs.
 fn site_key(url: &str) -> Option<String> {
@@ -46,6 +48,48 @@ pub enum Traversal {
     SameDocument(JsEffects),
 }
 
+/// Measures text for layouts that scripts ask for.
+#[derive(Clone)]
+pub struct Measurer(pub Rc<dyn TextMeasurer>);
+
+impl std::fmt::Debug for Measurer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Measurer")
+    }
+}
+
+/// Enters `realm` with the page's document. Meanwhile the rest of the page is lent to
+/// the realm, which lays it out when a script asks for the size of an element.
+pub fn enter<R>(
+    page: &mut Option<Page>,
+    realm: &mut Realm,
+    measurer: Option<&Measurer>,
+    f: impl FnOnce(&mut Realm, &mut Document) -> R,
+) -> Option<R> {
+    let Some(measurer) = measurer.cloned() else {
+        return page.as_mut().map(|p| f(realm, p.document_mut()));
+    };
+    let mut lent = page.take()?;
+    let mut doc = std::mem::take(lent.document_mut());
+    let lent = Rc::new(RefCell::new(lent));
+    let shared = lent.clone();
+    realm.set_layout_hook(Some(Rc::new(move |doc: &mut Document| {
+        let mut page = shared.borrow_mut();
+        std::mem::swap(page.document_mut(), doc);
+        let layout = page.layout_for_script(&*measurer.0);
+        std::mem::swap(page.document_mut(), doc);
+        layout
+    })));
+    let result = f(realm, &mut doc);
+    realm.set_layout_hook(None);
+    // The hook held the only other reference.
+    *page = Rc::into_inner(lent).map(RefCell::into_inner);
+    if let Some(page) = page {
+        *page.document_mut() = doc;
+    }
+    Some(result)
+}
+
 /// A browsing context.
 #[derive(Debug)]
 pub struct Tab {
@@ -61,6 +105,8 @@ pub struct Tab {
     pub diag: Option<Diagnostics>,
     /// The shown page's script realm (created on the UI thread after a load).
     pub realm: Option<Realm>,
+    /// Set with the realm when its scripts may lay out the page.
+    pub measurer: Option<Measurer>,
     /// Load id that produced the shown page (routes late fetch results).
     pub page_id: u64,
 }
@@ -78,9 +124,6 @@ pub struct JsEffects {
     pub scroll: Option<f32>,
 }
 
-/// Element boxes from the shell's latest layout, for script geometry queries.
-pub type Boxes = Arc<HashMap<NodeId, [f32; 4]>>;
-
 impl Tab {
     fn new(url: String) -> Self {
         Tab {
@@ -96,6 +139,7 @@ impl Tab {
             scroll_y: 0.0,
             diag: None,
             realm: None,
+            measurer: None,
             page_id: 0,
         }
     }
@@ -112,11 +156,14 @@ impl Tab {
         user_agent: &str,
         viewport: (f32, f32),
         layout: Option<(Boxes, f32)>,
+        measurer: Option<Measurer>,
     ) -> JsEffects {
         let url = self.url().to_owned();
         let Some(page) = self.page.as_mut() else {
             return JsEffects::default();
         };
+        page.set_viewport(viewport.0, viewport.1);
+        self.measurer = measurer;
         let mut realm = Realm::new(RealmOptions {
             url,
             user_agent: user_agent.to_owned(),
@@ -125,10 +172,17 @@ impl Tab {
         if let Some((boxes, height)) = layout {
             realm.set_layout(boxes, (0.0, self.scroll_y), (viewport.0, height));
         }
-        realm.run_page_scripts(page.document_mut(), scripts);
-        realm.document_loaded(page.document_mut());
         self.realm = Some(realm);
+        self.enter(|realm, doc| {
+            realm.run_page_scripts(doc, scripts);
+            realm.document_loaded(doc);
+        });
         self.js_effects()
+    }
+
+    fn enter<R>(&mut self, f: impl FnOnce(&mut Realm, &mut Document) -> R) -> Option<R> {
+        let realm = self.realm.as_mut()?;
+        enter(&mut self.page, realm, self.measurer.as_ref(), f)
     }
 
     /// Restyles after script work and collects the realm's requests.
@@ -156,10 +210,8 @@ impl Tab {
 
     /// Fires a trusted DOM event; `false` when a listener prevented the default.
     pub fn fire(&mut self, target: NodeId, ty: &str, cancelable: bool) -> bool {
-        match (self.page.as_mut(), self.realm.as_mut()) {
-            (Some(page), Some(realm)) => realm.fire(page.document_mut(), target, ty, cancelable),
-            _ => true,
-        }
+        self.enter(|realm, doc| realm.fire(doc, target, ty, cancelable))
+            .unwrap_or(true)
     }
 
     /// Gives scripts the latest layout (boxes, scroll offset, document size).
@@ -172,22 +224,18 @@ impl Tab {
     /// Reports a viewport change to scripts (`resize`, media query `change`).
     /// Returns their effects when the size actually changed.
     pub fn set_viewport(&mut self, width: f32, height: f32) -> Option<JsEffects> {
-        let (Some(page), Some(realm)) = (self.page.as_mut(), self.realm.as_mut()) else {
-            return None;
-        };
+        let realm = self.realm.as_ref()?;
         if realm.viewport() == (width, height) {
             return None;
         }
-        realm.set_viewport(page.document_mut(), width, height);
+        self.enter(|realm, doc| realm.set_viewport(doc, width, height));
         Some(self.js_effects())
     }
 
     /// Dispatches a click; `false` when a listener prevented the default action.
     pub fn click(&mut self, target: NodeId) -> bool {
-        match (self.page.as_mut(), self.realm.as_mut()) {
-            (Some(page), Some(realm)) => realm.click(page.document_mut(), target),
-            _ => true,
-        }
+        self.enter(|realm, doc| realm.click(doc, target))
+            .unwrap_or(true)
     }
 
     pub fn next_timer(&self) -> Option<Instant> {
@@ -195,15 +243,11 @@ impl Tab {
     }
 
     pub fn run_timers(&mut self, now: Instant) {
-        if let (Some(page), Some(realm)) = (self.page.as_mut(), self.realm.as_mut()) {
-            realm.run_timers(page.document_mut(), now);
-        }
+        self.enter(|realm, doc| realm.run_timers(doc, now));
     }
 
     pub fn finish_fetch(&mut self, id: u32, result: Result<FetchResponse, String>) {
-        if let (Some(page), Some(realm)) = (self.page.as_mut(), self.realm.as_mut()) {
-            realm.finish_fetch(page.document_mut(), id, result);
-        }
+        self.enter(|realm, doc| realm.finish_fetch(doc, id, result));
     }
 
     pub fn can_go_back(&self) -> bool {
@@ -383,8 +427,7 @@ impl Browser {
         if doc != 0
             && t.history[target].doc == doc
             && t.pending.is_none()
-            && let (Some(page), Some(realm)) = (t.page.as_mut(), t.realm.as_mut())
-            && realm.traverse_history(page.document_mut(), delta)
+            && t.enter(|realm, doc| realm.traverse_history(doc, delta)) == Some(true)
         {
             t.index = target;
             t.scroll_y = t.history[target].scroll_y;
@@ -649,7 +692,7 @@ mod tests {
         };
         let fx = b
             .tab_mut()
-            .start_scripts(&scripts, "test", (800.0, 600.0), None);
+            .start_scripts(&scripts, "test", (800.0, 600.0), None, None);
         let moves = b.script_history(0, fx.history);
         assert_eq!(moves, vec![-1], "history.back() is the embedder's move");
         assert_eq!(b.tab().url(), "https://a.test/three");
@@ -821,5 +864,28 @@ mod tests {
             interpret_input_with("rust lang", "https://www.mojeek.com/search?q="),
             "https://www.mojeek.com/search?q=rust+lang"
         );
+    }
+
+    #[test]
+    fn scripts_can_measure_what_they_add() {
+        let (mut b, _) = Browser::new("https://example.com/".into());
+        let t = b.tab_mut();
+        t.page = Some(Page::new("<body style='margin:0'><div id=a></div>"));
+        let scripts = sinter_js::PageScripts::default();
+        let measurer = Measurer(Rc::new(sinter_render::ApproxMeasurer));
+        t.start_scripts(&scripts, "test", (800.0, 600.0), None, Some(measurer));
+        let width = t.enter(|realm, doc| {
+            realm.eval(
+                doc,
+                "const d = document.createElement('div'); d.style.width = '50%';
+                 const before = d.offsetWidth;
+                 document.getElementById('a').append(d);
+                 before + ' ' + d.offsetWidth + ' ' + document.body.clientWidth",
+            )
+        });
+        assert_eq!(width, Some(Ok("0 400 800".to_owned())));
+        // The shell hears about the change although styles are up to date.
+        assert!(t.js_effects().changed);
+        assert!(!t.js_effects().changed);
     }
 }

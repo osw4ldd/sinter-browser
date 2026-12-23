@@ -1,5 +1,6 @@
 //! Layout geometry for scripts (CSSOM View §6–7), read from the embedder's
-//! layout snapshot ([`crate::Realm::set_layout`]).
+//! last layout ([`crate::Realm::set_layout`]) or, when the document changed since,
+//! from one made on the spot ([`crate::Realm::set_layout_hook`]).
 //!
 //! Supported: `getBoundingClientRect`, `getClientRects`, `offset*`, `client*`,
 //! `scroll*` (document scrolling only), `scrollIntoView`, and `window.scrollX/Y`,
@@ -9,12 +10,61 @@
 use boa_engine::object::builtins::JsArray;
 use boa_engine::{Context, JsArgs, JsObject, JsResult, JsString, JsValue, NativeFunction};
 use sinter_dom::NodeId;
+use std::sync::Arc;
+use std::time::Instant;
 
-use crate::host::{define_accessor, define_fn, host, this_node, with_doc};
+use crate::host::{Host, define_accessor, define_fn, host, this_node, with_doc};
 
 /// Border box of `id` in document px, if it was laid out.
 fn rect_of(ctx: &Context, id: NodeId) -> Option<[f32; 4]> {
     host(ctx).borrow().boxes.get(&id).copied()
+}
+
+/// Records a layout and lets the observers compare.
+pub(crate) fn set_layout(
+    h: &mut Host,
+    boxes: Arc<crate::Geometry>,
+    scroll: (f32, f32),
+    page_size: (f32, f32),
+) {
+    let new_boxes = h.layouts == 0 || !Arc::ptr_eq(&h.boxes, &boxes);
+    let changed = new_boxes || h.scroll != scroll;
+    h.layouts += u32::from(new_boxes);
+    h.boxes = boxes;
+    h.scroll = scroll;
+    h.page_size = page_size;
+    if changed {
+        crate::observers::schedule(h);
+    }
+}
+
+/// Lays out the document if it changed since the last layout, so that a script sees
+/// the size of what it has just added.
+///
+/// A script that alternates changes and questions would spend all its time here, so
+/// layouts take at most about half of the time for elements without a box and a fifth
+/// for the others, which keep their last box meanwhile.
+fn ensure_layout(ctx: &Context, id: NodeId) {
+    let h = host(ctx);
+    let h = &mut *h.borrow_mut();
+    let generation = h.doc.generation();
+    let Some(hook) = h.layout_hook.clone() else {
+        return;
+    };
+    if let Some((laid_out, cost, end)) = h.forced_layout {
+        let share = if h.boxes.contains_key(&id) { 4 } else { 1 };
+        if laid_out == generation || end.elapsed() < cost * share {
+            return;
+        }
+    }
+    let connected = std::iter::successors(Some(id), |n| h.doc.node(*n).parent).last();
+    if connected != Some(NodeId::ROOT) {
+        return;
+    }
+    let start = Instant::now();
+    let (boxes, page_size) = hook(&mut h.doc);
+    set_layout(h, boxes, h.scroll, page_size);
+    h.forced_layout = Some((generation, start.elapsed(), Instant::now()));
 }
 
 /// The element that scrolls the document: `<html>` (and `<body>`, as browsers
@@ -93,6 +143,7 @@ pub(crate) fn install_element(ctx: &mut Context, p: &JsObject) {
         0,
         NativeFunction::from_fn_ptr(|this, _, ctx| {
             let id = this_node(ctx, this)?;
+            ensure_layout(ctx, id);
             let r = client_rect(ctx, id);
             Ok(dom_rect(ctx, r).into())
         }),
@@ -104,6 +155,7 @@ pub(crate) fn install_element(ctx: &mut Context, p: &JsObject) {
         0,
         NativeFunction::from_fn_ptr(|this, _, ctx| {
             let id = this_node(ctx, this)?;
+            ensure_layout(ctx, id);
             let rects: Vec<JsValue> = if rect_of(ctx, id).is_some() {
                 let r = client_rect(ctx, id);
                 vec![dom_rect(ctx, r).into()]
@@ -120,6 +172,7 @@ pub(crate) fn install_element(ctx: &mut Context, p: &JsObject) {
         0,
         NativeFunction::from_fn_ptr(|this, _, ctx| {
             let id = this_node(ctx, this)?;
+            ensure_layout(ctx, id);
             if let Some([_, y, _, _]) = rect_of(ctx, id) {
                 let x = host(ctx).borrow().scroll.0;
                 request_scroll(ctx, x, y);
@@ -163,6 +216,7 @@ pub(crate) fn install_element(ctx: &mut Context, p: &JsObject) {
             name,
             NativeFunction::from_copy_closure(move |this, _, ctx| {
                 let id = this_node(ctx, this)?;
+                ensure_layout(ctx, id);
                 // CSSOM View: these are integers.
                 Ok(get(ctx, id).round().into())
             }),
@@ -176,6 +230,7 @@ pub(crate) fn install_element(ctx: &mut Context, p: &JsObject) {
             name,
             NativeFunction::from_copy_closure(move |this, _, ctx| {
                 let id = this_node(ctx, this)?;
+                ensure_layout(ctx, id);
                 let v = if is_document_scroller(ctx, id) {
                     let h = host(ctx);
                     let h = h.borrow();

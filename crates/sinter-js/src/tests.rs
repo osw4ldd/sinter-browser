@@ -1501,7 +1501,46 @@ fn observers_wait_for_the_layout_of_new_elements() {
     assert_eq!(step(&mut r, &mut d), "atrue7,bfalse0");
     let boxes = Geometry::from([(b, [0.0, 0.0, 9.0, 5.0])]);
     r.set_layout(Arc::new(boxes), (0.0, 0.0), size);
-    assert_eq!(step(&mut r, &mut d), "btrue5");
+    assert_eq!(step(&mut r, &mut d), "afalse0,btrue5");
+}
+
+#[test]
+fn observers_report_changes_of_size_and_visibility() {
+    let (mut r, mut d) = realm("<p id=a></p>");
+    let a = d.element_by_id("a").unwrap();
+    let page = (800.0, 5000.0);
+    let boxes = |y: f32, w: f32| Arc::new(Geometry::from([(a, [0.0, y, w, 100.0])]));
+    r.set_layout(boxes(3000.0, 50.0), (0.0, 0.0), page);
+    ev(
+        &mut r,
+        &mut d,
+        "var out = [];
+         const p = document.getElementById('a');
+         const io = new IntersectionObserver(l => l.forEach(e => out.push(
+             'io' + e.isIntersecting + e.intersectionRatio)), { rootMargin: '0px 0px 100px 0px', threshold: [0, 0.5] });
+         io.observe(p);
+         const ro = new ResizeObserver(l => out.push('ro' + l[0].contentRect.width));
+         ro.observe(p);",
+    );
+    let height = r.viewport().1;
+    let step = |r: &mut Realm, d: &mut Document| {
+        r.run_timers(d, Instant::now() + std::time::Duration::from_secs(1));
+        ev(r, d, "out.splice(0).join()")
+    };
+    assert_eq!(step(&mut r, &mut d), "iofalse0,ro50");
+    let same = boxes(3000.0, 50.0);
+    r.set_layout(same.clone(), (0.0, 1.0), page);
+    assert_eq!(step(&mut r, &mut d), "");
+    // The bottom margin reaches 100 px below the viewport: a quarter, then all of it.
+    r.set_layout(same.clone(), (0.0, 3025.0 - 100.0 - height), page);
+    assert_eq!(step(&mut r, &mut d), "iotrue0.25");
+    r.set_layout(same, (0.0, 3000.0), page);
+    assert_eq!(step(&mut r, &mut d), "iotrue1");
+    r.set_layout(boxes(3000.0, 70.0), (0.0, 3000.0), page);
+    assert_eq!(step(&mut r, &mut d), "ro70");
+    ev(&mut r, &mut d, "io.disconnect(); ro.unobserve(p);");
+    r.set_layout(boxes(0.0, 90.0), (0.0, 3000.0), page);
+    assert_eq!(step(&mut r, &mut d), "");
 }
 
 #[test]

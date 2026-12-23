@@ -13,6 +13,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::rc::Rc;
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
@@ -564,7 +565,7 @@ struct App {
     animation_tick: u32,
     d2d: ID2D1Factory,
     stroke: ID2D1StrokeStyle,
-    fonts: Fonts,
+    fonts: Rc<Fonts>,
     target: Option<ID2D1HwndRenderTarget>,
     theme: Theme,
     /// Display list of the active tab, cached per content width.
@@ -802,7 +803,7 @@ impl App {
             } else {
                 1.0
             };
-            // Scripts see the pre-script layout (no forced synchronous layout yet).
+            // Scripts start with this layout and may ask for newer ones.
             let layout = (i == self.browser.active).then(|| {
                 let list = self.display_list(c.w / z, c.h / z);
                 (list.boxes.clone(), list.height)
@@ -812,6 +813,7 @@ impl App {
                 crate::loader::user_agent(),
                 (c.w / z, c.h / z),
                 layout,
+                Some(browser::Measurer(self.fonts.clone())),
             );
             self.apply_js(i, fx);
             self.save_site_icon(i);
@@ -1133,7 +1135,7 @@ impl App {
 
     fn begin_selection(&mut self, chrome: &Chrome, x: f32, y: f32) {
         let (px, py) = self.page_point(chrome, x, y);
-        let at = self.index().and_then(|i| i.hit(px, py, &self.fonts));
+        let at = self.index().and_then(|i| i.hit(px, py, &*self.fonts));
         self.selection = at.map(|a| (a, a));
         self.selecting = at.is_some();
         self.invalidate();
@@ -1144,7 +1146,7 @@ impl App {
         let (px, py) = self.page_point(&chrome, x, y);
         if let (Some((anchor, _)), Some(at)) = (
             self.selection,
-            self.index().and_then(|i| i.hit(px, py, &self.fonts)),
+            self.index().and_then(|i| i.hit(px, py, &*self.fonts)),
         ) && self.selection != Some((anchor, at))
         {
             self.selection = Some((anchor, at));
@@ -1239,7 +1241,7 @@ impl App {
         let Some(index) = self.index() else { return };
         let t = &self.theme;
         let fill = |range: std::ops::Range<usize>, color| {
-            for r in index.rects(range, &self.fonts) {
+            for r in index.rects(range, &*self.fonts) {
                 p.fill(R::new(r.x, r.y - scroll_y, r.width, r.height), 2.0, color);
             }
         };
@@ -2188,7 +2190,7 @@ impl App {
         self.fonts
             .web
             .set_page_fonts(&self.fonts.dwrite, &page.web_fonts());
-        let list = page.layout(width, &self.fonts);
+        let list = page.layout(width, &*self.fonts);
         self.cache = Some((width, list.clone()));
         self.cache_gen += 1;
         list
@@ -2991,15 +2993,16 @@ fn load_resources(page: &mut sinter_render::Page) {
 /// Runs a page's scripts without a window (`--js`): load events, then
 /// same-origin requests and timers due within the first second, then restyles.
 fn run_scripts_headless(
-    page: &mut sinter_render::Page,
+    page: sinter_render::Page,
     url: &str,
     scripts: &sinter_js::PageScripts,
     viewport: (f32, f32),
-    fonts: &Fonts,
+    fonts: &Rc<Fonts>,
     options: &JsOptions,
-) {
+) -> sinter_render::Page {
     let profile = options.profile.as_deref();
-    let before = page.layout(viewport.0, fonts);
+    let before = page.layout(viewport.0, &**fonts);
+    let measurer = Some(browser::Measurer(fonts.clone()));
     let mut realm = sinter_js::Realm::new(sinter_js::RealmOptions {
         url: url.to_owned(),
         user_agent: crate::loader::user_agent().to_owned(),
@@ -3013,8 +3016,11 @@ fn run_scripts_headless(
         (0.0, 0.0),
         (viewport.0, before.height),
     );
-    realm.run_page_scripts(page.document_mut(), scripts);
-    realm.document_loaded(page.document_mut());
+    let mut lent = Some(page);
+    browser::enter(&mut lent, &mut realm, measurer.as_ref(), |realm, doc| {
+        realm.run_page_scripts(doc, scripts);
+        realm.document_loaded(doc);
+    });
     // Settle the page: fetch what scripts asked for and run timers due within a
     // short window of each round's end. The window moves with the clock, so slow
     // script execution or network time does not starve work queued after the
@@ -3035,8 +3041,11 @@ fn run_scripts_headless(
         let fetches = realm.take_fetches();
         let timers_due = realm.next_timer().is_some_and(|t| t <= deadline);
         let idle = fetches.is_empty() && !timers_due;
-        if (idle || laid_out.elapsed() >= relayout) && page.refresh() {
-            let list = page.layout(viewport.0, fonts);
+        if (idle || laid_out.elapsed() >= relayout)
+            && let Some(page) = lent.as_mut()
+            && page.refresh()
+        {
+            let list = page.layout(viewport.0, &**fonts);
             realm.set_layout(list.boxes.clone(), (0.0, 0.0), (viewport.0, list.height));
             laid_out = Instant::now();
         } else if idle {
@@ -3044,15 +3053,20 @@ fn run_scripts_headless(
         }
         for req in fetches {
             let result = crate::loader::script_fetch(&req);
-            realm.finish_fetch(page.document_mut(), req.id, result);
+            browser::enter(&mut lent, &mut realm, measurer.as_ref(), |realm, doc| {
+                realm.finish_fetch(doc, req.id, result);
+            });
         }
-        realm.run_timers(page.document_mut(), deadline);
+        browser::enter(&mut lent, &mut realm, measurer.as_ref(), |realm, doc| {
+            realm.run_timers(doc, deadline);
+        });
     }
     if let (Some(path), Some(json)) = (profile, realm.take_profile())
         && let Err(e) = std::fs::write(path, json)
     {
         eprintln!("sinter: {}: {e}", path.display());
     }
+    let mut page = lent.unwrap_or_else(|| sinter_render::Page::new(""));
     if let Some(path) = &options.dom {
         let doc = page.document_mut();
         let html = doc.inner_html(sinter_dom::NodeId::ROOT);
@@ -3061,6 +3075,7 @@ fn run_scripts_headless(
         }
     }
     page.refresh();
+    page
 }
 
 /// Options for running scripts in a headless render (`--js`).
@@ -3121,11 +3136,11 @@ pub fn screenshot(
     // object below lives until the end of this block.
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let fonts = Fonts {
+        let fonts = Rc::new(Fonts {
             dwrite: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?,
             formats: RefCell::new(HashMap::new()),
             web: crate::web_fonts::Registry::default(),
-        };
+        });
         fonts.web.set_page_fonts(&fonts.dwrite, &page.web_fonts());
         // With `scroll`, render one 800 px viewport scrolled to that position
         // (fixed and sticky boxes placed as in a window); else the whole page.
@@ -3140,8 +3155,8 @@ pub fn screenshot(
         );
         if let Some(js) = js {
             let height = if scroll.is_some() { WINDOW_H } else { 800.0 };
-            run_scripts_headless(
-                &mut page,
+            page = run_scripts_headless(
+                page,
                 &loaded.location,
                 &loaded.scripts,
                 (width, height),
@@ -3152,7 +3167,7 @@ pub fn screenshot(
             load_resources(&mut page);
             fonts.web.set_page_fonts(&fonts.dwrite, &page.web_fonts());
         }
-        let list = page.layout(width, &fonts);
+        let list = page.layout(width, &*fonts);
         let scroll_y = scroll.map_or(0.0, |s| s.clamp(0.0, (list.height - WINDOW_H).max(0.0)));
         let height = if scroll.is_some() {
             WINDOW_H
@@ -3203,7 +3218,7 @@ pub fn screenshot(
         if let Some(query) = find {
             let index = sinter_render::text_index::TextIndex::new(&list);
             for m in index.find(query) {
-                for r in index.rects(m, &fonts) {
+                for r in index.rects(m, &*fonts) {
                     p.fill(
                         R::new(r.x, r.y - scroll_y, r.width, r.height),
                         2.0,
@@ -3903,11 +3918,11 @@ pub fn run(
             note: None,
             d2d,
             stroke,
-            fonts: Fonts {
+            fonts: Rc::new(Fonts {
                 dwrite: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?,
                 formats: RefCell::new(HashMap::new()),
                 web: crate::web_fonts::Registry::default(),
-            },
+            }),
             target: None,
             cache: None,
             bitmaps: RefCell::new(HashMap::new()),

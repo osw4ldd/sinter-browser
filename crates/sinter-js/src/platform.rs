@@ -1,5 +1,4 @@
-//! `structuredClone`, `HTMLElement.prototype.dataset`, the observers
-//! (`IntersectionObserver`, `ResizeObserver`, `MutationObserver`) and
+//! `structuredClone`, `HTMLElement.prototype.dataset`, `MutationObserver` and
 //! `DOMParser`.
 
 use boa_engine::object::builtins::{JsArray, JsPromise, JsProxy};
@@ -16,16 +15,16 @@ use crate::host::{
 };
 use crate::webapi::dom_exception;
 
-fn arg(args: &[JsValue], i: usize) -> JsValue {
+pub(crate) fn arg(args: &[JsValue], i: usize) -> JsValue {
     args.get(i).cloned().unwrap_or_default()
 }
 
-fn global(name: &str, ctx: &mut Context) -> JsResult<JsValue> {
+pub(crate) fn global(name: &str, ctx: &mut Context) -> JsResult<JsValue> {
     ctx.global_object().get(JsString::from(name), ctx)
 }
 
 /// `obj[name](...args)`.
-fn call_method(
+pub(crate) fn call_method(
     obj: &JsValue,
     name: &str,
     args: &[JsValue],
@@ -49,7 +48,7 @@ fn construct(name: &str, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValu
 }
 
 /// The items of an iterable, through `Array.from`.
-fn items(v: &JsValue, ctx: &mut Context) -> JsResult<Vec<JsValue>> {
+pub(crate) fn items(v: &JsValue, ctx: &mut Context) -> JsResult<Vec<JsValue>> {
     let arr = call_method(&global("Array", ctx)?, "from", std::slice::from_ref(v), ctx)?;
     let arr = JsArray::from_object(arr.as_object().ok_or_else(|| type_error("Array.from"))?)?;
     (0..arr.length(ctx)?).map(|i| arr.get(i, ctx)).collect()
@@ -399,236 +398,7 @@ fn install_dataset(ctx: &mut Context) -> JsResult<()> {
     Ok(())
 }
 
-// --- Observers ---------------------------------------------------------------------------
-// There is no live layout feedback yet: IntersectionObserver reports every target as
-// fully visible once, and ResizeObserver reports each target's size once.
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum ObserverKind {
-    Intersection,
-    Resize,
-}
-
-#[derive(Debug, Trace, Finalize, JsData)]
-struct Observer {
-    callback: JsObject,
-    targets: Vec<JsObject>,
-    #[unsafe_ignore_trace]
-    kind: ObserverKind,
-}
-
-impl ObserverKind {
-    fn entry_class(self) -> &'static str {
-        match self {
-            Self::Intersection => "IntersectionObserverEntry",
-            Self::Resize => "ResizeObserverEntry",
-        }
-    }
-
-    /// Members of the entry, `target` aside.
-    fn entry_members(self) -> &'static [&'static str] {
-        match self {
-            Self::Intersection => &[
-                "isIntersecting",
-                "intersectionRatio",
-                "boundingClientRect",
-                "intersectionRect",
-                "rootBounds",
-                "time",
-            ],
-            Self::Resize => &[
-                "contentRect",
-                "borderBoxSize",
-                "contentBoxSize",
-                "devicePixelContentBoxSize",
-            ],
-        }
-    }
-}
-
-fn observer_of(this: &JsValue) -> JsResult<JsObject> {
-    this.as_object()
-        .filter(|o| o.downcast_ref::<Observer>().is_some())
-        .ok_or_else(|| type_error("Illegal invocation"))
-}
-
-/// An observation that has not reported a box yet: observer, target, the layout count
-/// when it started, and whether "not visible" was reported.
-type Pending = (JsObject, JsObject, u32, bool);
-
-/// Reports `target` once it has a box. Elements added by scripts get theirs with the
-/// embedder's next layout; one without a box after that (`display: none`) is reported
-/// as not visible, then again when it appears.
-fn report_when_laid_out(pending: &Pending, ctx: &mut Context) -> JsResult<()> {
-    let (observer, target, started, reported) = pending;
-    let has_box = {
-        let node = node_of(ctx, &target.clone().into());
-        let h = host(ctx);
-        let h = h.borrow();
-        // Without an embedder that lays out, everything counts as visible.
-        h.layouts == 0
-            || node
-                .and_then(|n| h.boxes.get(&n))
-                .is_some_and(|b| b[2] > 0.0 || b[3] > 0.0)
-    };
-    if has_box {
-        return report_entry(observer, target, true, ctx);
-    }
-    let live = observer
-        .downcast_ref::<Observer>()
-        .is_some_and(|o| o.targets.iter().any(|t| JsObject::equals(t, target)));
-    if !live {
-        return Ok(());
-    }
-    let hidden = host(ctx).borrow().layouts > *started;
-    let next = (observer.clone(), target.clone(), *started, hidden);
-    let callback = pending_callback(next, ctx);
-    host(ctx).borrow_mut().after_layout.push(callback);
-    let is_intersection = observer
-        .downcast_ref::<Observer>()
-        .is_some_and(|o| o.kind == ObserverKind::Intersection);
-    if hidden && !reported && is_intersection {
-        report_entry(observer, target, false, ctx)?;
-    }
-    Ok(())
-}
-
-fn pending_callback(pending: Pending, ctx: &mut Context) -> JsValue {
-    NativeFunction::from_copy_closure_with_captures(
-        |_, _, pending: &Pending, ctx| {
-            report_when_laid_out(pending, ctx)?;
-            Ok(JsValue::undefined())
-        },
-        pending,
-    )
-    .to_js_function(ctx.realm())
-    .into()
-}
-
-/// Calls the observer with one entry for `target`.
-fn report_entry(
-    observer: &JsObject,
-    target: &JsObject,
-    visible: bool,
-    ctx: &mut Context,
-) -> JsResult<()> {
-    let (live, callback, kind) = {
-        let Some(o) = observer.downcast_ref::<Observer>() else {
-            return Ok(());
-        };
-        (
-            o.targets.iter().any(|t| JsObject::equals(t, target)),
-            o.callback.clone(),
-            o.kind,
-        )
-    };
-    if !live {
-        return Ok(());
-    }
-    let el: JsValue = target.clone().into();
-    let rect = call_method(&el, "getBoundingClientRect", &[], ctx)?;
-    let class = global(kind.entry_class(), ctx)?;
-    let proto = class
-        .as_object()
-        .map(|c| c.get(js_string!("prototype"), ctx))
-        .transpose()?
-        .and_then(|p| p.as_object());
-    let proto = proto.unwrap_or_else(|| ctx.intrinsics().constructors().object().prototype());
-    let entry = JsObject::with_null_proto();
-    entry.set_prototype(Some(proto));
-    let set = |k: &str, v: JsValue, ctx: &mut Context| {
-        entry.create_data_property_or_throw(JsString::from(k), v, ctx)
-    };
-    set("target", el, ctx)?;
-    match kind {
-        ObserverKind::Intersection => {
-            let now = call_method(&global("performance", ctx)?, "now", &[], ctx)?;
-            set("isIntersecting", visible.into(), ctx)?;
-            set("intersectionRatio", i32::from(visible).into(), ctx)?;
-            set("boundingClientRect", rect.clone(), ctx)?;
-            set("intersectionRect", rect, ctx)?;
-            set("rootBounds", JsValue::null(), ctx)?;
-            set("time", now, ctx)?;
-        }
-        ObserverKind::Resize => {
-            let r = rect.as_object().ok_or_else(|| type_error("rect"))?;
-            let size = JsObject::with_object_proto(ctx.intrinsics());
-            size.set(
-                js_string!("inlineSize"),
-                r.get(js_string!("width"), ctx)?,
-                false,
-                ctx,
-            )?;
-            size.set(
-                js_string!("blockSize"),
-                r.get(js_string!("height"), ctx)?,
-                false,
-                ctx,
-            )?;
-            let sizes: JsValue = JsArray::from_iter([size.into()], ctx).into();
-            set("contentRect", rect, ctx)?;
-            for k in [
-                "borderBoxSize",
-                "contentBoxSize",
-                "devicePixelContentBoxSize",
-            ] {
-                set(k, sizes.clone(), ctx)?;
-            }
-        }
-    }
-    let entries = JsArray::from_iter([entry.into()], ctx);
-    callback.call(
-        &observer.clone().into(),
-        &[entries.into(), observer.clone().into()],
-        ctx,
-    )?;
-    Ok(())
-}
-
-fn observe(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let observer = observer_of(this)?;
-    let target = arg(args, 0)
-        .as_object()
-        .ok_or_else(|| type_error("observe: target must be an Element"))?;
-    {
-        let Some(mut o) = observer.downcast_mut::<Observer>() else {
-            return Ok(JsValue::undefined());
-        };
-        if o.targets.iter().any(|t| JsObject::equals(t, &target)) {
-            return Ok(JsValue::undefined());
-        }
-        o.targets.push(target.clone());
-    }
-    let layouts = host(ctx).borrow().layouts;
-    let fire = pending_callback((observer, target, layouts, false), ctx);
-    let set_timeout = global("setTimeout", ctx)?;
-    if let Some(f) = set_timeout.as_callable() {
-        f.call(&JsValue::undefined(), &[fire, 0.into()], ctx)?;
-    }
-    Ok(JsValue::undefined())
-}
-
-fn unobserve(this: &JsValue, args: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-    let observer = observer_of(this)?;
-    if let (Some(target), Some(mut o)) = (
-        arg(args, 0).as_object(),
-        observer.downcast_mut::<Observer>(),
-    ) {
-        o.targets.retain(|t| !JsObject::equals(t, &target));
-    }
-    Ok(JsValue::undefined())
-}
-
-fn disconnect(this: &JsValue, _: &[JsValue], _: &mut Context) -> JsResult<JsValue> {
-    if let Some(mut o) = observer_of(this)?.downcast_mut::<Observer>() {
-        o.targets.clear();
-    }
-    Ok(JsValue::undefined())
-}
-
-fn no_records(_: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    Ok(JsArray::new(ctx)?.into())
-}
+// --- MutationObserver and shared helpers -------------------------------------------------
 
 /// `new.target.prototype` of a native constructor call (`this` is `new.target`).
 pub(crate) fn new_target_proto(
@@ -650,79 +420,11 @@ pub(crate) fn new_target_proto(
         .ok_or_else(|| type_error(name))
 }
 
-fn callback_arg(args: &[JsValue], name: &str) -> JsResult<JsObject> {
+pub(crate) fn callback_arg(args: &[JsValue], name: &str) -> JsResult<JsObject> {
     arg(args, 0)
         .as_object()
         .filter(JsObject::is_callable)
         .ok_or_else(|| type_error(&format!("{name}: callback must be a function")))
-}
-
-fn construct_observer(
-    this: &JsValue,
-    args: &[JsValue],
-    kind: ObserverKind,
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let name = match kind {
-        ObserverKind::Intersection => "IntersectionObserver",
-        ObserverKind::Resize => "ResizeObserver",
-    };
-    let proto = new_target_proto(this, name, ctx)?;
-    let callback = callback_arg(args, name)?;
-    let obj = JsObject::from_proto_and_data(
-        proto,
-        Observer {
-            callback,
-            targets: Vec::new(),
-            kind,
-        },
-    );
-    if kind == ObserverKind::Intersection {
-        let options = arg(args, 1).as_object();
-        let opt = |k: &str, ctx: &mut Context| -> JsResult<JsValue> {
-            match &options {
-                Some(o) => o.get(JsString::from(k), ctx),
-                None => Ok(JsValue::undefined()),
-            }
-        };
-        let root = opt("root", ctx)?;
-        let margin = opt("rootMargin", ctx)?;
-        let threshold = opt("threshold", ctx)?;
-        let root = if root.is_undefined() {
-            JsValue::null()
-        } else {
-            root
-        };
-        let margin = if margin.is_undefined() {
-            js_str("0px")
-        } else {
-            margin.to_string(ctx)?.into()
-        };
-        let thresholds = if threshold.as_object().is_some_and(|o| o.is_array()) {
-            items(&threshold, ctx)?
-        } else if threshold.is_undefined() {
-            vec![0.into()]
-        } else {
-            vec![threshold]
-        };
-        let thresholds: JsValue = JsArray::from_iter(thresholds, ctx).into();
-        for (k, v) in [
-            ("root", root),
-            ("rootMargin", margin),
-            ("thresholds", thresholds),
-        ] {
-            obj.define_property_or_throw(
-                JsString::from(k),
-                PropertyDescriptor::builder()
-                    .value(v)
-                    .writable(false)
-                    .enumerable(true)
-                    .configurable(true),
-                ctx,
-            )?;
-        }
-    }
-    Ok(obj.into())
 }
 
 /// Defines `globalThis[name]` as a constructor with `methods` on its prototype.
@@ -767,48 +469,7 @@ pub(crate) fn define_class(
 }
 
 fn install_observers(ctx: &mut Context) -> JsResult<()> {
-    for kind in [ObserverKind::Intersection, ObserverKind::Resize] {
-        let name = kind.entry_class();
-        let illegal = NativeFunction::from_fn_ptr(|_, _, _| Err(type_error("Illegal constructor")));
-        define_class(ctx, name, 0, illegal, Vec::new())?;
-        // Polyfills look for the members on the prototype (`"intersectionRatio" in
-        // IntersectionObserverEntry.prototype`) and replace the observer without them.
-        let class = global(name, ctx)?.to_object(ctx)?;
-        let proto = class.get(js_string!("prototype"), ctx)?.to_object(ctx)?;
-        for member in ["target"].iter().chain(kind.entry_members()) {
-            let none = NativeFunction::from_fn_ptr(|_, _, _| Ok(JsValue::undefined()));
-            crate::host::define_accessor(ctx, &proto, member, none, None);
-        }
-    }
-    let methods = |intersection: bool| {
-        let mut m = vec![
-            ("observe", 1, NativeFunction::from_fn_ptr(observe)),
-            ("unobserve", 1, NativeFunction::from_fn_ptr(unobserve)),
-            ("disconnect", 0, NativeFunction::from_fn_ptr(disconnect)),
-        ];
-        if intersection {
-            m.push(("takeRecords", 0, NativeFunction::from_fn_ptr(no_records)));
-        }
-        m
-    };
-    define_class(
-        ctx,
-        "IntersectionObserver",
-        1,
-        NativeFunction::from_fn_ptr(|this, args, ctx| {
-            construct_observer(this, args, ObserverKind::Intersection, ctx)
-        }),
-        methods(true),
-    )?;
-    define_class(
-        ctx,
-        "ResizeObserver",
-        1,
-        NativeFunction::from_fn_ptr(|this, args, ctx| {
-            construct_observer(this, args, ObserverKind::Resize, ctx)
-        }),
-        methods(false),
-    )?;
+    crate::observers::install(ctx)?;
     define_class(
         ctx,
         "MutationObserver",
