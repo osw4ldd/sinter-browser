@@ -202,7 +202,7 @@ fn fetch_resolves_and_carries_cors_mode() {
             url: String::new(),
             status: 0,
             headers: Vec::new(),
-            body: String::new(),
+            body: Vec::new(),
             kind: ResponseType::Opaque,
         }),
     );
@@ -237,7 +237,7 @@ fn fetch_bodies_requests_and_responses() {
     let reqs = r.take_fetches();
     assert_eq!(reqs.len(), 2);
     assert_eq!(reqs[0].method, "POST");
-    assert_eq!(reqs[0].body.as_deref(), Some("q=x+y"));
+    assert_eq!(reqs[0].body.as_deref(), Some(&b"q=x+y"[..]));
     assert_eq!(
         reqs[0].headers,
         vec![(
@@ -246,7 +246,7 @@ fn fetch_bodies_requests_and_responses() {
         )]
     );
     assert_eq!(reqs[1].method, "PUT");
-    let body = reqs[1].body.as_deref().unwrap_or("");
+    let body = String::from_utf8_lossy(reqs[1].body.as_deref().unwrap_or_default());
     assert!(body.contains("name=\"a\"\r\n\r\n1\r\n"), "{body}");
     assert_eq!(reqs[1].headers[0], ("x-b".to_owned(), "2".to_owned()));
     assert!(
@@ -386,8 +386,10 @@ fn xhr_round_trip_and_policy() {
     r.finish_fetch(&mut d, fetches[1].id, Err("CORS".into()));
     assert_eq!(fetches[0].url, "https://example.test/api");
     assert_eq!(fetches[0].method, "POST");
-    assert_eq!(fetches[0].body.as_deref(), Some("{}"));
-    assert_eq!(fetches[0].headers, vec![("x-a".to_owned(), "1".to_owned())]);
+    assert_eq!(fetches[0].body.as_deref(), Some(&b"{}"[..]));
+    let header = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+    let text = header("content-type", "text/plain;charset=UTF-8");
+    assert_eq!(fetches[0].headers, vec![header("x-a", "1"), text]);
     r.finish_fetch(
         &mut d,
         fetches[0].id,
@@ -1517,4 +1519,35 @@ fn css_object_and_custom_properties() {
         ),
         "4px,true,true,true,true,\\31 a\\.b,\\-"
     );
+}
+
+#[test]
+fn request_and_response_bodies_are_bytes() {
+    let (mut r, mut d) = realm("");
+    ev(
+        &mut r,
+        &mut d,
+        "var out = [];
+         const gz = new Uint8Array([0x1f, 0x8b, 0xff, 0]);
+         fetch('/a', { method: 'POST', body: gz, headers: { 'Content-Encoding': 'gzip' } })
+             .then(r => r.arrayBuffer()).then(b => out.push([...new Uint8Array(b)].join('-')));
+         const x = new XMLHttpRequest(); x.open('POST', '/b'); x.responseType = 'arraybuffer';
+         x.onload = () => out.push([...new Uint8Array(x.response)].join('-')); x.send('hi');",
+    );
+    let reqs = r.take_fetches();
+    assert_eq!(reqs[0].body.as_deref(), Some(&[0x1f, 0x8b, 0xff, 0][..]));
+    assert!(!reqs[0].headers.iter().any(|(k, _)| k == "content-type"));
+    let ty = reqs[1].headers.iter().find(|(k, _)| k == "content-type");
+    assert_eq!(ty.unwrap().1, "text/plain;charset=UTF-8");
+    for q in reqs {
+        let response = crate::FetchResponse {
+            url: q.url,
+            status: 200,
+            headers: Vec::new(),
+            body: vec![0xfe, 0, 7],
+            kind: crate::ResponseType::Basic,
+        };
+        r.finish_fetch(&mut d, q.id, Ok(response));
+    }
+    assert_eq!(ev(&mut r, &mut d, "out.join()"), "254-0-7,254-0-7");
 }

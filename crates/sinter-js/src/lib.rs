@@ -98,7 +98,7 @@ pub struct FetchRequest {
     pub id: u32,
     pub url: String,
     pub method: String,
-    pub body: Option<String>,
+    pub body: Option<Vec<u8>>,
     pub headers: Vec<(String, String)>,
     /// ASCII serialization of the document's origin (`"null"` when opaque).
     pub origin: String,
@@ -115,7 +115,7 @@ pub struct FetchResponse {
     pub url: String,
     pub status: u16,
     pub headers: Vec<(String, String)>,
-    pub body: String,
+    pub body: Vec<u8>,
     pub kind: ResponseType,
 }
 
@@ -572,7 +572,8 @@ impl Realm {
             let label = format!("script {url}");
             self.enter_as(doc, Some(("classic", &label)), |ctx| match result {
                 Ok(r) if r.status == 0 || (200..300).contains(&r.status) => {
-                    script_element::run(ctx, node, &r.body, Some(&url));
+                    let source = String::from_utf8_lossy(&r.body);
+                    script_element::run(ctx, node, &source, Some(&url));
                     script_element::fire(ctx, node, "load");
                 }
                 _ => script_element::fire(ctx, node, "error"),
