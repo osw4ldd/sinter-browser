@@ -18,6 +18,7 @@ use crate::host::{
 };
 use crate::interfaces::{is_svg, svg_interface};
 use crate::profile;
+use crate::url_api::{component, set_component};
 
 type Get = fn(&mut Context, NodeId) -> JsResult<JsValue>;
 type Set = fn(&mut Context, NodeId, &JsValue) -> JsResult<()>;
@@ -114,6 +115,12 @@ fn node_name(d: &Document, id: NodeId) -> String {
         NodeKind::Document => "#document".into(),
         NodeKind::Doctype { name } => name.clone(),
     }
+}
+
+/// The absolute URL of a link's `href`.
+fn link_url(ctx: &Context, id: NodeId) -> Option<url::Url> {
+    let href = with_doc(ctx, |d| d.attr(id, "href").map(str::to_owned))?;
+    resolve_url(ctx, &href)
 }
 
 /// `Node.nodeType`.
@@ -778,7 +785,12 @@ pub(crate) fn node_proto(ctx: &mut Context) -> JsObject {
             let proto = protos(ctx).style;
             Ok(bound(ctx, &proto, id))
         },
-        None,
+        // WebIDL `PutForwards=cssText`.
+        Some(|ctx, id, v| {
+            let s = to_string(v, ctx)?;
+            with_doc_mut(ctx, |d| d.set_attr(id, "style", &s));
+            Ok(())
+        }),
     );
     prop(
         ctx,
@@ -788,7 +800,12 @@ pub(crate) fn node_proto(ctx: &mut Context) -> JsObject {
             let proto = protos(ctx).token_list;
             Ok(bound(ctx, &proto, id))
         },
-        None,
+        // WebIDL `PutForwards=value`.
+        Some(|ctx, id, v| {
+            let s = to_string(v, ctx)?;
+            with_doc_mut(ctx, |d| d.set_attr(id, "class", &s));
+            Ok(())
+        }),
     );
     prop(
         ctx,
@@ -876,6 +893,34 @@ pub(crate) fn node_proto(ctx: &mut Context) -> JsObject {
     );
     // No canvas support yet: like a browser for a context type it does not know.
     method(ctx, &p, "getContext", 1, |_, _, _| Ok(JsValue::null()));
+
+    // URL parts of links (HTML "HTMLHyperlinkElementUtils"); `""` without a valid `href`.
+    macro_rules! link_parts {
+        ($($name:literal),* $(,)?) => {$(
+            prop(
+                ctx,
+                &p,
+                $name,
+                |ctx, id| {
+                    let part = link_url(ctx, id).map(|u| component(&u, $name));
+                    Ok(js_str(&part.unwrap_or_default()))
+                },
+                Some(|ctx, id, v| {
+                    let value = to_string(v, ctx)?;
+                    // Values that do not fit are ignored, as for `URL` setters.
+                    if let Some(mut u) = link_url(ctx, id)
+                        && set_component(&mut u, $name, &value).is_ok()
+                    {
+                        with_doc_mut(ctx, |d| d.set_attr(id, "href", u.as_str()));
+                    }
+                    Ok(())
+                }),
+            );
+        )*};
+    }
+    link_parts!(
+        "protocol", "host", "hostname", "port", "pathname", "search", "hash", "origin",
+    );
 
     // Plain string and boolean attributes reflected as properties (HTML §2.6.1).
     macro_rules! reflect {
@@ -1189,6 +1234,51 @@ pub(crate) fn node_proto(ctx: &mut Context) -> JsObject {
         with_doc_mut(ctx, |d| normalize(d, id));
         Ok(JsValue::undefined())
     });
+    method(ctx, &p, "hasAttributes", 0, |ctx, id, _| {
+        let any = with_doc(
+            ctx,
+            |d| matches!(&d.node(id).kind, NodeKind::Element { attrs, .. } if !attrs.is_empty()),
+        );
+        Ok(any.into())
+    });
+    method(ctx, &p, "setAttributeNode", 1, |ctx, id, args| {
+        let attr = args.get_or_undefined(0).to_object(ctx)?;
+        let name = attr.get(JsString::from("name"), ctx)?;
+        let value = attr.get(JsString::from("value"), ctx)?;
+        let (name, value) = (to_string(&name, ctx)?, to_string(&value, ctx)?);
+        with_doc_mut(ctx, |d| d.set_attr(id, &name, &value));
+        Ok(JsValue::null())
+    });
+    method(ctx, &p, "removeAttributeNode", 1, |ctx, id, args| {
+        let attr = args.get_or_undefined(0).to_object(ctx)?;
+        let name = attr.get(JsString::from("name"), ctx)?;
+        let name = to_string(&name, ctx)?;
+        with_doc_mut(ctx, |d| d.remove_attr(id, &name));
+        Ok(args.get_or_undefined(0).clone())
+    });
+    prop(ctx, &p, "assignedSlot", |_, _| Ok(JsValue::null()), None);
+    prop(
+        ctx,
+        &p,
+        "tabIndex",
+        |ctx, id| {
+            Ok(with_doc(ctx, |d| {
+                let explicit = d.attr(id, "tabindex").and_then(|v| v.trim().parse().ok());
+                let focusable = match d.local_name(id) {
+                    Some("a" | "area") => d.attr(id, "href").is_some(),
+                    Some("button" | "input" | "select" | "textarea" | "iframe" | "summary") => true,
+                    _ => false,
+                };
+                explicit.unwrap_or(if focusable { 0 } else { -1 })
+            })
+            .into())
+        },
+        Some(|ctx, id, v| {
+            let v = v.to_i32(ctx)?.to_string();
+            with_doc_mut(ctx, |d| d.set_attr(id, "tabindex", &v));
+            Ok(())
+        }),
+    );
     method(ctx, &p, "getAttributeNode", 1, |ctx, id, args| {
         let name = arg_string(args, 0, ctx)?.to_ascii_lowercase();
         let value = with_doc(ctx, |d| d.attr(id, &name).map(str::to_owned));
@@ -1318,7 +1408,14 @@ pub(crate) fn node_proto(ctx: &mut Context) -> JsObject {
 
 /// `head`/`body`/`title` of the document `root` (the page's own or a parsed one).
 fn head_or_body(d: &Document, root: NodeId, tag: &str) -> Option<NodeId> {
-    d.find_element_in(root, tag)
+    // A child of the document element (HTML "the body element"), so no tree search.
+    d.node(root)
+        .children
+        .iter()
+        .copied()
+        .filter(|&n| d.local_name(n) == Some("html"))
+        .flat_map(|html| d.node(html).children.iter().copied())
+        .find(|&n| d.local_name(n) == Some(tag))
 }
 
 /// Elements named `tag` below `root`, in tree order.
@@ -1694,6 +1791,12 @@ pub(crate) fn document_proto(ctx: &mut Context, node_proto: &JsObject) -> JsObje
     });
     method(ctx, &p, "createTreeWalker", 1, |ctx, _, args| {
         crate::traversal::create_tree_walker(args, ctx)
+    });
+    method(ctx, &p, "createRange", 0, |ctx, _, _| {
+        crate::range::create(ctx)
+    });
+    method(ctx, &p, "getSelection", 0, |ctx, _, args| {
+        crate::range::get_selection(&JsValue::undefined(), args, ctx)
     });
     method(ctx, &p, "createNodeIterator", 1, |ctx, _, args| {
         crate::traversal::create_node_iterator(args, ctx)

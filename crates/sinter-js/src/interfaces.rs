@@ -238,7 +238,15 @@ const PLACES: &[(&[&str], &[&str])] = &[
         &["Element", "Document"],
     ),
     (
-        &["style", "nonce", "autofocus", "focus", "blur", "dataset"],
+        &[
+            "style",
+            "nonce",
+            "tabIndex",
+            "autofocus",
+            "focus",
+            "blur",
+            "dataset",
+        ],
         &["HTMLElement", "SVGElement"],
     ),
     (
@@ -272,6 +280,12 @@ const PLACES: &[(&[&str], &[&str])] = &[
         ],
     ),
     (&["checked"], &["HTMLInputElement"]),
+    (
+        &[
+            "protocol", "host", "hostname", "port", "pathname", "search", "hash", "origin",
+        ],
+        &["HTMLAnchorElement", "HTMLAreaElement"],
+    ),
     (
         &["href"],
         &[

@@ -128,6 +128,8 @@ fn main() {
     };
     // `--js-profile report.json`: with `--js --screenshot`, write a script profile.
     let js_profile = take_flag(&mut args, "--js-profile");
+    // `--js-dom page.html`: with `--js --screenshot`, write the document after scripts ran.
+    let js_dom = take_flag(&mut args, "--js-dom");
     let mut take = |flag: &str| take_flag(&mut args, flag);
     let shot = take("--screenshot");
     let width = take("--width").and_then(|w| w.parse::<f32>().ok());
@@ -154,6 +156,7 @@ fn main() {
             scroll,
             js.then_some(windows_shell::JsOptions {
                 profile: js_profile.map(std::path::PathBuf::from),
+                dom: js_dom.map(std::path::PathBuf::from),
             }),
         ) {
             eprintln!("sinter: {err}");
@@ -162,7 +165,7 @@ fn main() {
         return;
     }
     #[cfg(not(windows))]
-    let _ = (shot, width, js, js_profile);
+    let _ = (shot, width, js, js_profile, js_dom);
     if let Some(dir) = path.as_deref().and_then(std::path::Path::parent) {
         loader::enable_cookie_file(dir.join("cookies.txt"));
     }

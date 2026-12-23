@@ -50,6 +50,8 @@ pub(crate) struct Host {
     pub wrappers: HashMap<NodeId, JsObject>,
     pub protos: Option<Protos>,
     pub custom: crate::custom_elements::State,
+    /// The `Range` in the document's selection.
+    pub selection: Option<JsObject>,
     pub listeners: Vec<Listener>,
     /// `onclick = fn` style handlers, keyed by target and event type.
     pub handlers: HashMap<(crate::events::Target, String), JsValue>,

@@ -83,7 +83,7 @@ How some real sites did in December 2026, rendered headless with scripts on:
 | Wikipedia, docs.rs | Render |
 | BBC News, react.dev | Render, with their scripts running; loading is slow |
 | GitHub | Loads and shows icons, but the layout is mostly unstyled |
-| YouTube | Only the page skeleton; no video |
+| YouTube | Its application starts without script errors and draws the top bar; the rest of the page is empty, no video |
 | The Verge | Did not finish loading |
 
 Details are in [What works today](#what-works-today) and
@@ -96,7 +96,7 @@ Details are in [What works today](#what-works-today) and
 | Platform | Windows 10/11 x64 only (the engine crates are platform-neutral; other shells may follow) |
 | Releases | None yet; build from source |
 | Daily use | Not recommended yet |
-| Tests | 180 unit tests; `cargo clippy` and `cargo deny` clean |
+| Tests | 193 unit tests; `cargo clippy` and `cargo deny` clean |
 
 Progress is tracked milestone by milestone in [docs/architecture.md](docs/architecture.md),
 with screenshots in [design/screenshots](design/screenshots).

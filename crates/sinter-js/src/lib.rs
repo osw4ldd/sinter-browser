@@ -26,6 +26,7 @@ pub mod modules;
 mod perf;
 mod platform;
 mod profile;
+mod range;
 mod script_element;
 mod targets;
 mod traversal;
@@ -196,6 +197,7 @@ impl Realm {
             wrappers: HashMap::new(),
             protos: None,
             custom: custom_elements::State::default(),
+            selection: None,
             listeners: Vec::new(),
             handlers: HashMap::new(),
             attr_handlers: HashMap::new(),
@@ -264,6 +266,9 @@ impl Realm {
             host::report(&ctx, &e);
         }
         if let Err(e) = traversal::install(&mut ctx) {
+            host::report(&ctx, &e);
+        }
+        if let Err(e) = range::install(&mut ctx) {
             host::report(&ctx, &e);
         }
         webapi::install(&mut ctx);

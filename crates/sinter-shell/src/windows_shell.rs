@@ -2936,8 +2936,9 @@ fn run_scripts_headless(
     scripts: &sinter_js::PageScripts,
     viewport: (f32, f32),
     fonts: &Fonts,
-    profile: Option<&std::path::Path>,
+    options: &JsOptions,
 ) {
+    let profile = options.profile.as_deref();
     let before = page.layout(viewport.0, fonts);
     let mut realm = sinter_js::Realm::new(sinter_js::RealmOptions {
         url: url.to_owned(),
@@ -2982,6 +2983,13 @@ fn run_scripts_headless(
     {
         eprintln!("sinter: {}: {e}", path.display());
     }
+    if let Some(path) = &options.dom {
+        let doc = page.document_mut();
+        let html = doc.inner_html(sinter_dom::NodeId::ROOT);
+        if let Err(e) = std::fs::write(path, html) {
+            eprintln!("sinter: {}: {e}", path.display());
+        }
+    }
     page.refresh();
 }
 
@@ -2990,6 +2998,8 @@ fn run_scripts_headless(
 pub struct JsOptions {
     /// Where to write the script profile (`--js-profile`).
     pub profile: Option<std::path::PathBuf>,
+    /// Where to write the document as HTML once scripts ran (`--js-dom`).
+    pub dom: Option<std::path::PathBuf>,
 }
 
 pub fn screenshot(
@@ -3098,7 +3108,7 @@ pub fn screenshot(
                 &loaded.scripts,
                 (width, height),
                 &fonts,
-                js.profile.as_deref(),
+                &js,
             );
         }
         let list = page.layout(width, &fonts);

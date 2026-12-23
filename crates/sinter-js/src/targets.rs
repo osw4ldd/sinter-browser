@@ -882,6 +882,40 @@ const EVENT_CLASSES: &[EventClass] = &[
             ("total", Def::Num(0.0)),
         ]],
     ),
+    // Classes below exist for `instanceof` checks and events that scripts make;
+    // Sinter does not fire them itself yet.
+    (
+        "AnimationEvent",
+        None,
+        &[&[
+            ("animationName", Def::Str("")),
+            ("elapsedTime", Def::Num(0.0)),
+            ("pseudoElement", Def::Str("")),
+        ]],
+    ),
+    (
+        "TransitionEvent",
+        None,
+        &[&[
+            ("propertyName", Def::Str("")),
+            ("elapsedTime", Def::Num(0.0)),
+            ("pseudoElement", Def::Str("")),
+        ]],
+    ),
+    ("DragEvent", Some(1), &[&[("dataTransfer", Def::Null)]]),
+    ("ClipboardEvent", None, &[&[("clipboardData", Def::Null)]]),
+    ("CompositionEvent", Some(0), &[&[("data", Def::Str(""))]]),
+    ("SubmitEvent", None, &[&[("submitter", Def::Null)]]),
+    (
+        "PageTransitionEvent",
+        None,
+        &[&[("persisted", Def::Bool(false))]],
+    ),
+    (
+        "PromiseRejectionEvent",
+        None,
+        &[&[("promise", Def::Null), ("reason", Def::Null)]],
+    ),
 ];
 
 /// Fields of class `i` and its ancestors, ancestors first.

@@ -540,7 +540,11 @@ fn no_records(_: &JsValue, _: &[JsValue], ctx: &mut Context) -> JsResult<JsValue
 }
 
 /// `new.target.prototype` of a native constructor call (`this` is `new.target`).
-fn new_target_proto(this: &JsValue, name: &str, ctx: &mut Context) -> JsResult<JsObject> {
+pub(crate) fn new_target_proto(
+    this: &JsValue,
+    name: &str,
+    ctx: &mut Context,
+) -> JsResult<JsObject> {
     let new_target = this
         .as_object()
         .filter(JsObject::is_constructor)
