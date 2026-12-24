@@ -1978,6 +1978,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sinter-canvas"
+version = "0.1.0"
+dependencies = [
+ "png 0.18.1",
+ "tiny-skia",
+]
+
+[[package]]
 name = "sinter-dom"
 version = "0.1.0"
 dependencies = [

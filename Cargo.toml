@@ -20,6 +20,7 @@ sinter-render = { path = "crates/sinter-render" }
 sinter-js = { path = "crates/sinter-js" }
 sinter-image = { path = "crates/sinter-image" }
 sinter-media = { path = "crates/sinter-media" }
+sinter-canvas = { path = "crates/sinter-canvas" }
 
 html5ever = "0.40"
 markup5ever_rcdom = "0.40.1"

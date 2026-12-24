@@ -1,0 +1,18 @@
+[package]
+name = "sinter-canvas"
+description = "Drawing core of the HTML canvas 2D context for sinter (CanvasRenderingContext2DBase counterpart)."
+version.workspace = true
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+# Antialiased path rasterisation; the version resvg already brings. No `png-format`:
+# it would pull the older `png`.
+tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "simd"] }
+# `toDataURL`; the version `image` already brings.
+png = "0.18"
+
+[lints]
+workspace = true
