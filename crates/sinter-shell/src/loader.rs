@@ -15,7 +15,7 @@ use sinter_js::{
 };
 use sinter_net::session::{Destination, Diagnostics};
 use sinter_net::{Config, NetError, Session, Url};
-use sinter_render::Page;
+use sinter_render::{CrossOrigin, ImageKey, Page};
 
 use crate::browser::{Submission, WELCOME_URL};
 use crate::cors;
@@ -366,12 +366,74 @@ fn percent_decode(s: &str) -> Vec<u8> {
     out
 }
 
-/// Fetches and decodes one image (blocking; call off the UI thread).
-pub fn fetch_image(url: &str) -> Result<std::sync::Arc<sinter_render::DecodedImage>, String> {
-    let bytes = fetch_bytes(url, Destination::Image)?;
-    sinter_image::decode(&bytes)
-        .map(std::sync::Arc::new)
-        .map_err(|e| e.to_string())
+/// A decoded image.
+#[derive(Debug, Clone)]
+pub struct LoadedImage {
+    pub image: std::sync::Arc<sinter_render::DecodedImage>,
+    /// Scripts of the page may read its pixels.
+    pub clean: bool,
+}
+
+/// Decodes an image that the page has itself.
+pub fn own_image(bytes: &[u8]) -> Result<LoadedImage, String> {
+    let image = sinter_image::decode(bytes).map_err(|e| e.to_string())?;
+    Ok(LoadedImage {
+        image: std::sync::Arc::new(image),
+        clean: true,
+    })
+}
+
+/// Fetches and decodes one image (blocking; call off the UI thread) for a page of
+/// `origin` (serialized, `"null"` when opaque).
+pub fn fetch_image(key: &ImageKey, origin: &str) -> Result<LoadedImage, String> {
+    let scheme = key.url.split(':').next().unwrap_or_default();
+    let (bytes, clean) = if matches!(scheme, "http" | "https") {
+        runtime().block_on(image_bytes(key, origin, |r| async move {
+            session().send(r).await.map_err(|e| e.to_string())
+        }))?
+    } else {
+        // A `data:` URL is part of the page. Every local file is an origin of its own.
+        (fetch_bytes(&key.url, Destination::Image)?, scheme == "data")
+    };
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err("resource too large".to_owned());
+    }
+    Ok(LoadedImage {
+        clean,
+        ..own_image(&bytes)?
+    })
+}
+
+/// The bytes of an image from the network, and whether a page of `origin` may read them:
+/// only if every hop came from that origin or passed the CORS check.
+async fn image_bytes<S, F>(key: &ImageKey, origin: &str, send: S) -> Result<(Vec<u8>, bool), String>
+where
+    S: Fn(sinter_net::Request) -> F,
+    F: Future<Output = Result<sinter_net::Response, String>>,
+{
+    let (mode, credentials) = match key.cors {
+        CrossOrigin::None => (FetchMode::NoCors, Credentials::Include),
+        CrossOrigin::Anonymous => (FetchMode::Cors, Credentials::SameOrigin),
+        CrossOrigin::UseCredentials => (FetchMode::Cors, Credentials::Include),
+    };
+    let req = FetchRequest {
+        id: 0,
+        url: key.url.clone(),
+        method: "GET".to_owned(),
+        body: None,
+        headers: Vec::new(),
+        origin: origin.to_owned(),
+        mode,
+        credentials,
+        script: false,
+    };
+    let request = sinter_net::Request::get(&key.url, Destination::Image);
+    let (resp, kind) = checked_fetch(&req, request, &PREFLIGHTS, send).await?;
+    if resp.status != 200 {
+        return Err(format!("HTTP {}", resp.status));
+    }
+    let clean = matches!(kind, ResponseType::Basic | ResponseType::Cors);
+    Ok((resp.body, clean))
 }
 
 /// Downloads a site icon, undecoded.
@@ -595,7 +657,53 @@ where
     S: Fn(sinter_net::Request) -> F,
     F: Future<Output = Result<sinter_net::Response, String>>,
 {
-    let mut request = script_request(req)?;
+    let (resp, kind) = checked_fetch(req, script_request(req)?, cache, send).await?;
+    let headers = match kind {
+        ResponseType::Opaque => {
+            return Ok(FetchResponse {
+                url: String::new(),
+                status: 0,
+                headers: Vec::new(),
+                // A classic script runs an opaque response; nothing exposes the body.
+                body: if req.script {
+                    resp.text().into_bytes()
+                } else {
+                    Vec::new()
+                },
+                kind,
+            });
+        }
+        ResponseType::Cors => {
+            cors::exposed_headers(&resp.headers, req.credentials == Credentials::Include)
+        }
+        ResponseType::Basic => resp
+            .headers
+            .iter()
+            .filter(|(k, _)| k != "set-cookie" && k != "set-cookie2")
+            .cloned()
+            .collect(),
+    };
+    Ok(FetchResponse {
+        url: resp.url.to_string(),
+        status: resp.status,
+        headers,
+        body: resp.body,
+        kind,
+    })
+}
+
+/// Sends `request` for `req` under the origin rules, following redirects itself. Returns
+/// the whole response and how much of it the page's scripts may see.
+async fn checked_fetch<S, F>(
+    req: &FetchRequest,
+    mut request: sinter_net::Request,
+    cache: &Mutex<cors::PreflightCache>,
+    send: S,
+) -> Result<(sinter_net::Response, ResponseType), String>
+where
+    S: Fn(sinter_net::Request) -> F,
+    F: Future<Output = Result<sinter_net::Response, String>>,
+{
     request.follow_redirects = false;
     let mut url = upgraded(Url::parse(&req.url).map_err(|e| e.to_string())?);
     let doc = req.origin.as_str();
@@ -666,42 +774,15 @@ where
             url = next;
             continue;
         }
-        return Ok(if opaque {
-            FetchResponse {
-                url: String::new(),
-                status: 0,
-                headers: Vec::new(),
-                // A classic script runs an opaque response; nothing exposes the body.
-                body: if req.script {
-                    resp.text().into_bytes()
-                } else {
-                    Vec::new()
-                },
-                kind: ResponseType::Opaque,
-            }
+        // One foreign hop is enough, wherever the chain ended.
+        let kind = if opaque {
+            ResponseType::Opaque
+        } else if tainted {
+            ResponseType::Cors
         } else {
-            let (headers, kind) = if tainted {
-                (
-                    cors::exposed_headers(&resp.headers, include),
-                    ResponseType::Cors,
-                )
-            } else {
-                let h = resp
-                    .headers
-                    .iter()
-                    .filter(|(k, _)| k != "set-cookie" && k != "set-cookie2")
-                    .cloned()
-                    .collect();
-                (h, ResponseType::Basic)
-            };
-            FetchResponse {
-                url: resp.url.to_string(),
-                status: resp.status,
-                headers,
-                body: resp.body,
-                kind,
-            }
-        });
+            ResponseType::Basic
+        };
+        return Ok((resp, kind));
     }
     Err("too many redirects".to_owned())
 }
@@ -806,6 +887,7 @@ mod tests {
         Credentials, FetchMode, FetchRequest, FetchResponse, ResponseType, cors, cors_fetch,
         decode_data_url, document_request, local_path, script_request, subresource,
     };
+    use super::{CrossOrigin, Destination, ImageKey, fetch_image, image_bytes};
     use crate::browser::Submission;
     use sinter_net::{Response, Url};
     use sinter_render::forms::Post;
@@ -1074,5 +1156,124 @@ mod tests {
             Some(&b"<svg>"[..])
         );
         assert!(decode_data_url("data:nocomma").is_none());
+    }
+
+    /// What a page of `https://app.test` gets for an image, answered by `reply` per URL.
+    fn image(
+        url: &str,
+        cors: CrossOrigin,
+        reply: impl Fn(&str) -> (u16, Vec<(&'static str, &'static str)>),
+    ) -> (Result<bool, String>, Vec<sinter_net::Request>) {
+        let log = std::cell::RefCell::new(Vec::new());
+        let send = |r: sinter_net::Request| {
+            let (status, headers) = reply(&r.url);
+            let resp = sinter_net::Response {
+                url: Url::parse(&r.url).expect("URL"),
+                status,
+                headers: (headers.iter())
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                body: b"pixels".to_vec(),
+                diag: Default::default(),
+            };
+            log.borrow_mut().push(r);
+            async move { Ok(resp) }
+        };
+        let key = ImageKey {
+            url: url.into(),
+            cors,
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let out = rt.block_on(image_bytes(&key, "https://app.test", send));
+        let out = out.map(|(bytes, clean)| {
+            assert_eq!(bytes, b"pixels");
+            clean
+        });
+        (out, log.into_inner())
+    }
+
+    #[test]
+    fn images_are_clean_only_when_every_hop_allows_it() {
+        let ok = |_: &str| (200, vec![]);
+        let (out, log) = image("https://app.test/a.png", CrossOrigin::None, ok);
+        assert_eq!(out, Ok(true), "same origin");
+        assert!(log[0].credentials && log[0].dest == Destination::Image);
+        assert!(header(&log[0], "origin").is_none());
+
+        let (out, log) = image("https://cdn.test/a.png", CrossOrigin::None, ok);
+        assert_eq!(out, Ok(false), "another origin");
+        assert!(log[0].credentials && header(&log[0], "origin").is_none());
+        // The header alone does not help: the page did not ask with CORS.
+        let star = |_: &str| (200, vec![("access-control-allow-origin", "*")]);
+        let (out, _) = image("https://cdn.test/a.png", CrossOrigin::None, star);
+        assert_eq!(out, Ok(false));
+        for other in [
+            "https://sub.app.test/a.png",
+            "https://app.test:8443/a.png",
+            "https://app.test.evil.test/a.png",
+        ] {
+            assert_eq!(image(other, CrossOrigin::None, ok).0, Ok(false), "{other}");
+        }
+
+        // Redirects: away, and away and back.
+        let hop = |to: &'static str| (302, vec![("location", to)]);
+        let (out, _) = image("https://app.test/r", CrossOrigin::None, |u| match u {
+            "https://app.test/r" => hop("https://cdn.test/a.png"),
+            _ => (200, vec![]),
+        });
+        assert_eq!(out, Ok(false));
+        let (out, log) = image("https://app.test/r", CrossOrigin::None, |u| match u {
+            "https://app.test/r" => hop("https://cdn.test/r"),
+            "https://cdn.test/r" => hop("https://app.test/secret.png"),
+            _ => (200, vec![]),
+        });
+        assert_eq!((out, log.len()), (Ok(false), 3));
+        let (out, _) = image("https://app.test/r", CrossOrigin::None, |u| match u {
+            "https://app.test/r" => hop("/a.png"),
+            _ => (200, vec![]),
+        });
+        assert_eq!(out, Ok(true));
+    }
+
+    #[test]
+    fn images_with_cors_load_only_when_allowed() {
+        let cdn = "https://cdn.test/a.png";
+        let star = |_: &str| (200, vec![("access-control-allow-origin", "*")]);
+        let (out, log) = image(cdn, CrossOrigin::Anonymous, star);
+        assert_eq!(out, Ok(true));
+        assert!(!log[0].credentials, "no cookies to another origin");
+        assert_eq!(header(&log[0], "origin"), Some("https://app.test"));
+        let refused = |_: &str| (200, vec![]);
+        assert!(image(cdn, CrossOrigin::Anonymous, refused).0.is_err());
+        let wrong = |_: &str| (200, vec![("access-control-allow-origin", "https://x.test")]);
+        assert!(image(cdn, CrossOrigin::Anonymous, wrong).0.is_err());
+        // With cookies the server has to name the page and say so.
+        assert!(image(cdn, CrossOrigin::UseCredentials, star).0.is_err());
+        let named = |_: &str| {
+            let origin = ("access-control-allow-origin", "https://app.test");
+            (
+                200,
+                vec![origin, ("access-control-allow-credentials", "true")],
+            )
+        };
+        let (out, log) = image(cdn, CrossOrigin::UseCredentials, named);
+        assert!(out == Ok(true) && log[0].credentials);
+        let (out, _) = image("https://app.test/a.png", CrossOrigin::Anonymous, refused);
+        assert_eq!(out, Ok(true), "the own origin needs no header");
+    }
+
+    #[test]
+    fn local_images() {
+        let gif = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+        let load = |url: &str| fetch_image(&ImageKey::plain(url), "null").map(|i| i.clean);
+        assert_eq!(load(gif), Ok(true), "part of the page");
+        let path = std::env::temp_dir().join(format!("sinter-image-{}.gif", std::process::id()));
+        std::fs::write(&path, decode_data_url(gif).expect("data")).expect("write");
+        let url = Url::from_file_path(&path).expect("URL");
+        let out = load(url.as_str());
+        std::fs::remove_file(&path).expect("remove");
+        assert_eq!(out, Ok(false), "local files are origins of their own");
     }
 }

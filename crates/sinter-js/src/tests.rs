@@ -1054,9 +1054,18 @@ fn images_fire_load() {
         "const i = document.createElement('img'); i.onload = () => got.push('new'); \
          i.setAttribute('src', 'x.png'); got.push(String(i.complete)); 0",
     );
-    let later = std::time::Instant::now() + std::time::Duration::from_secs(1);
-    r.run_timers(&mut d, later);
-    assert_eq!(ev(&mut r, &mut d, "got.join()"), "a,window,true,new");
+    assert_eq!(ev(&mut r, &mut d, "got.join()"), "a,window,false");
+    let requests = r.take_image_requests();
+    assert_eq!(requests[0].key.url, "https://example.test/dir/x.png");
+    let picture = Picture {
+        size: (1.0, 1.0),
+        clean: true,
+        bytes: 4,
+        id: 1,
+        pixels: Rc::new(|| None),
+    };
+    r.finish_image(&mut d, &requests[0].key, Some(picture));
+    assert_eq!(ev(&mut r, &mut d, "got.join()"), "a,window,false,new");
 }
 
 #[test]
@@ -1170,7 +1179,7 @@ fn document_collections_and_timing() {
             &mut r,
             &mut d,
             "[document.scripts.length, document.images.length, document.forms.length,
-              document.links.length, document.querySelector('canvas').getContext('2d'),
+              document.links.length, document.querySelector('canvas').getContext('webgl'),
               performance.timing.navigationStart > 1e12,
               performance.timing.loadEventEnd].join('|')"
         ),

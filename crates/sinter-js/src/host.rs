@@ -140,6 +140,8 @@ pub(crate) struct Host {
     pub media_watches: Vec<crate::media::Watch>,
     /// `<video>` and `<audio>` elements.
     pub media: crate::media_element::State,
+    pub canvas: crate::canvas::State,
+    pub images: crate::image_element::State,
     /// `MutationObserver`s with at least one registration.
     pub mutation_observers: Vec<JsObject>,
     /// Blobs behind `blob:` URLs from `URL.createObjectURL`.
@@ -199,7 +201,7 @@ pub(crate) fn with_doc<R>(ctx: &Context, f: impl FnOnce(&Document) -> R) -> R {
 /// Runs `f` on the document, then runs custom element reactions and hands
 /// recorded mutations to `MutationObserver`s.
 pub(crate) fn with_doc_mut<R>(ctx: &mut Context, f: impl FnOnce(&mut Document) -> R) -> R {
-    let (r, mutations, custom, scripts, media) = {
+    let (r, mutations, custom, scripts, media, canvases) = {
         let h = host(ctx);
         let mut h = h.borrow_mut();
         let r = f(&mut h.doc);
@@ -209,6 +211,7 @@ pub(crate) fn with_doc_mut<R>(ctx: &mut Context, f: impl FnOnce(&mut Document) -
             h.doc.take_custom_changes(),
             h.doc.take_inserted_scripts(),
             h.doc.take_media_changes(),
+            h.doc.take_canvas_changes(),
         )
     };
     if !mutations.is_empty() {
@@ -219,6 +222,9 @@ pub(crate) fn with_doc_mut<R>(ctx: &mut Context, f: impl FnOnce(&mut Document) -
     }
     if !media.is_empty() {
         crate::media_element::react(ctx, media);
+    }
+    if !canvases.is_empty() {
+        crate::canvas::react(ctx, canvases);
     }
     if !scripts.is_empty() {
         crate::script_element::prepare_inserted(ctx, scripts);

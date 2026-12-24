@@ -273,12 +273,21 @@ fn install_timers(ctx: &mut Context) {
         add_timer(ctx, args, true, 4.0)
     });
     global_fn(ctx, "requestAnimationFrame", 1, |_, args, ctx| {
-        add_timer(
-            ctx,
-            &[args.get_or_undefined(0).clone(), 16.into()],
-            false,
-            16.0,
+        let callback = args.get_or_undefined(0).clone();
+        if !callback.is_callable() {
+            return Err(type_error("requestAnimationFrame needs a function"));
+        }
+        // It gets the time of its frame, on the clock of `performance.now()`.
+        let frame = NativeFunction::from_copy_closure_with_captures(
+            |this, _, callback: &JsValue, ctx| {
+                let time = crate::perf::now(ctx);
+                crate::host::call_reporting(ctx, callback, this, &[time.into()]);
+                Ok(JsValue::undefined())
+            },
+            callback,
         )
+        .to_js_function(ctx.realm());
+        add_timer(ctx, &[frame.into(), 16.into()], false, 16.0)
     });
     global_fn(ctx, "requestIdleCallback", 1, |_, args, ctx| {
         add_idle_callback(ctx, args)

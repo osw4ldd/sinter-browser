@@ -859,32 +859,30 @@ pub(crate) fn node_proto(ctx: &mut Context) -> JsObject {
         Some(|ctx, id, v| {
             let s = to_string(v, ctx)?;
             with_doc_mut(ctx, |d| d.set_attr(id, "src", &s));
-            crate::script_element::queue_image_load(ctx, id, "src");
+            crate::image_element::attribute_changed(ctx, id, "src");
             Ok(())
         }),
     );
-    // `<img>` state for scripts: every image counts as loaded (see
-    // `script_element::queue_image_load`); natural size is the laid-out size.
-    prop(ctx, &p, "complete", |_, _| Ok(true.into()), None);
+    prop(
+        ctx,
+        &p,
+        "complete",
+        |ctx, id| Ok(crate::image_element::complete(ctx, id).into()),
+        None,
+    );
     prop(ctx, &p, "sheet", crate::cssom::sheet, None);
     prop(
         ctx,
         &p,
         "naturalWidth",
-        |ctx, id| {
-            let b = host(ctx).borrow().boxes.get(&id).copied();
-            Ok(b.map_or(0.0, |b| b[2].round()).into())
-        },
+        |ctx, id| Ok(crate::image_element::natural_size(ctx, id).0.into()),
         None,
     );
     prop(
         ctx,
         &p,
         "naturalHeight",
-        |ctx, id| {
-            let b = host(ctx).borrow().boxes.get(&id).copied();
-            Ok(b.map_or(0.0, |b| b[3].round()).into())
-        },
+        |ctx, id| Ok(crate::image_element::natural_size(ctx, id).1.into()),
         None,
     );
     prop(
@@ -894,8 +892,6 @@ pub(crate) fn node_proto(ctx: &mut Context) -> JsObject {
         |ctx, id| Ok(url_prop(ctx, id, "src")),
         None,
     );
-    // No canvas support yet: like a browser for a context type it does not know.
-    method(ctx, &p, "getContext", 1, |_, _, _| Ok(JsValue::null()));
 
     // URL parts of links (HTML "HTMLHyperlinkElementUtils"); `""` without a valid `href`.
     macro_rules! link_parts {
@@ -1020,6 +1016,7 @@ pub(crate) fn node_proto(ctx: &mut Context) -> JsObject {
                 let s = to_string(v, ctx)?;
                 with_doc_mut(ctx, |d| d.set_attr(id, "crossorigin", &s));
             }
+            crate::image_element::attribute_changed(ctx, id, "crossorigin");
             Ok(())
         }),
     );
@@ -1064,6 +1061,7 @@ pub(crate) fn node_proto(ctx: &mut Context) -> JsObject {
     method(ctx, &p, "removeAttributeNS", 2, |ctx, id, args| {
         let name = arg_string(args, 1, ctx)?;
         with_doc_mut(ctx, |d| d.remove_attr(id, &name));
+        crate::image_element::attribute_changed(ctx, id, &name);
         Ok(JsValue::undefined())
     });
     method(ctx, &p, "hasAttributeNS", 2, |ctx, id, args| {
@@ -1078,12 +1076,13 @@ pub(crate) fn node_proto(ctx: &mut Context) -> JsObject {
     method(ctx, &p, "setAttribute", 2, |ctx, id, args| {
         let (name, v) = (arg_string(args, 0, ctx)?, arg_string(args, 1, ctx)?);
         with_doc_mut(ctx, |d| d.set_attr(id, &name, &v));
-        crate::script_element::queue_image_load(ctx, id, &name);
+        crate::image_element::attribute_changed(ctx, id, &name);
         Ok(JsValue::undefined())
     });
     method(ctx, &p, "removeAttribute", 1, |ctx, id, args| {
         let name = arg_string(args, 0, ctx)?;
         with_doc_mut(ctx, |d| d.remove_attr(id, &name));
+        crate::image_element::attribute_changed(ctx, id, &name);
         Ok(JsValue::undefined())
     });
     method(ctx, &p, "getAttributeNames", 0, |ctx, id, _| {

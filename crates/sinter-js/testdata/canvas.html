@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Canvas</title>
+<!-- Checks <canvas> in pages. Open it, or render it without a window:
+     sinter -js -screenshot out.png -width 1280 -scroll 0 file:///…/canvas.html (two dashes each) -->
+<style>
+  body { font: 14px sans-serif; margin: 16px; background: #fafafa; }
+  figure { display: inline-block; margin: 0 12px 12px 0; vertical-align: top; }
+  canvas, img, video { border: 1px solid #999; background: #fff; }
+  figcaption { color: #555; }
+  li.bad { color: #c00; font-weight: bold; }
+</style>
+<h1>Canvas</h1>
+<figure><canvas id="shapes" width="200" height="140">Fallback, not shown</canvas><figcaption>shapes, dashes, clip</figcaption></figure>
+<figure><canvas id="paint" width="200" height="140"></canvas><figcaption>gradients, shadow, blending</figcaption></figure>
+<figure><canvas id="images" width="200" height="140"></canvas><figcaption>images, pattern, pixels</figcaption></figure>
+<figure><canvas id="css" width="40" height="28" style="width: 200px"></canvas><figcaption>40×28, scaled to 200 wide</figcaption></figure>
+<figure><canvas id="frames" width="200" height="140"></canvas><figcaption>after 20 animation frames</figcaption></figure>
+<figure><canvas id="video" width="200" height="140"></canvas><figcaption>a video frame</figcaption></figure>
+<figure><canvas></canvas><figcaption>300×150, no context</figcaption></figure>
+<figure><img id="copy"><figcaption>toDataURL of the first</figcaption></figure>
+<img id="page" src="canvas.svg" hidden><video id="clip" src="../../sinter-media/testdata/clip.mp4" muted autoplay width="100"></video>
+<ul id="log"></ul>
+<script>
+  const $ = id => document.getElementById(id);
+  const get = id => $(id).getContext('2d');
+  const check = (what, ok) => {
+    const li = document.createElement('li');
+    li.textContent = (ok ? 'ok: ' : 'FAILED: ') + what;
+    if (!ok) li.className = 'bad';
+    $('log').append(li);
+  };
+  const thrown = f => { try { f(); return 'nothing'; } catch (e) { return e.name; } };
+
+  let c = get('shapes');
+  c.fillStyle = 'steelblue'; c.fillRect(10, 10, 60, 40);
+  c.strokeStyle = 'crimson'; c.lineWidth = 6; c.lineJoin = 'round';
+  c.strokeRect(20, 20, 60, 40);
+  c.beginPath(); c.arc(140, 40, 28, 0, Math.PI * 1.5); c.lineTo(140, 40); c.closePath();
+  c.fillStyle = 'gold'; c.fill();
+  c.lineWidth = 2; c.strokeStyle = '#333'; c.stroke();
+  c.setLineDash([10, 5]); c.beginPath(); c.moveTo(10, 80); c.bezierCurveTo(60, 50, 120, 120, 190, 80); c.stroke();
+  c.save(); c.beginPath(); c.roundRect(20, 95, 160, 35, 12); c.clip();
+  for (let x = 0; x < 200; x += 20) { c.fillStyle = x % 40 ? '#7bd' : '#358'; c.fillRect(x, 90, 20, 50); }
+  c.restore();
+
+  c = get('paint');
+  let g = c.createLinearGradient(0, 0, 200, 0);
+  ['red', 'gold', 'lime', 'cyan', 'blue', 'magenta'].forEach((s, i) => g.addColorStop(i / 5, s));
+  c.fillStyle = g; c.fillRect(0, 0, 200, 30);
+  g = c.createRadialGradient(45, 75, 2, 50, 80, 35); g.addColorStop(0, 'white'); g.addColorStop(1, 'navy');
+  c.fillStyle = g; c.beginPath(); c.arc(50, 80, 35, 0, 7); c.fill();
+  c.save(); c.shadowColor = 'rgba(0, 0, 0, .5)'; c.shadowBlur = 10; c.shadowOffsetX = c.shadowOffsetY = 5;
+  c.fillStyle = 'tomato'; c.fillRect(105, 50, 30, 60); c.restore();
+  c.globalCompositeOperation = 'multiply';
+  [['cyan', 0], ['magenta', 14], ['yellow', 28]].forEach(([s, y]) => {
+    c.fillStyle = s; c.beginPath(); c.arc(168, 60 + y, 18, 0, 7); c.fill();
+  });
+
+  const image = new Image();
+  image.onload = () => {
+    const c = get('images');
+    c.drawImage(image, 5, 5);
+    c.drawImage(image, 0, 0, 30, 20, 75, 5, 60, 40);
+    c.fillStyle = c.createPattern(image, 'repeat'); c.fillRect(0, 60, 200, 80);
+    const own = document.createElement('canvas'); own.width = own.height = 32;
+    const o = own.getContext('2d'), data = o.createImageData(32, 32);
+    for (let i = 0; i < 1024; i++) data.data.set([i % 32 * 8, (i >> 5) * 8, 128, 255], i * 4);
+    o.putImageData(data, 0, 0);
+    c.drawImage(own, 150, 10);
+    check('natural size of an SVG image', image.naturalWidth === 60 && image.naturalHeight === 40);
+    check('a data: image leaves the canvas readable', thrown(() => c.getImageData(0, 0, 1, 1)) === 'nothing');
+  };
+  image.src = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="60" height="40"><rect width="60" height="40" rx="8" fill="#e63"/><circle cx="30" cy="20" r="12" fill="#fff"/></svg>');
+
+  addEventListener('load', () => {
+    const c = document.createElement('canvas').getContext('2d');
+    c.drawImage($('page'), 0, 0);
+    check('an image of the page is there at load', $('page').complete && $('page').naturalWidth === 60);
+    check('another file is another origin', thrown(() => c.canvas.toDataURL()) === 'SecurityError');
+  });
+
+  c = get('css'); c.fillStyle = 'seagreen';
+  c.beginPath(); c.moveTo(4, 24); c.lineTo(20, 4); c.lineTo(36, 24); c.fill();
+  check('CSS width keeps the ratio', $('css').offsetHeight === 142);
+
+  let n = 0;
+  requestAnimationFrame(function step() {
+    const c = get('frames');
+    c.clearRect(0, 0, 200, 140);
+    c.fillStyle = 'purple'; c.fillRect(n * 9, n * 6, 20, 20);
+    if (++n < 20) requestAnimationFrame(step); else check('20 animation frames', true);
+  });
+  $('clip').addEventListener('timeupdate', () => {
+    get('video').drawImage($('clip'), 0, 0, 200, 140);
+  });
+  $('copy').src = $('shapes').toDataURL();
+  check('no WebGL', $('shapes').getContext('webgl') === null);
+  check('the canvas of a pixel', get('shapes').getImageData(15, 15, 1, 1).data.join() === '70,130,180,255');
+</script>

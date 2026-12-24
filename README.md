@@ -72,7 +72,7 @@ The engine is the `sinter-dom`, `sinter-style`, `sinter-layout`, `sinter-image` 
 |---|---|
 | Articles, news, documentation and other pages made mostly of text and images | Large web applications: webmail, office suites, banking |
 | Modern CSS: flexbox, grid with named areas, sticky, variables, `calc()`, layers, media queries, web fonts | Transforms, transitions, animations, shadows, filters |
-| PNG, JPEG, GIF (first frame), WebP, SVG and ICO images; video and audio files | Streaming video (YouTube and similar sites), Canvas, WebGL |
+| PNG, JPEG, GIF (first frame), WebP, SVG and ICO images; video and audio files; `<canvas>` 2D drawing without text | Streaming video (YouTube and similar sites), text on a canvas, WebGL |
 | Scripts and ES modules, single-page navigation, some React sites | Workers, IndexedDB, WebSocket, `Intl`; fast execution of heavy scripts (no JIT) |
 | Forms, selection, find on page, zoom, light and dark mode | Screen readers, extensions |
 
@@ -166,7 +166,7 @@ Being honest about the gaps matters more than a long feature list:
 
 - **Modern web applications.** Many browser APIs that frameworks rely on
   (`FileReader`, Web Workers, IndexedDB,
-  WebSocket, Canvas, WebGL) are missing, so sites built on
+  WebSocket, WebGL) are missing, so sites built on
   large JavaScript frameworks usually fail or show an empty page.
 - **Speed of heavy scripts.** boa is an interpreter without a JIT, and it compiles every function
   of a script up front; script-heavy pages are slow. Measurements and plans are in

@@ -266,9 +266,11 @@ enum Entry<'s> {
     Inline(InlineItem<'s>),
 }
 
-/// Replaced content: `<img>`, inline `<svg>`, `<video>` and the controls of `<audio>`.
+/// Replaced content: `<img>`, inline `<svg>`, `<canvas>`, `<video>` and the controls of
+/// `<audio>`.
 fn is_image(c: &StyledNode) -> bool {
-    matches!(&c.kind, StyledKind::Element(t) if matches!(&**t, "img" | "svg" | "video" | "audio"))
+    matches!(&c.kind, StyledKind::Element(t)
+        if matches!(&**t, "img" | "svg" | "canvas" | "video" | "audio"))
 }
 
 fn collect<'s>(children: &'s [StyledNode], out: &mut Vec<Entry<'s>>, depth: usize) {

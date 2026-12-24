@@ -84,6 +84,12 @@ impl Image {
         self.height
     }
 
+    /// The pixels: RGBA rows with premultiplied alpha.
+    #[must_use]
+    pub fn premultiplied_pixels(&self) -> &[u8] {
+        &self.data
+    }
+
     /// The pixel at a position inside the image.
     pub(crate) fn texel(&self, x: u32, y: u32) -> [u8; 4] {
         let i = (y as usize * self.width as usize + x as usize) * 4;

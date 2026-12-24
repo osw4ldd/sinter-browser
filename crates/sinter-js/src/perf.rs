@@ -18,7 +18,8 @@ pub(crate) struct Entry {
     detail: JsValue,
 }
 
-fn now(ctx: &Context) -> f64 {
+/// Milliseconds since the page started (`performance.now()`).
+pub(crate) fn now(ctx: &Context) -> f64 {
     host(ctx).borrow().started.elapsed().as_secs_f64() * 1000.0
 }
 
