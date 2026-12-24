@@ -604,3 +604,24 @@ fn png_round_trip() {
     assert_eq!((info.width, info.height), (3, 2));
     assert_eq!(buf, c.pixels().unwrap());
 }
+
+#[test]
+fn draw_image_at_its_own_size_matches_the_general_path() {
+    let data: Vec<u8> = (0..6 * 5 * 4).map(|i| (i * 7 % 256) as u8).collect();
+    let image = Image::from_rgba(6, 5, &data).unwrap();
+    // A clip around everything takes the general path.
+    let draw = |clip: bool| {
+        let mut c = canvas(8, 8);
+        c.set_fill_style(BLUE);
+        c.fill_rect(0.0, 0.0, 8.0, 8.0).unwrap();
+        if clip {
+            c.rect(0.0, 0.0, 8.0, 8.0);
+            c.clip(FillRule::NonZero).unwrap();
+        }
+        c.draw_image_cropped(&image, 1.0, 1.0, 4.0, 3.0, 3.0, 2.0, 4.0, 3.0)
+            .unwrap();
+        c.draw_image(&image, -2.0, 5.0).unwrap();
+        c.pixels().unwrap()
+    };
+    assert_eq!(draw(false), draw(true));
+}

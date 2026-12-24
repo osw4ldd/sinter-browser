@@ -562,6 +562,32 @@ impl Canvas {
             return Ok(());
         }
         let factor = (alpha * 255.0 + 0.5) as u32;
+        // An image at its own size, as video frames are drawn.
+        if let Sampler::Texture(t) = sampler
+            && let Some((dx, dy, [x0, y0, x1, y1])) = t.whole_pixels()
+            && op == CompositeOp::SourceOver
+            && target.clip.is_none()
+            && factor == 255
+        {
+            for y in cov.rect.y0..cov.rect.y1 {
+                let Some(mask) = cov.row(y) else { continue };
+                let from = (y as usize * stride + cov.rect.x0 as usize) * 4;
+                let row = &mut target.pixels[from..from + mask.len() * 4];
+                let sy = (i64::from(y) + dy).clamp(y0, y1 - 1) as u32;
+                let pixels = row.as_chunks_mut::<4>().0;
+                for ((d, &m), x) in pixels.iter_mut().zip(mask).zip(cov.rect.x0..) {
+                    let sx = (i64::from(x) + dx).clamp(x0, x1 - 1) as u32;
+                    let s = scale(t.image.texel(sx, sy), m);
+                    if s[3] == 255 {
+                        *d = s;
+                    } else {
+                        let keep = 255 - s[3];
+                        *d = std::array::from_fn(|i| s[i].saturating_add(mul255(d[i], keep)));
+                    }
+                }
+            }
+            return Ok(());
+        }
         target.run(region, |x, y| {
             let m = cov.at(x, y);
             if m == 0 {

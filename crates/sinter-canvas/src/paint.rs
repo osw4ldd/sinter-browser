@@ -226,6 +226,22 @@ impl Texture {
         }
     }
 
+    /// For an image drawn at its own size on whole pixels: where in the image the
+    /// canvas pixel (0, 0) is, and the columns and rows that may be read.
+    pub fn whole_pixels(&self) -> Option<(i64, i64, [i64; 4])> {
+        let m = self.map;
+        let (x0, y0, x1, y1) = self.crop;
+        let values = [m.e, m.f, x0, y0, x1, y1];
+        let plain = (m.a, m.b, m.c, m.d) == (1.0, 0.0, 0.0, 1.0)
+            && self.repeat == (false, false)
+            && !self.decal
+            && values.iter().all(|v| v.fract() == 0.0 && v.abs() < 1e12);
+        plain.then(|| {
+            let crop = [x0 as i64, y0 as i64, x1 as i64, y1 as i64];
+            (m.e as i64, m.f as i64, crop)
+        })
+    }
+
     fn sample(&self, px: f64, py: f64) -> [u8; 4] {
         let (u, v) = self.map.apply((px, py));
         if !u.is_finite() || !v.is_finite() || self.image.width == 0 || self.image.height == 0 {
@@ -244,12 +260,24 @@ impl Texture {
         if fx == 0 && fy == 0 {
             return self.fetch(x, y);
         }
-        let p = [
-            self.fetch(x, y),
-            self.fetch(x + 1.0, y),
-            self.fetch(x, y + 1.0),
-            self.fetch(x + 1.0, y + 1.0),
-        ];
+        let (x0, y0, x1, y1) = self.crop;
+        // Away from the edges, which is nearly everywhere, the four are read directly.
+        let p = if x >= x0.ceil() && x + 2.0 <= x1 && y >= y0.ceil() && y + 2.0 <= y1 {
+            let (x, y) = (x as u32, y as u32);
+            [
+                self.image.texel(x, y),
+                self.image.texel(x + 1, y),
+                self.image.texel(x, y + 1),
+                self.image.texel(x + 1, y + 1),
+            ]
+        } else {
+            [
+                self.fetch(x, y),
+                self.fetch(x + 1.0, y),
+                self.fetch(x, y + 1.0),
+                self.fetch(x + 1.0, y + 1.0),
+            ]
+        };
         std::array::from_fn(|i| {
             let top = u32::from(p[0][i]) * (256 - fx) + u32::from(p[1][i]) * fx;
             let bottom = u32::from(p[2][i]) * (256 - fx) + u32::from(p[3][i]) * fx;
