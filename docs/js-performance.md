@@ -302,3 +302,83 @@ along the prototype chain, on compiling the same regular expressions and on allo
 The search page now comes to rest within the 45 s limit, after 38 to 40 s. It is still far too
 slow for daily use. What remains is mostly plain interpretation, about 3 s of `importNode`, 2.7 s
 of garbage collection and 1.5 s of forced layout.
+
+## Where script-heavy pages spend their time (B1, 24 December 2026)
+
+### DOM calls are not the cost
+
+The profile used to charge a DOM call with the scripts it starts. `appendChild`, `createElement`
+and `importNode` run the reactions of custom elements, which are page code. `--js-profile` now
+gives both: `ms` with these scripts and `own_ms` without. On YouTube's watch page:
+
+| Call | Calls | With scripts it starts | Own time |
+|---|---:|---:|---:|
+| `appendChild` | 4,420 | 3,120 ms | 15.5 ms |
+| `createElement` | | 1,608 ms | 12.3 ms |
+| `importNode` | | 1,159 ms | 3.6 ms |
+| `removeAttribute` | | 630 ms | 4.2 ms |
+| `insertBefore` | | 106 ms | 1.1 ms |
+| All DOM calls | | | 224 to 280 ms |
+
+(One run with the first, slower sampler; the last line has both runs.)
+
+### Seconds per cause
+
+Native stacks of the page's thread, sampled every 2 ms and weighted by CPU cycles; each sample
+counts for the innermost cause. One run of the watch page: 85.6 billion cycles, 38 s, of which
+26.4 s script. Seconds are cycles divided by 2.9 GHz. They come from one run and samples are
+uneven, so read small rows as "about".
+
+| Cause | Billion cycles | Seconds | Where |
+|---|---:|---:|---|
+| Style and layout | 18.7 | 6.4 | `sinter-layout`, `sinter-style`; about a quarter of it forced by scripts that ask for sizes (some 40 times, 0.1 s each), the rest after each round of timers |
+| Parsing scripts | 12.4 | 4.3 | `boa_parser` |
+| Calls | 4.8 | 1.7 | engine; the environment made for a call is the largest part |
+| Garbage collection | 4.6 | 1.6 | `boa_gc` |
+| Reading properties by name | 3.9 | 1.3 | engine |
+| Instruction loop | 3.3 | 1.1 | engine |
+| Reading outer variables | 2.1 | 0.7 | engine |
+| `Object` functions, `for`-`in` | 1.9 | 0.7 | engine |
+| Writing properties by name | 1.8 | 0.6 | engine |
+| Bindings, with syntax tree optimizer (about 0.6) | 1.8 | 0.6 | `sinter-js`, engine |
+| Compiling | 1.7 | 0.6 | engine |
+| Reading properties by value | 1.5 | 0.5 | engine |
+| Scopes | 1.4 | 0.5 | `boa_ast` |
+| Dropping syntax trees | 1.2 | 0.4 | `boa_ast` |
+| Defining properties of literals | 1.0 | 0.3 | engine |
+| DOM calls | 1.0 | 0.3 | `sinter-js` |
+| All others, each below 1.6 | 22 | 8 | |
+
+Other sites, one run each: parsing is 66 % of GitHub's cycles, 34 % of the BBC's, 30 % of MDN's
+and 11 % of react.dev's, where style and layout take 35 %.
+
+The DOM code did have one large cost, which this table shows as reading properties: every wrapper
+had a shape of its own, so that no cache could work on it, and each `element.name` searched the
+whole prototype chain.
+
+## Cheaper wrappers and calls (B2, 24 December 2026)
+
+- Wrappers of one interface share a shape, and hold their node as native data instead of a
+  hidden property. This also follows the standards: `Object.create(element)` is not a node.
+- The engine remembers which shape an object gets when a property is added.
+- The engine's inline caches could use a slot of the direct prototype after the prototype had
+  changed, and panic or read the wrong value. This is fixed.
+- Calls allocate less, outer variables are read without copying their description, and `for`-`in`
+  builds no hash set. boa's syntax tree optimizer is off: it walked every function of a script.
+
+`vendor/boa_engine/SINTER.md` has the details. Before and after were run side by side on separate
+performance cores, swapped every round, because other programs were busy; the median of the ratios
+counts.
+
+| Page | Rounds | Cycles | Script time |
+|---|---:|---:|---:|
+| Local DOM benchmark | 6 | −37 % | −39 % |
+| Local engine benchmark | 6 | −27 % | −28 % |
+| react.dev | 6 | −7 % | −12 % |
+| BBC | 6 | −1 % | −3 % |
+
+BBC's change is within the noise. Pictures of BBC, GitHub, MDN and react.dev are identical pixel by
+pixel.
+
+Next, by size: the parser (allocation and copies of large syntax tree nodes; it has to be vendored
+first), nested flexbox layouts, then garbage from calls (an environment takes two allocations).
