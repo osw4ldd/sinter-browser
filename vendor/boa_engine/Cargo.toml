@@ -84,6 +84,7 @@ intl = [
     "dep:icu_list",
     "dep:icu_segmenter",
     "dep:icu_decimal",
+    "dep:icu_experimental",
     "dep:writeable",
     "dep:temporal_rs",
     "dep:yoke",
@@ -240,6 +241,13 @@ features = [
     "serde",
     "unstable",
 ]
+optional = true
+default-features = false
+
+# Sinter: percentages, money and relative times; only the data used is linked.
+[dependencies.icu_experimental]
+version = "~0.6.0"
+features = ["compiled_data"]
 optional = true
 default-features = false
 

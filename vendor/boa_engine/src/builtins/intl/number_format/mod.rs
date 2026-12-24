@@ -9,6 +9,14 @@ use icu_decimal::{
     provider::{DecimalDigitsV1, DecimalSymbolsV1},
 };
 
+use icu_experimental::dimension::{
+    currency::{
+        CurrencyType,
+        formatter::{CurrencyFormatter, CurrencyFormatterPreferences},
+        options::{CurrencyFormatterOptions, CurrencyUsage},
+    },
+    percent::formatter::{PercentFormatter, PercentFormatterPreferences},
+};
 use icu_locale::{Locale, extensions::unicode::Value};
 use icu_provider::{DataMarker, DataMarkerAttributes, DynamicDataProvider, buf::BufferMarker};
 use num_bigint::BigInt;
@@ -19,6 +27,7 @@ use super::{
     Service,
     locale::{canonicalize_locale_list, filter_locales, resolve_locale},
     options::{IntlOptions, coerce_options_to_object},
+    parts::{TypedPart, join, record, to_array},
 };
 use crate::{
     Context, JsArgs, JsData, JsNativeError, JsObject, JsResult, JsString, JsSymbol, JsValue,
@@ -40,7 +49,9 @@ use crate::{
 };
 use crate::{js_error, value::JsVariant};
 
+mod affixes;
 mod options;
+use affixes::Affixes;
 pub(crate) use options::*;
 
 #[cfg(test)]
@@ -91,8 +102,6 @@ impl<T: Writeable> Writeable for FormattedNumber<'_, T> {
 #[derive(Debug)]
 enum Formatter {
     Standard(DecimalFormatter),
-    Scientific(DecimalFormatter),
-    Engineering(DecimalFormatter),
     Compact {
         inner: CompactDecimalFormatter,
         display: CompactDisplay,
@@ -102,7 +111,7 @@ enum Formatter {
 impl Formatter {
     fn format<'l>(&'l self, decimal: &'l Decimal) -> FormattedNumber<'l, impl Writeable> {
         match self {
-            Formatter::Standard(fmt) | Formatter::Scientific(fmt) | Formatter::Engineering(fmt) => {
+            Formatter::Standard(fmt) => {
                 FormattedNumber::Decimal(fmt.format(decimal))
             }
             Formatter::Compact { inner, .. } => FormattedNumber::Compact(inner.format(decimal)),
@@ -121,6 +130,8 @@ pub(crate) struct NumberFormat {
     use_grouping: GroupingStrategy,
     sign_display: SignDisplay,
     bound_format: Option<JsFunction>,
+    /// Set for percentages and money.
+    affixes: Option<Affixes>,
 }
 
 // SAFETY: the implementation correctly traces the only field
@@ -134,24 +145,98 @@ unsafe impl Trace for NumberFormat {
 }
 
 impl NumberFormat {
-    /// [`FormatNumeric ( numberFormat, x )`][full] and [`FormatNumericToParts ( numberFormat, x )`][parts].
+    /// [`FormatNumericToParts ( numberFormat, x )`][parts], for a finite number.
     ///
-    /// The returned struct implements `Writable`, allowing to either write the number as a full
-    /// string or by parts.
-    ///
-    /// [full]: https://tc39.es/ecma402/#sec-formatnumber
     /// [parts]: https://tc39.es/ecma402/#sec-formatnumbertoparts
-    pub(crate) fn format<'l>(
-        &'l self,
-        value: &'l mut Decimal,
-    ) -> FormattedNumber<'l, impl Writeable> {
-        // TODO: Missing support from ICU4X for Percent/Currency/Unit formatting.
-        // TODO: Missing support from ICU4X for Scientific/Engineering notation.
-
-        self.digit_options.format_fixed_decimal(value);
+    fn format_decimal(&self, mut value: Decimal) -> Vec<TypedPart> {
+        // TODO: Missing support from ICU4X for Unit formatting and Scientific/Engineering
+        // notation; the constructor rejects them.
+        if self.unit_options.style() == Style::Percent {
+            value.multiply_pow10(2);
+        }
+        self.digit_options.format_fixed_decimal(&mut value);
         value.apply_sign_display(self.sign_display);
 
-        self.formatter.format(value)
+        let Some(affixes) = &self.affixes else {
+            return record(&self.formatter.format(&value), "decimal");
+        };
+        let sign = value.sign();
+        value.set_sign(fixed_decimal::Sign::None);
+        affixes.surround(sign, record(&self.formatter.format(&value), "decimal"))
+    }
+
+    /// Formats a Number, including the values that are not finite.
+    pub(crate) fn format_f64(&self, x: f64) -> JsResult<Vec<TypedPart>> {
+        if x.is_finite() {
+            let value = Decimal::try_from_f64(x, FloatPrecision::RoundTrip)
+                .map_err(|err| JsNativeError::range().with_message(err.to_string()))?;
+            return Ok(self.format_decimal(value));
+        }
+        let number = if x.is_nan() {
+            vec![("nan", "NaN".to_owned())]
+        } else {
+            vec![("infinity", "\u{221e}".to_owned())]
+        };
+        let negative = x < 0.0 && self.sign_display != SignDisplay::Never;
+        let plus = x > 0.0
+            && matches!(
+                self.sign_display,
+                SignDisplay::Always | SignDisplay::ExceptZero
+            );
+        let sign = if negative {
+            fixed_decimal::Sign::Negative
+        } else if plus {
+            fixed_decimal::Sign::Positive
+        } else {
+            fixed_decimal::Sign::None
+        };
+        Ok(match &self.affixes {
+            Some(affixes) => affixes.surround(sign, number),
+            None => {
+                let mut parts = Vec::new();
+                if negative {
+                    parts.push(("minusSign", "-".to_owned()));
+                } else if plus {
+                    parts.push(("plusSign", "+".to_owned()));
+                }
+                parts.extend(number);
+                parts
+            }
+        })
+    }
+
+    /// Formats any value, converted as `ToIntlMathematicalValue` asks.
+    fn format_value(&self, value: &JsValue, context: &mut Context) -> JsResult<Vec<TypedPart>> {
+        let value = value.to_primitive(context, PreferredType::Number)?;
+        match value.variant() {
+            JsVariant::BigInt(_) => Ok(self.format_decimal(to_intl_mathematical_value(&value, context)?)),
+            JsVariant::String(s) => match js_string_to_fixed_decimal(&s) {
+                Some(value) => Ok(self.format_decimal(value)),
+                None => self.format_f64(value.to_number(context)?),
+            },
+            _ => self.format_f64(value.to_number(context)?),
+        }
+    }
+
+    /// The text of any formatted value.
+    pub(crate) fn value_to_string(&self, value: &JsValue, context: &mut Context) -> JsResult<JsString> {
+        Ok(js_string!(join(&self.format_value(value, context)?)))
+    }
+
+    /// The text of a formatted Number.
+    pub(crate) fn format_to_string(&self, x: f64) -> JsResult<JsString> {
+        Ok(js_string!(join(&self.format_f64(x)?)))
+    }
+
+    fn format_to_parts(
+        this: &JsValue,
+        args: &[JsValue],
+        context: &mut Context,
+    ) -> JsResult<JsValue> {
+        let nf = unwrap_number_format(this, context)?;
+        let value = args.get_or_undefined(0);
+        let parts = nf.borrow().data().format_value(value, context)?;
+        to_array(parts.into_iter().map(|part| (part, None)).collect(), context)
     }
 }
 
@@ -185,6 +270,7 @@ impl IntrinsicObject for NumberFormat {
                 Attribute::CONFIGURABLE,
             )
             .method(Self::resolved_options, js_string!("resolvedOptions"), 0)
+            .method(Self::format_to_parts, js_string!("formatToParts"), 1)
             .build();
     }
 
@@ -199,7 +285,7 @@ impl BuiltInObject for NumberFormat {
 
 impl BuiltInConstructor for NumberFormat {
     const CONSTRUCTOR_ARGUMENTS: usize = 0;
-    const PROTOTYPE_STORAGE_SLOTS: usize = 4;
+    const PROTOTYPE_STORAGE_SLOTS: usize = 5;
     const CONSTRUCTOR_STORAGE_SLOTS: usize = 1;
 
     const STANDARD_CONSTRUCTOR: fn(&StandardConstructors) -> &StandardConstructor =
@@ -354,28 +440,28 @@ impl NumberFormat {
 
         // 15. Let style be numberFormat.[[Style]].
         // 16. If style is "currency", then
-        let (min_fractional, max_fractional) = if unit_options.style() == Style::Currency {
-            // TODO: Missing support from ICU4X
-            // a. Let currency be numberFormat.[[Currency]].
-            // b. Let cDigits be CurrencyDigits(currency).
-            // c. Let mnfdDefault be cDigits.
-            // d. Let mxfdDefault be cDigits.
-            return Err(JsNativeError::typ().with_message("unimplemented").into());
-        } else {
-            // 17. Else,
-            (
-                // a. Let mnfdDefault be 0.
-                0,
-                // b. If style is "percent", then
-                if unit_options.style() == Style::Percent {
-                    // i. Let mxfdDefault be 0.
-                    0
-                } else {
-                    // c. Else,
-                    //    i. Let mxfdDefault be 3.
-                    3
-                },
-            )
+        let affixes = match &unit_options {
+            UnitFormatOptions::Currency {
+                currency,
+                display,
+                sign,
+            } => Some(currency_affixes(&locale, *currency, *display, *sign)?),
+            UnitFormatOptions::Percent => Some(percent_affixes(&locale)?),
+            UnitFormatOptions::Decimal => None,
+            UnitFormatOptions::Unit { .. } => {
+                return Err(js_error!(RangeError: "the unit style is not supported"));
+            }
+        };
+        // a. Let currency be numberFormat.[[Currency]].
+        // b. Let cDigits be CurrencyDigits(currency).
+        // c. Let mnfdDefault be cDigits, d. Let mxfdDefault be cDigits.
+        // 17. Else, mnfdDefault is 0; mxfdDefault is 0 for percentages, 3 otherwise.
+        let (min_fractional, max_fractional) = match (unit_options.style(), &affixes) {
+            (Style::Currency, Some(affixes)) => {
+                (affixes.fraction_digits, affixes.fraction_digits)
+            }
+            (Style::Percent, _) => (0, 0),
+            _ => (0, 3),
         };
 
         // 18. Let notation be ? GetOption(options, "notation", string, « "standard", "scientific", "engineering", "compact" », "standard").
@@ -486,32 +572,17 @@ impl NumberFormat {
                 nu: Cell::new(None),
             };
 
+            if matches!(
+                notation,
+                NotationKind::Scientific | NotationKind::Engineering
+            ) {
+                return Err(js_error!(RangeError: "this notation is not supported"));
+            }
+            if notation == NotationKind::Compact && affixes.is_some() {
+                return Err(js_error!(RangeError: "compact notation is only supported for decimals"));
+            }
+
             let formatter = match (notation, compact_display) {
-                // TODO: change when scientific/engineering have their own formatters.
-                (NotationKind::Standard, _) => Formatter::Standard(
-                    DecimalFormatter::try_new_with_buffer_provider(
-                        &inspector,
-                        (&locale).into(),
-                        options,
-                    )
-                    .map_err(|err| js_error!(TypeError: "{}", err.to_string()))?,
-                ),
-                (NotationKind::Scientific, _) => Formatter::Scientific(
-                    DecimalFormatter::try_new_with_buffer_provider(
-                        &inspector,
-                        (&locale).into(),
-                        options,
-                    )
-                    .map_err(|err| js_error!(TypeError: "{}", err.to_string()))?,
-                ),
-                (NotationKind::Engineering, _) => Formatter::Engineering(
-                    DecimalFormatter::try_new_with_buffer_provider(
-                        &inspector,
-                        (&locale).into(),
-                        options,
-                    )
-                    .map_err(|err| js_error!(TypeError: "{}", err.to_string()))?,
-                ),
                 (NotationKind::Compact, CompactDisplay::Long) => Formatter::Compact {
                     inner: CompactDecimalFormatter::try_new_long_with_buffer_provider(
                         &inspector,
@@ -530,6 +601,14 @@ impl NumberFormat {
                     .map_err(|err| js_error!(TypeError: "{}", err.to_string()))?,
                     display: CompactDisplay::Short,
                 },
+                _ => Formatter::Standard(
+                    DecimalFormatter::try_new_with_buffer_provider(
+                        &inspector,
+                        (&locale).into(),
+                        options,
+                    )
+                    .map_err(|err| js_error!(TypeError: "{}", err.to_string()))?,
+                ),
             };
 
             let nu = (|| {
@@ -555,6 +634,7 @@ impl NumberFormat {
             use_grouping,
             sign_display,
             bound_format: None,
+            affixes,
         })
     }
 
@@ -616,10 +696,9 @@ impl NumberFormat {
                         let value = args.get_or_undefined(0);
 
                         // 4. Let x be ? ToIntlMathematicalValue(value).
-                        let mut x = to_intl_mathematical_value(value, context)?;
-
                         // 5. Return FormatNumeric(nf, x).
-                        Ok(js_string!(nf.borrow().data().format(&mut x).write_to_string()).into())
+                        let parts = nf.borrow().data().format_value(value, context)?;
+                        Ok(js_string!(join(&parts)).into())
                     },
                     nf_clone,
                 ),
@@ -769,8 +848,6 @@ impl NumberFormat {
 
         let (notation, compact_display) = match &nf.formatter {
             Formatter::Standard(_) => (NotationKind::Standard, None),
-            Formatter::Scientific(_) => (NotationKind::Scientific, None),
-            Formatter::Engineering(_) => (NotationKind::Engineering, None),
             Formatter::Compact { display, .. } => (NotationKind::Compact, Some(*display)),
         };
 
@@ -822,6 +899,43 @@ impl NumberFormat {
         // 6. Return options.
         Ok(options.build().into())
     }
+}
+
+fn currency_affixes(
+    locale: &Locale,
+    currency: Currency,
+    display: CurrencyDisplay,
+    sign: CurrencySign,
+) -> JsResult<Affixes> {
+    let code = currency.to_js_string().to_std_string_escaped();
+    let code = Value::try_from_str(&code.to_ascii_lowercase())
+        .ok()
+        .and_then(|v| CurrencyType::try_from(&v).ok())
+        .ok_or_else(|| js_error!(RangeError: "invalid currency"))?;
+    let prefs = CurrencyFormatterPreferences::from(locale);
+    let mut options = CurrencyFormatterOptions::default();
+    if sign == CurrencySign::Accounting {
+        options.usage = CurrencyUsage::Accounting;
+    }
+    let formatter = match display {
+        CurrencyDisplay::Symbol => CurrencyFormatter::try_new_symbol(prefs, code, options),
+        CurrencyDisplay::NarrowSymbol => {
+            CurrencyFormatter::try_new_symbol_narrow(prefs, code, options)
+        }
+        CurrencyDisplay::Code => CurrencyFormatter::try_new_code(prefs, code, options),
+        CurrencyDisplay::Name => CurrencyFormatter::try_new_name(prefs, code),
+    }
+    .map_err(|err| js_error!(TypeError: "{}", err.to_string()))?;
+    Affixes::new(|n| affixes::text(&formatter.format_fixed_decimal(n)))
+        .ok_or_else(|| js_error!(TypeError: "unusable currency pattern"))
+}
+
+fn percent_affixes(locale: &Locale) -> JsResult<Affixes> {
+    let prefs = PercentFormatterPreferences::from(locale);
+    let formatter = PercentFormatter::try_new(prefs, Default::default())
+        .map_err(|err| js_error!(TypeError: "{}", err.to_string()))?;
+    Affixes::new(|n| affixes::text(&formatter.format(n)))
+        .ok_or_else(|| js_error!(TypeError: "unusable percent pattern"))
 }
 
 /// Abstract operation [`UnwrapNumberFormat ( nf )`][spec].
