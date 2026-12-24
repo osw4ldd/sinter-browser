@@ -374,10 +374,12 @@ counts.
 |---|---:|---:|---:|
 | Local DOM benchmark | 6 | −37 % | −39 % |
 | Local engine benchmark | 6 | −27 % | −28 % |
+| YouTube, watch page | 4 | −11 % | −13 % |
 | react.dev | 6 | −7 % | −12 % |
 | BBC | 6 | −1 % | −3 % |
+| GitHub, rust-lang/rust | 6 | 0 % | +3 % |
 
-BBC's change is within the noise. Pictures of BBC, GitHub, MDN and react.dev are identical pixel by
+The changes of BBC and GitHub, which mostly parse, are within the noise. Pictures of BBC, GitHub, MDN and react.dev are identical pixel by
 pixel.
 
 Next, by size: the parser (allocation and copies of large syntax tree nodes; it has to be vendored
