@@ -75,6 +75,7 @@ May with limits on buffered data, fragmented MP4 in August
 ## Steps
 
 Each step ends in something that can be checked without a window.
+V1 to V3 are worked out in the [MSE plan](mse-plan.md), which replaces them here.
 
 | Step | Work | Done when | Size |
 |---|---|---|---|

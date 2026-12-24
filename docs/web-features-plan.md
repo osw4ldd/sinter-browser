@@ -42,7 +42,7 @@ Watch page, one run of 85 s: 69 s of script.
 | A3 Canvas: pages | `CanvasRenderingContext2D`, `Path2D`, `ImageData`, `toDataURL`, `toBlob`, `drawImage` from images, canvases and video; layout as a replaced element; painting in the window. Pixels from another site's image make the canvas unreadable, as the standard asks | Own test page; `lottie-light.js` runs; a chart library draws | Large |
 | A4 Canvas: text | `fillText`, `strokeText`, `measureText` with the page's fonts, using glyph outlines from DirectWrite | Text matches the page's own text in size and position | Medium |
 | A5 Transforms and animations | CSS `transform`, transitions, `@keyframes`, `element.animate()` | Moves and fades run at the display's rate without a new layout per frame | Large |
-| A6 Streaming video | Steps V1 to V3 of the video plan | As written there | Large |
+| A6 Streaming video | Steps S1 to S5 of the [MSE plan](mse-plan.md) | As written there | Large |
 | A7 WebGL | Shader translator: ANGLE's Rust part plus a front end of our own, or all our own; drawing through `wgpu`. Limits on memory and time, because sites send programs to the graphics card | Decision written down, then the Khronos conformance tests | Very large |
 
 ## Part B: speed of the watch page
