@@ -22,11 +22,17 @@ pub(crate) enum Target {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Listener {
-    pub target: Target,
     pub ty: String,
     pub callback: JsValue,
     pub capture: bool,
     pub once: bool,
+}
+
+impl Listener {
+    /// Whether adding a listener with these would add this one again (DOM §2.7).
+    fn is(&self, ty: &str, capture: bool, callback: &JsValue) -> bool {
+        self.ty == ty && self.capture == capture && self.callback == *callback
+    }
 }
 
 /// Event types that get an `on…` property on nodes and `window`.
@@ -109,12 +115,9 @@ pub(crate) fn add_event_listener(
     let target = target_of(ctx, this);
     let h = host(ctx);
     let mut h = h.borrow_mut();
-    let dup = h.listeners.iter().any(|l| {
-        l.target == target && l.ty == ty && l.capture == capture && l.callback == callback
-    });
-    if !dup {
-        h.listeners.push(Listener {
-            target,
+    let listeners = h.listeners.entry(target).or_default();
+    if !listeners.iter().any(|l| l.is(&ty, capture, &callback)) {
+        listeners.push(Listener {
             ty,
             callback,
             capture,
@@ -133,10 +136,14 @@ pub(crate) fn remove_event_listener(
     let callback = args.get_or_undefined(1).clone();
     let (capture, _) = listener_options(ctx, args.get_or_undefined(2))?;
     let target = target_of(ctx, this);
-    host(ctx).borrow_mut().listeners.retain(|l| {
-        !(l.target == target && l.ty == ty && l.capture == capture && l.callback == callback)
-    });
+    forget(ctx, target, &ty, capture, &callback);
     Ok(JsValue::undefined())
+}
+
+fn forget(ctx: &Context, target: Target, ty: &str, capture: bool, callback: &JsValue) {
+    if let Some(listeners) = host(ctx).borrow_mut().listeners.get_mut(&target) {
+        listeners.retain(|l| !l.is(ty, capture, callback));
+    }
 }
 
 /// `dispatchEvent(event)`: returns `!defaultPrevented`.
@@ -378,10 +385,11 @@ fn invoke(ctx: &mut Context, target: Target, ev: &JsObject, ty: &str, phase: u8)
     let snapshot: Vec<Listener> = host(ctx)
         .borrow()
         .listeners
-        .iter()
+        .get(&target)
+        .into_iter()
+        .flatten()
         .filter(|l| {
-            l.target == target
-                && l.ty == ty
+            l.ty == ty
                 && match phase {
                     1 => l.capture,
                     3 => !l.capture,
@@ -393,12 +401,7 @@ fn invoke(ctx: &mut Context, target: Target, ev: &JsObject, ty: &str, phase: u8)
     let ev_val: JsValue = ev.clone().into();
     for l in snapshot {
         if l.once {
-            host(ctx).borrow_mut().listeners.retain(|x| {
-                !(x.target == l.target
-                    && x.ty == l.ty
-                    && x.capture == l.capture
-                    && x.callback == l.callback)
-            });
+            forget(ctx, target, &l.ty, l.capture, &l.callback);
         }
         if l.callback.as_callable().is_some() {
             call_reporting(ctx, &l.callback, &current, std::slice::from_ref(&ev_val));
@@ -429,7 +432,8 @@ fn invoke(ctx: &mut Context, target: Target, ev: &JsObject, ty: &str, phase: u8)
     if let Some(h) = handler
         && let Some(f) = h.as_callable()
     {
-        match f.call(&current, std::slice::from_ref(&ev_val), ctx) {
+        let args = std::slice::from_ref(&ev_val);
+        match crate::profile::script(ctx, |ctx| f.call(&current, args, ctx)) {
             // `return false` cancels the event (HTML §8.1.8.1).
             Ok(v) if v.as_boolean() == Some(false) => {
                 let _ = ev.set(JsString::from("defaultPrevented"), true, false, ctx);
@@ -461,7 +465,8 @@ pub(crate) fn dispatch(ctx: &mut Context, target: Target, ev: &JsObject) -> JsRe
             (v, d.is_connected(id))
         });
         path.extend(ancestors.into_iter().map(Target::Node));
-        if connected {
+        // The document has no parent for `load` (DOM §4.5): `window` hears only its own.
+        if connected && ty != "load" {
             path.push(Target::Window);
         }
     }

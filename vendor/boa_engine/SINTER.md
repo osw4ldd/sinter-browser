@@ -38,8 +38,28 @@ It relies on three rules:
 - Objects with unique shapes or with internal methods of their own (proxies, strings) are left
   to the ordinary path.
 
+## Adding properties is remembered
+
+Constructors and object literals add the same properties to many objects, and each addition
+searched the object (and its prototypes, for `o.x = v`) and then the transitions of its shape.
+`Holder::Adds` in `chain.rs` keeps the shape that the object gets. An addition is remembered only
+if it ran no code of the page and made an ordinary property (`chain::added`), and it is repeated
+only on extensible objects that define properties the ordinary way (`chain::add`).
+
+boa's `InlineCache` kept slots of the direct prototype without noticing when the prototype
+changed, which read a wrong slot or panicked. These entries now follow the first rule above.
+
 ## Smaller changes
 
+- `environments/runtime/declarative/function.rs`: the lists of bindings that `eval` added are
+  made when it adds some, not for every call, and the slots are part of the environment.
+- `native_function/mod.rs`: up to six arguments of a native call need no allocation.
+- `vm/opcode/get/name.rs`: reading an outer variable does not copy its locator, unless a `with`
+  or `eval` is in the way.
+- `value/mod.rs`: integers in floating point form become index keys without a string.
+- `builtins/object/for_in_iterator.rs`: visited keys go into a hash set only when a prototype has
+  an enumerable property.
+- `object/jsobject.rs`: `from_proto_and_data_with_shared_shape` is public.
 - `builtins/regexp`: compiled patterns are kept by source and flags. A literal in a function was
   compiled again on every call.
 - `bytecompiler/register.rs`: allocating a register no longer scans all used ones.
@@ -62,14 +82,26 @@ Sinter builds with `intl_bundled`. Changes to `builtins/intl` and what it needs:
   `timeZoneName` name the zone; `timeZone` resolves to the IANA name (was ICU's short code);
   `resolvedOptions` lists the components; `formatToParts`.
 - `NumberFormat`: percent (printed `0`) and currency (threw) work; `NaN` and infinities format;
-  `formatToParts`. The unit style and scientific and engineering notation, which were ignored,
-  throw a `RangeError`, as does compact notation with percent or currency.
+  `formatToParts`, also for compact money and percentages (the compact number between the
+  affixes, without the currency's own fraction digits) and for scientific and engineering
+  notation.
+- `number_format/units.rs`: the unit style. ICU4X names the units of time; the others come from a
+  table: CLDR's international symbols, with long names in English, German and Turkish (other
+  languages get the symbol). Only hours, kilometres per hour and miles per hour are special in
+  compounds.
+- No option ECMA-402 allows throws: a date with a time (or zone name) that ICU4X cannot format
+  together is formatted in two halves; `h24` writes midnight as 24; `dayPeriod` alone works.
 - `relative_time_format`: new, with `context/intrinsics.rs` and `builtins/mod.rs`.
 - `parts.rs`: what the `formatToParts` methods share.
 - `Array` and typed array `toLocaleString` join with `,`, as other browsers do.
 
-Still missing: `DisplayNames`, `DurationFormat`, `supportedValuesOf`, `formatRange`. Numeric
-dates follow ICU4X's short patterns, which differ from other browsers in places: `tr-TR` writes
-`5.01.2024` (elsewhere `05.01.2024`), `de-DE` `05.01.2024` (elsewhere `5.1.2024`).
+Still missing: `DisplayNames`, `DurationFormat`, `supportedValuesOf`, `formatRange`.
+ICU4X has no CLDR date skeletons, so numeric dates are its short patterns with the month and day
+padding corrected by a table (`pad_numeric_date`). `yMd`: `tr`, `de`, `nl`, `ja`, `cs`, `da`,
+`nb`, `et`, `id`, `vi`, `sl`, `ka`, `pl`, `lv`, `ms`, `fr-BE`, `es-MX`, `es-CO`, `es-PE`,
+`en-IN`, `en-IE`, `en-BE`; without a year only `tr`, `de`, `sv`. The expectations come from
+CLDR 48 as shipped in Node; other locales may still differ. Narrow month and weekday names are
+written over the long ones (Gregorian only). `month: 'short'` with a day and year is still
+numeric in `de-DE`.
 `resolvedOptions` reports `gregory` and `latn` for locales with another calendar or other digits
 (`th-TH`, `ar-EG`), though they are used in the text.

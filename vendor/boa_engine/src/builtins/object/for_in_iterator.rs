@@ -12,6 +12,7 @@ use crate::{
     js_string,
     object::{FunctionObjectBuilder, JsObject, internal_methods::InternalMethodPropertyContext},
     property::PropertyKey,
+    vm::inline_cache::chain::is_ordinary,
 };
 use boa_gc::{Finalize, Trace};
 use rustc_hash::FxHashSet;
@@ -28,8 +29,13 @@ use std::collections::VecDeque;
 pub(crate) struct ForInIterator {
     object: JsValue,
     visited_keys: FxHashSet<JsString>,
+    /// Keys that are visited but not in `visited_keys` yet. Most loops end without a search for
+    /// one, as prototypes seldom have enumerable properties.
+    unsorted_keys: Vec<JsString>,
     remaining_keys: VecDeque<JsString>,
     object_was_visited: bool,
+    /// Whether `object` is a prototype of the object the loop is over.
+    in_prototypes: bool,
 }
 
 impl ForInIterator {
@@ -37,9 +43,16 @@ impl ForInIterator {
         Self {
             object,
             visited_keys: FxHashSet::default(),
+            unsorted_keys: Vec::new(),
             remaining_keys: VecDeque::default(),
             object_was_visited: false,
+            in_prototypes: false,
         }
+    }
+
+    fn was_visited(&mut self, key: &JsString) -> bool {
+        self.visited_keys.extend(self.unsorted_keys.drain(..));
+        self.visited_keys.contains(key)
     }
 
     /// `CreateForInIterator( object )`
@@ -105,17 +118,28 @@ impl ForInIterator {
                 }
                 iterator.object_was_visited = true;
             }
+            // The keys of one object differ. Those of a prototype are only searched for among the
+            // visited ones if they would be returned, unless asking for the property can be noticed.
+            let unnoticed = is_ordinary(&object);
             while let Some(r) = iterator.remaining_keys.pop_front() {
-                if !iterator.visited_keys.contains(&r)
-                    && let Some(desc) = object.__get_own_property__(
-                        &PropertyKey::from(r.clone()),
-                        &mut InternalMethodPropertyContext::new(context),
-                    )?
-                {
-                    iterator.visited_keys.insert(r.clone());
-                    if desc.expect_enumerable() {
-                        return Ok(create_iter_result_object(JsValue::new(r), false, context));
-                    }
+                let in_prototypes = iterator.in_prototypes;
+                if in_prototypes && !unnoticed && iterator.was_visited(&r) {
+                    continue;
+                }
+                let Some(desc) = object.__get_own_property__(
+                    &PropertyKey::from(r.clone()),
+                    &mut InternalMethodPropertyContext::new(context),
+                )?
+                else {
+                    continue;
+                };
+                let enumerable = desc.expect_enumerable();
+                if in_prototypes && unnoticed && enumerable && iterator.was_visited(&r) {
+                    continue;
+                }
+                iterator.unsorted_keys.push(r.clone());
+                if enumerable {
+                    return Ok(create_iter_result_object(JsValue::new(r), false, context));
                 }
             }
             let proto = object.prototype().clone();
@@ -133,6 +157,7 @@ impl ForInIterator {
             }
             iterator.object = JsValue::new(object.clone());
             iterator.object_was_visited = false;
+            iterator.in_prototypes = true;
         }
     }
 }

@@ -191,8 +191,8 @@ struct Tree {
     #[unsafe_ignore_trace]
     nodes: Vec<NodeId>,
     wrappers: Vec<(Raw, JsObject)>,
-    /// Listeners by their index in the realm's list.
-    listeners: Vec<(usize, JsValue)>,
+    /// The callbacks of each node's listeners, in the order of the realm's list.
+    listeners: Vec<(Raw, Vec<JsValue>)>,
     handlers: Vec<(Raw, JsValue)>,
 }
 
@@ -298,7 +298,8 @@ fn sweep(ctx: &mut Context) {
     h.canvas.entries.retain(|n, _| !taken.contains(n));
     h.images.retain(|n| !taken.contains(&n));
     // Its listeners can never run again.
-    h.listeners.retain(|l| !l.callback.is_undefined());
+    h.listeners
+        .retain(|t, _| !matches!(t, Target::Node(n) if taken.contains(n)));
 }
 
 fn take_tree(h: &mut Host, nodes: Vec<NodeId>, key: &JsSymbol) -> WeakGc<Tree> {
@@ -310,9 +311,12 @@ fn take_tree(h: &mut Host, nodes: Vec<NodeId>, key: &JsSymbol) -> WeakGc<Tree> {
     let wrappers: Vec<_> = (nodes.iter())
         .filter_map(|n| Some((raw(*n, ""), h.wrappers.remove(n)?)))
         .collect();
-    let listeners = (h.listeners.iter_mut().enumerate())
-        .filter(|(_, l)| matches!(l.target, Target::Node(n) if members.contains(&n)))
-        .map(|(i, l)| (i, std::mem::take(&mut l.callback)))
+    let listeners = (nodes.iter())
+        .filter_map(|n| {
+            let list = h.listeners.get_mut(&Target::Node(*n))?;
+            let callbacks = list.iter_mut().map(|l| std::mem::take(&mut l.callback));
+            Some((raw(*n, ""), callbacks.collect()))
+        })
         .collect();
     let mut handlers = Vec::new();
     h.handlers.retain(|(target, event), f| match target {
@@ -345,8 +349,9 @@ fn put_back(h: &mut Host, tree: &Gc<Tree>) {
         }
         h.wrappers.insert(raw.node, w.clone());
     }
-    for (i, f) in &tree.listeners {
-        if let Some(l) = h.listeners.get_mut(*i) {
+    for (raw, callbacks) in &tree.listeners {
+        let list = h.listeners.get_mut(&Target::Node(raw.node));
+        for (l, f) in list.into_iter().flatten().zip(callbacks) {
             l.callback = f.clone();
         }
     }

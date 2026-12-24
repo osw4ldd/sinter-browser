@@ -59,9 +59,8 @@ impl TryFrom<HourCycle> for IcuHourCycle {
             HourCycle::H11 => Ok(IcuHourCycle::H11),
             HourCycle::H12 => Ok(IcuHourCycle::H12),
             HourCycle::H23 => Ok(IcuHourCycle::H23),
-            // TODO: Work on support for H24, potentially remove depending on fate
-            // of H24 option.
-            HourCycle::H24 => Err(js_error!(RangeError: "h24 not currently supported.")),
+            // ICU4X has no H24: it formats as H23 and the caller writes midnight as 24.
+            HourCycle::H24 => Ok(IcuHourCycle::H23),
         }
     }
 }
@@ -263,6 +262,13 @@ impl FormatOptions {
         true
     }
 
+    pub(super) fn is_day_period_only(&self) -> bool {
+        self.day_period.is_some()
+            && !self.has_year()
+            && self.to_date_fields().is_none()
+            && self.to_time_fields().is_none()
+    }
+
     pub(super) fn has_year(&self) -> bool {
         self.year.is_some()
     }
@@ -280,7 +286,14 @@ impl FormatOptions {
             }
         }
         [
-            ("weekday", self.week_day.map(|v| text(v.to_length()))),
+            (
+                "weekday",
+                self.week_day.map(|v| match v {
+                    WeekDay::Long => "long",
+                    WeekDay::Short => "short",
+                    WeekDay::Narrow => "narrow",
+                }),
+            ),
             ("era", self.era.map(|v| text(v.to_length()))),
             (
                 "year",
@@ -399,9 +412,9 @@ impl OptionType for WeekDay {
 impl WeekDay {
     pub(crate) fn to_length(self) -> Length {
         match self {
-            Self::Long => Length::Long,
+            // The narrow name replaces the long one after formatting.
+            Self::Long | Self::Narrow => Length::Long,
             Self::Short => Length::Medium,
-            Self::Narrow => Length::Short,
         }
     }
 }
@@ -461,10 +474,10 @@ pub(crate) enum Month {
 
 impl Month {
     pub(crate) fn to_length(self) -> Length {
-        // NOTE (nekevss): after a brief glance, narrow does not appear to be
-        // currently supported by ICU4X ... TBD
+        // ICU4X's field sets have no narrow length: the name replaces the long one after
+        // formatting, whose pattern always writes the month as a word.
         match self {
-            Self::Long => Length::Long,
+            Self::Long | Self::Narrow => Length::Long,
             Self::Short => Length::Medium,
             _ => Length::Short,
         }

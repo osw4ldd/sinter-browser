@@ -1070,6 +1070,10 @@ impl JsValue {
 
             // We also inline the call to `to_string`, removing the
             // double match against `self.variant()`.
+            // Results of arithmetic are often integers in floating point form: no need for a string.
+            JsVariant::Float64(float) if f64::from(float as u32) == float => {
+                Ok((float as u32).into())
+            }
             JsVariant::Float64(float) => Ok(JsString::from(float).into()),
             JsVariant::Undefined => Ok(js_string!("undefined").into()),
             JsVariant::Null => Ok(js_string!("null").into()),

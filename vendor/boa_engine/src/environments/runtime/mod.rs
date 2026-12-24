@@ -543,6 +543,25 @@ impl Context {
         Ok(())
     }
 
+    /// The value of a binding that is where the compiler placed it: no `with` or `eval` between
+    /// here and there can have changed that. `None` if this is not known or it has no value yet.
+    #[inline]
+    pub(crate) fn get_placed_binding(&self, locator: &BindingLocator) -> Option<JsValue> {
+        let BindingLocatorScope::Stack(index) = locator.scope() else {
+            return None;
+        };
+        let environments = &self.vm.frame().environments;
+        let current = environments.last()?.as_declarative()?;
+        if current.with() || current.poisoned() {
+            return None;
+        }
+        let holder = environments.get(index as usize)?.as_declarative()?;
+        if holder.is_deleted_binding(locator.binding_index()) {
+            return None;
+        }
+        holder.get(locator.binding_index())
+    }
+
     /// Finds the object environment that contains the binding and returns the `this` value of the object environment.
     pub(crate) fn this_from_object_environment_binding(
         &mut self,

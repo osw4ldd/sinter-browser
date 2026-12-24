@@ -78,26 +78,28 @@ fn classify(parts: &mut Vec<TypedPart>, affix: &str) {
         '(' | ')' | '\u{200e}' | '\u{200f}' | '\u{61c}' => Some("literal"),
         _ => None,
     };
-    let word = |parts: &mut Vec<TypedPart>, text: &str| {
-        let inner = text.trim();
-        if inner.is_empty() {
-            push(parts, "literal", text);
-            return;
-        }
-        let at = text.len() - text.trim_start().len();
-        push(parts, "literal", &text[..at]);
-        push(parts, "currency", inner);
-        push(parts, "literal", &text[at + inner.len()..]);
-    };
     let mut start = 0;
     for (i, c) in affix.char_indices() {
         if let Some(kind) = single(c) {
-            word(parts, &affix[start..i]);
+            word(parts, &affix[start..i], "currency");
             start = i + c.len_utf8();
             push(parts, kind, &affix[i..start]);
         }
     }
-    word(parts, &affix[start..]);
+    word(parts, &affix[start..], "currency");
+}
+
+/// Appends text as a part of the given type, with the spaces around it as literals.
+pub(super) fn word(parts: &mut Vec<TypedPart>, text: &str, kind: &'static str) {
+    let inner = text.trim();
+    if inner.is_empty() {
+        push(parts, "literal", text);
+        return;
+    }
+    let at = text.len() - text.trim_start().len();
+    push(parts, "literal", &text[..at]);
+    push(parts, kind, inner);
+    push(parts, "literal", &text[at + inner.len()..]);
 }
 
 /// The text of a formatted value.
