@@ -74,16 +74,31 @@ fn element_and_context() {
             "",
         ),
         ("err(() => c.getContext())", "TypeError"),
-        ("err(() => HTMLCanvasElement.prototype.getContext.call(document.body, '2d'))", "TypeError"),
-        ("[ctx instanceof CanvasRenderingContext2D, c instanceof HTMLCanvasElement, String(ctx)].join()",
-         "true,true,[object CanvasRenderingContext2D]"),
+        (
+            "err(() => HTMLCanvasElement.prototype.getContext.call(document.body, '2d'))",
+            "TypeError",
+        ),
+        (
+            "[ctx instanceof CanvasRenderingContext2D, c instanceof HTMLCanvasElement, String(ctx)].join()",
+            "true,true,[object CanvasRenderingContext2D]",
+        ),
         ("err(() => new CanvasRenderingContext2D())", "TypeError"),
-        ("var n = document.createElement('canvas'); [n.width, n.height, n.getAttribute('width')].join()",
-         "300,150,"),
-        ("c.width = -1; c.height = 7.9; [c.width, c.height, c.getAttribute('height')].join()", "300,7,7"),
-        ("c.setAttribute('width', ' 12px'); [c.width, ctx.getImageData(0, 0, 12, 1).width].join()", "12,12"),
-        ("JSON.stringify(ctx.getContextAttributes())",
-         r#"{"alpha":true,"colorSpace":"srgb","desynchronized":false,"willReadFrequently":false}"#),
+        (
+            "var n = document.createElement('canvas'); [n.width, n.height, n.getAttribute('width')].join()",
+            "300,150,",
+        ),
+        (
+            "c.width = -1; c.height = 7.9; [c.width, c.height, c.getAttribute('height')].join()",
+            "300,7,7",
+        ),
+        (
+            "c.setAttribute('width', ' 12px'); [c.width, ctx.getImageData(0, 0, 12, 1).width].join()",
+            "12,12",
+        ),
+        (
+            "JSON.stringify(ctx.getContextAttributes())",
+            r#"{"alpha":true,"colorSpace":"srgb","desynchronized":false,"willReadFrequently":false}"#,
+        ),
         ("ctx.isContextLost()", "false"),
         ("'fillText' in ctx || 'measureText' in ctx", "false"),
     ]);
@@ -155,10 +170,22 @@ fn errors() {
         ("err(() => ctx.fill('odd'))", "TypeError"),
         ("err(() => ctx.fill({}))", "TypeError"),
         ("err(() => ctx.stroke({}))", "TypeError"),
-        ("err(() => ctx.createLinearGradient(0, 0, 1, Infinity))", "TypeError"),
-        ("err(() => ctx.createRadialGradient(0, 0, -1, 0, 0, 1))", "IndexSizeError"),
-        ("err(() => ctx.createLinearGradient(0, 0, 1, 1).addColorStop(2, 'red'))", "IndexSizeError"),
-        ("err(() => ctx.createLinearGradient(0, 0, 1, 1).addColorStop(0, 'nocolor'))", "SyntaxError"),
+        (
+            "err(() => ctx.createLinearGradient(0, 0, 1, Infinity))",
+            "TypeError",
+        ),
+        (
+            "err(() => ctx.createRadialGradient(0, 0, -1, 0, 0, 1))",
+            "IndexSizeError",
+        ),
+        (
+            "err(() => ctx.createLinearGradient(0, 0, 1, 1).addColorStop(2, 'red'))",
+            "IndexSizeError",
+        ),
+        (
+            "err(() => ctx.createLinearGradient(0, 0, 1, 1).addColorStop(0, 'nocolor'))",
+            "SyntaxError",
+        ),
         ("err(() => ctx.createPattern(c, 'both'))", "SyntaxError"),
         ("err(() => ctx.getImageData(0, 0, 0, 5))", "IndexSizeError"),
         ("err(() => ctx.getImageData(0, 0, 5, 1e10))", "TypeError"),
@@ -166,10 +193,15 @@ fn errors() {
         ("err(() => ctx.drawImage(c, 1))", "TypeError"),
         ("err(() => ctx.drawImage(document.body, 0, 0))", "TypeError"),
         ("err(() => ctx.drawImage(null, 0, 0))", "TypeError"),
-        ("var n = document.createElement('canvas'); n.width = 0; err(() => ctx.drawImage(n, 0, 0))",
-         "InvalidStateError"),
+        (
+            "var n = document.createElement('canvas'); n.width = 0; err(() => ctx.drawImage(n, 0, 0))",
+            "InvalidStateError",
+        ),
         ("err(() => ctx.setLineDash(5))", "TypeError"),
-        ("err(() => CanvasRenderingContext2D.prototype.save.call({}))", "TypeError"),
+        (
+            "err(() => CanvasRenderingContext2D.prototype.save.call({}))",
+            "TypeError",
+        ),
         ("err(() => ctx.setTransform({ a: 1, m11: 2 }))", "TypeError"),
     ]);
 }
@@ -204,7 +236,11 @@ fn attributes_convert_and_ignore_bad_values() {
         ("lineCap", "'Round'", "butt"),
         ("lineJoin", "'bevel'", "bevel"),
         ("lineDashOffset", "-4", "-4"),
-        ("globalCompositeOperation", "'destination-out'", "destination-out"),
+        (
+            "globalCompositeOperation",
+            "'destination-out'",
+            "destination-out",
+        ),
         ("globalCompositeOperation", "'nothing'", "source-over"),
         ("imageSmoothingEnabled", "0", "false"),
         ("textAlign", "'center'", "center"),
@@ -269,33 +305,58 @@ fn opaque_contexts_have_no_holes() {
 #[test]
 fn encoding() {
     check(&[
-        ("c.toDataURL().slice(0, 32)", "data:image/png;base64,iVBORw0KGg"),
-        ("c.toDataURL('image/jpeg', 0.5).slice(0, 15)", "data:image/png;"),
+        (
+            "c.toDataURL().slice(0, 32)",
+            "data:image/png;base64,iVBORw0KGg",
+        ),
+        (
+            "c.toDataURL('image/jpeg', 0.5).slice(0, 15)",
+            "data:image/png;",
+        ),
         ("c.width = 0; c.toDataURL()", "data:,"),
-        ("document.createElement('canvas').toDataURL().slice(0, 15)", "data:image/png;"),
+        (
+            "document.createElement('canvas').toDataURL().slice(0, 15)",
+            "data:image/png;",
+        ),
         ("err(() => c.toBlob(5))", "TypeError"),
     ]);
     let (mut r, mut d) = realm("<canvas id=c></canvas><canvas id=e width=0></canvas>");
     let src = "var got = []; c.toBlob(b => got.push(b.type, b.size > 50, b instanceof Blob));
         document.getElementById('e').toBlob(b => got.push(b)); got.length";
-    assert_eq!(ev(&mut r, &mut d, src), "0", "not before the script is done");
+    assert_eq!(
+        ev(&mut r, &mut d, src),
+        "0",
+        "not before the script is done"
+    );
     run_timers(&mut r, &mut d);
-    assert_eq!(r.eval(&mut d, "got.join()").unwrap(), "image/png,true,true,");
+    assert_eq!(
+        r.eval(&mut d, "got.join()").unwrap(),
+        "image/png,true,true,"
+    );
 }
 
 #[test]
 fn canvases_too_large_or_too_many() {
     check(&[
-        ("c.width = 100000; ctx.fillRect(0, 0, 5, 5); [c.width, ctx.isContextLost(), c.toDataURL()].join('|')",
-         "100000|true|data:,"),
-        ("c.width = 100000; c.width = 5; ctx.fillRect(0, 0, 5, 5); [px(1, 1), ctx.isContextLost()].join('|')",
-         "0,0,0,255|false"),
+        (
+            "c.width = 100000; ctx.fillRect(0, 0, 5, 5); [c.width, ctx.isContextLost(), c.toDataURL()].join('|')",
+            "100000|true|data:,",
+        ),
+        (
+            "c.width = 100000; c.width = 5; ctx.fillRect(0, 0, 5, 5); [px(1, 1), ctx.isContextLost()].join('|')",
+            "0,0,0,255|false",
+        ),
         // 4096 by 4096 pixels are 64 MiB, and a page may have 256 MiB.
-        ("var all = []; for (var i = 0; i < 6; i++) { var n = document.createElement('canvas');
+        (
+            "var all = []; for (var i = 0; i < 6; i++) { var n = document.createElement('canvas');
             n.width = n.height = 4096; all.push(n.getContext('2d')); }
-          all.map(x => x.isContextLost()).join()", "false,false,false,true,true,true"),
-        ("for (var i = 0; i < 20000; i++) ctx.save(); for (i = 0; i < 20000; i++) ctx.restore(); ctx.fillStyle",
-         "#000000"),
+          all.map(x => x.isContextLost()).join()",
+            "false,false,false,true,true,true",
+        ),
+        (
+            "for (var i = 0; i < 20000; i++) ctx.save(); for (i = 0; i < 20000; i++) ctx.restore(); ctx.fillStyle",
+            "#000000",
+        ),
     ]);
 }
 
@@ -347,7 +408,11 @@ fn the_embedder_sees_what_changed() {
     ev(&mut r, &mut d, "0");
     assert_eq!(r.take_canvas_changes(), [c]);
     let first = r.canvas_frame(c).unwrap().version;
-    ev(&mut r, &mut d, "ctx.lineWidth = 4; ctx.beginPath(); ctx.rect(0, 0, 3, 3); px(0, 0)");
+    ev(
+        &mut r,
+        &mut d,
+        "ctx.lineWidth = 4; ctx.beginPath(); ctx.rect(0, 0, 3, 3); px(0, 0)",
+    );
     assert!(r.take_canvas_changes().is_empty(), "nothing was drawn");
     assert_eq!(r.canvas_frame(c).unwrap().version, first);
     let generation = d.generation();
@@ -405,30 +470,49 @@ fn image_requests() {
     let mut keys = |src: &str| {
         r.eval(&mut d, src).unwrap();
         let requests = r.take_image_requests().into_iter();
-        requests.map(|q| (q.key.url, q.key.cors, q.data)).collect::<Vec<_>>()
+        requests
+            .map(|q| (q.key.url, q.key.cors, q.data))
+            .collect::<Vec<_>>()
     };
     let url = |s: &str| format!("https://example.test/{s}");
     // `crossOrigin` counts whether it is set before or after `src`.
     for (src, name) in [
         ("var i = new Image(); i.crossOrigin = ''; i.src = '/a'", "a"),
-        ("var i = new Image(); i.src = '/b'; i.crossOrigin = 'anonymous'", "b"),
+        (
+            "var i = new Image(); i.src = '/b'; i.crossOrigin = 'anonymous'",
+            "b",
+        ),
     ] {
         assert_eq!(keys(src), [(url(name), CrossOrigin::Anonymous, None)]);
     }
     assert_eq!(
-        keys("var i = new Image(); i.src = '/x'; i.src = '/y'; var j = new Image(); j.src = '/y'").len(),
+        keys("var i = new Image(); i.src = '/x'; i.src = '/y'; var j = new Image(); j.src = '/y'")
+            .len(),
         1,
         "the last address, once"
     );
-    for refused in ["file:///C:/a.png", "javascript:1", "blob:https://example.test/0"] {
-        assert!(keys(&format!("var e = 0, i = new Image(); i.onerror = () => e++; i.src = '{refused}'")).is_empty());
+    for refused in [
+        "file:///C:/a.png",
+        "javascript:1",
+        "blob:https://example.test/0",
+    ] {
+        assert!(
+            keys(&format!(
+                "var e = 0, i = new Image(); i.onerror = () => e++; i.src = '{refused}'"
+            ))
+            .is_empty()
+        );
     }
     let blob = keys(
         "var i = new Image(), u = URL.createObjectURL(new Blob(['abc'])); i.src = u; URL.revokeObjectURL(u)",
     );
     assert_eq!(blob[0].2.as_deref(), Some(&b"abc"[..]));
     run_timers(&mut r, &mut d);
-    assert_eq!(r.eval(&mut d, "e").unwrap(), "3", "each refusal is an error");
+    assert_eq!(
+        r.eval(&mut d, "e").unwrap(),
+        "3",
+        "each refusal is an error"
+    );
 }
 
 #[test]
@@ -463,7 +547,11 @@ fn foreign_pictures_taint() {
     for clean in [false, true] {
         for way in ways {
             let (mut r, mut d) = realm("<canvas id=c width=9 height=9></canvas>");
-            ev(&mut r, &mut d, "var i = new Image(); i.src = 'https://other.test/a.png'");
+            ev(
+                &mut r,
+                &mut d,
+                "var i = new Image(); i.src = 'https://other.test/a.png'",
+            );
             answer(&mut r, &mut d, Some(picture([1, 2, 3], (9, 9), clean)));
             ev(&mut r, &mut d, way);
             let expected = if clean { "none,none,none" } else { tainted };
@@ -475,7 +563,11 @@ fn foreign_pictures_taint() {
 #[test]
 fn taint_does_not_spread_to_others() {
     let (mut r, mut d) = realm("<canvas id=c width=9 height=9></canvas>");
-    ev(&mut r, &mut d, "var i = new Image(); i.src = 'https://other.test/a.png'");
+    ev(
+        &mut r,
+        &mut d,
+        "var i = new Image(); i.src = 'https://other.test/a.png'",
+    );
     answer(&mut r, &mut d, Some(picture([1, 2, 3], (9, 9), false)));
     // A pattern that is only created, and another canvas, leave this one readable.
     let src = "ctx.createPattern(i, 'repeat'); var n = document.createElement('canvas');
@@ -484,7 +576,10 @@ fn taint_does_not_spread_to_others() {
     // A new picture in the same element does not inherit the old one's.
     ev(&mut r, &mut d, "i.src = 'own.png'");
     answer(&mut r, &mut d, Some(picture([9, 9, 9], (9, 9), true)));
-    assert_eq!(ev(&mut r, &mut d, "ctx.drawImage(i, 0, 0); px(0, 0)"), "9,9,9,255");
+    assert_eq!(
+        ev(&mut r, &mut d, "ctx.drawImage(i, 0, 0); px(0, 0)"),
+        "9,9,9,255"
+    );
 }
 
 #[test]
@@ -560,12 +655,16 @@ fn dense_pictures_keep_their_size() {
     let src = "ctx.drawImage(i, 0, 0); var a = [px(3, 3), px(4, 4)]; ctx.reset();
         ctx.fillStyle = ctx.createPattern(i, 'no-repeat'); ctx.fillRect(0, 0, 12, 12);
         a.concat(px(3, 3), px(4, 4)).join('|')";
-    assert_eq!(ev(&mut r, &mut d, src), "5,5,5,255|0,0,0,0|5,5,5,255|0,0,0,0");
+    assert_eq!(
+        ev(&mut r, &mut d, src),
+        "5,5,5,255|0,0,0,0|5,5,5,255|0,0,0,0"
+    );
 }
 
 #[test]
 fn videos() {
-    let (mut r, mut d) = realm("<canvas id=c width=9 height=9></canvas><video id=v src=a.mp4></video>");
+    let (mut r, mut d) =
+        realm("<canvas id=c width=9 height=9></canvas><video id=v src=a.mp4></video>");
     let v = d.element_by_id("v").unwrap();
     r.document_loaded(&mut d);
     let load = |r: &mut Realm, d: &mut Document| {
@@ -578,14 +677,21 @@ fn videos() {
     let first = load(&mut r, &mut d);
     let draw = "ctx.drawImage(document.getElementById('v'), 0, 0); err(() => px(0, 0))";
     assert_eq!(ev(&mut r, &mut d, draw), "none", "no frame yet");
-    ev(&mut r, &mut d, "document.getElementById('v').src = 'data:video/mp4,x'");
+    ev(
+        &mut r,
+        &mut d,
+        "document.getElementById('v').src = 'data:video/mp4,x'",
+    );
     let second = load(&mut r, &mut d);
     assert_ne!(first, second);
     // A late frame of the old resource is not drawn.
     r.set_video_frame(v, first, Some(picture([1, 1, 1], (9, 9), true)));
     assert_eq!(ev(&mut r, &mut d, &format!("{draw}; px(0, 0)")), "0,0,0,0");
     r.set_video_frame(v, second, Some(picture([1, 1, 1], (9, 9), true)));
-    assert_eq!(ev(&mut r, &mut d, &format!("{draw}; px(0, 0)")), "1,1,1,255");
+    assert_eq!(
+        ev(&mut r, &mut d, &format!("{draw}; px(0, 0)")),
+        "1,1,1,255"
+    );
     // From the network it may have been redirected: not readable, even from the same origin.
     ev(&mut r, &mut d, "document.getElementById('v').src = 'b.mp4'");
     let third = load(&mut r, &mut d);

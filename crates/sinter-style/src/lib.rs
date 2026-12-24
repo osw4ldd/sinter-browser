@@ -629,17 +629,7 @@ impl Resolver<'_> {
         }
         if matches!(
             self.doc.local_name(el),
-            Some(
-                "img"
-                    | "svg"
-                    | "video"
-                    | "iframe"
-                    | "embed"
-                    | "object"
-                    | "table"
-                    | "td"
-                    | "th"
-            )
+            Some("img" | "svg" | "video" | "iframe" | "embed" | "object" | "table" | "td" | "th")
         ) {
             let dim = |name| {
                 let v = self.doc.attr(el, name)?.trim().trim_end_matches("px");

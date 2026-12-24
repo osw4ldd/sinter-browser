@@ -406,11 +406,7 @@ pub fn fetch_image(key: &ImageKey, origin: &str) -> Result<LoadedImage, String> 
 
 /// The bytes of an image from the network, and whether a page of `origin` may read them:
 /// only if every hop came from that origin or passed the CORS check.
-async fn image_bytes<S, F>(
-    key: &ImageKey,
-    origin: &str,
-    send: S,
-) -> Result<(Vec<u8>, bool), String>
+async fn image_bytes<S, F>(key: &ImageKey, origin: &str, send: S) -> Result<(Vec<u8>, bool), String>
 where
     S: Fn(sinter_net::Request) -> F,
     F: Future<Output = Result<sinter_net::Response, String>>,
@@ -887,11 +883,11 @@ fn load_inner(url: &str, post: Option<&Submission>) -> Loaded {
 
 #[cfg(test)]
 mod tests {
-    use super::{CrossOrigin, Destination, ImageKey, fetch_image, image_bytes};
     use super::{
         Credentials, FetchMode, FetchRequest, FetchResponse, ResponseType, cors, cors_fetch,
         decode_data_url, document_request, local_path, script_request, subresource,
     };
+    use super::{CrossOrigin, Destination, ImageKey, fetch_image, image_bytes};
     use crate::browser::Submission;
     use sinter_net::{Response, Url};
     use sinter_render::forms::Post;
@@ -1257,7 +1253,10 @@ mod tests {
         assert!(image(cdn, CrossOrigin::UseCredentials, star).0.is_err());
         let named = |_: &str| {
             let origin = ("access-control-allow-origin", "https://app.test");
-            (200, vec![origin, ("access-control-allow-credentials", "true")])
+            (
+                200,
+                vec![origin, ("access-control-allow-credentials", "true")],
+            )
         };
         let (out, log) = image(cdn, CrossOrigin::UseCredentials, named);
         assert!(out == Ok(true) && log[0].credentials);

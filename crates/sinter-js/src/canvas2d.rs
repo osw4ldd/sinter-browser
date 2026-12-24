@@ -476,17 +476,21 @@ fn source(ctx: &mut Context, v: &JsValue) -> JsResult<Option<Source>> {
                 }))
             }
         },
-        "video" => Ok(image_element::video_frame(ctx, node).map(|(image, clean)| Source {
-            size: (f64::from(image.width()), f64::from(image.height())),
-            image,
-            clean,
-        })),
+        "video" => Ok(
+            image_element::video_frame(ctx, node).map(|(image, clean)| Source {
+                size: (f64::from(image.width()), f64::from(image.height())),
+                image,
+                clean,
+            }),
+        ),
         _ => Err(not_an_image()),
     }
 }
 
 fn not_an_image() -> boa_engine::JsError {
-    type_error("parameter 1 is not of type '(HTMLImageElement or HTMLCanvasElement or HTMLVideoElement)'")
+    type_error(
+        "parameter 1 is not of type '(HTMLImageElement or HTMLCanvasElement or HTMLVideoElement)'",
+    )
 }
 
 fn canvas_source(ctx: &mut Context, node: NodeId) -> JsResult<Option<Source>> {
@@ -585,8 +589,8 @@ fn create_pattern(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResu
 fn create_image_data(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     with_context(this, |_| ())?;
     need(args, 1, "createImageData")?;
-    let like = (args[0].as_object())
-        .and_then(|o| o.downcast_ref::<ImageDataObject>().map(|d| d.size));
+    let like =
+        (args[0].as_object()).and_then(|o| o.downcast_ref::<ImageDataObject>().map(|d| d.size));
     let (w, h) = match like {
         Some((w, h)) => (
             i32::try_from(w).unwrap_or(i32::MAX),

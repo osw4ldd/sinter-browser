@@ -50,9 +50,9 @@ use std::time::Instant;
 use boa_engine::{Context, JsString, JsSymbol, JsValue, Source};
 use sinter_dom::{Document, NodeId};
 
+pub use crate::canvas::CanvasFrame;
 use crate::events::Target;
 use crate::host::{Host, HostRef, Protos, host, report};
-pub use crate::canvas::CanvasFrame;
 pub use crate::image_element::{ImageHook, ImageRequest, ImageStatus, Picture};
 pub use crate::media_element::{
     CanPlay, MediaAction, MediaCommand, MediaEvent, MediaOp, MediaState, MediaSupport,

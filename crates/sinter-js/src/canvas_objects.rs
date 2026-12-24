@@ -12,8 +12,7 @@ use sinter_canvas::{Error, FillRule, Gradient, Path, Pattern, Radius, Transform}
 use crate::canvas::{Memory, exception};
 use crate::canvas2d::parse_color;
 use crate::host::{
-    arg_string, define_accessor, define_fn, define_hidden, host, js_str, to_string,
-    type_error,
+    arg_string, define_accessor, define_fn, define_hidden, host, js_str, to_string, type_error,
 };
 use crate::platform::{define_class, items, new_target_proto};
 use crate::profile;
@@ -360,10 +359,7 @@ fn new_image_data(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResu
         ))
     };
     let Some(array) = args[0].as_object() else {
-        let (w, h) = (
-            unsigned_long(&args[0], ctx)?,
-            unsigned_long(&args[1], ctx)?,
-        );
+        let (w, h) = (unsigned_long(&args[0], ctx)?, unsigned_long(&args[1], ctx)?);
         let sides = (i32::try_from(w), i32::try_from(h));
         let blank = match sides {
             (Ok(w), Ok(h)) => sinter_canvas::ImageData::new(w, h),
@@ -386,9 +382,8 @@ fn new_image_data(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResu
     }
     let pixels = len / 4;
     let rows = pixels.checked_div(width as usize).unwrap_or(0);
-    let fits = width != 0
-        && pixels % width as usize == 0
-        && height.is_none_or(|h| h as usize == rows);
+    let fits =
+        width != 0 && pixels % width as usize == 0 && height.is_none_or(|h| h as usize == rows);
     match u32::try_from(rows) {
         Ok(rows) if fits => Ok(make((width, rows), array.into())),
         _ => {
@@ -644,9 +639,7 @@ fn install_matrix(ctx: &mut Context) -> JsResult<()> {
                 }
             }
             let [x, y] = at;
-            let (x, y) = on_matrix(this, |m| {
-                (m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f)
-            })?;
+            let (x, y) = on_matrix(this, |m| (m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f))?;
             let out = JsObject::with_object_proto(ctx.intrinsics());
             for (name, v) in [("x", x), ("y", y), ("z", 0.0), ("w", 1.0)] {
                 crate::host::define_value(ctx, &out, name, v.into());

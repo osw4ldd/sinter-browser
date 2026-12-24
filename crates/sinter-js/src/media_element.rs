@@ -892,7 +892,9 @@ impl Realm {
 /// Others may have been redirected to another origin. `None` if it is no longer played.
 pub(crate) fn plays_own_data(ctx: &mut Context, id: NodeId, load: u32) -> Option<bool> {
     media(ctx, id, |m| {
-        let own = ["data:", "blob:"].iter().any(|s| m.current_src.starts_with(s));
+        let own = ["data:", "blob:"]
+            .iter()
+            .any(|s| m.current_src.starts_with(s));
         (m.load == load && m.sent).then_some(own)
     })
 }
