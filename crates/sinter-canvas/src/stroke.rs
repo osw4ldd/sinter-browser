@@ -12,6 +12,9 @@ use crate::state::{LineCap, LineJoin};
 
 /// Dashes drawn by one stroke; the rest of a longer one is drawn solid.
 const MAX_DASHES: usize = 100_000;
+/// Points of one outline (32 MB). Round parts multiply the path's points; what does not
+/// fit is left undrawn.
+const MAX_OUTLINE_POINTS: usize = 2_000_000;
 
 pub(crate) struct Pen<'a> {
     pub width: f64,
@@ -155,6 +158,7 @@ struct Outline<'a> {
     pen: &'a Pen<'a>,
     half: f64,
     out: Vec<Vec<Pt>>,
+    points: usize,
 }
 
 impl Outline<'_> {
@@ -166,9 +170,13 @@ impl Outline<'_> {
             || pts.iter().all(|p| p.1 > max.1))
     }
 
+    fn full(&self) -> bool {
+        self.points >= MAX_OUTLINE_POINTS
+    }
+
     /// Adds a polygon with positive area, so that overlaps only add up.
     fn push(&mut self, mut pts: Vec<Pt>) {
-        if !self.seen(&pts) {
+        if self.full() || !self.seen(&pts) {
             return;
         }
         let o = pts[0];
@@ -179,6 +187,7 @@ impl Outline<'_> {
         if area < 0.0 {
             pts.reverse();
         }
+        self.points += pts.len();
         self.out.push(pts);
     }
 
@@ -187,7 +196,7 @@ impl Outline<'_> {
         let radius = self.half * self.pen.scale;
         // Chords within a tenth of a pixel of the circle.
         let step = 2.0 * (1.0 - 0.1 / radius.max(0.2)).acos();
-        let n = (sweep.abs() / step).ceil().clamp(1.0, 1024.0) as usize;
+        let n = (sweep.abs() / step).ceil().clamp(1.0, 256.0) as usize;
         for i in 0..=n {
             let (s, cos) = (from + sweep * i as f64 / n as f64).sin_cos();
             pts.push((c.0 + cos * self.half, c.1 + s * self.half));
@@ -319,8 +328,12 @@ pub(crate) fn outline(polys: &[Poly], pen: &Pen<'_>) -> Vec<Vec<Pt>> {
         pen,
         half: pen.width / 2.0,
         out: Vec::new(),
+        points: 0,
     };
     for poly in polys {
+        if outline.full() {
+            break;
+        }
         if dashed {
             dash(poly, pen, period, &mut count, &mut runs);
             for r in runs.drain(..) {

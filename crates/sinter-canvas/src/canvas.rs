@@ -862,9 +862,12 @@ impl Canvas {
         if let Some(old) = &self.state.clip {
             let rect = cov.rect;
             if !rect.is_empty() {
+                // The new mask lies within the old one.
+                let skip = (rect.x0 - old.rect.x0) as usize;
                 for (row, y) in cov.data.chunks_exact_mut(rect.width()).zip(rect.y0..) {
-                    for (v, x) in row.iter_mut().zip(rect.x0..) {
-                        *v = mul255(*v, old.at(x, y));
+                    let Some(before) = old.row(y) else { continue };
+                    for (v, &o) in row.iter_mut().zip(&before[skip..]) {
+                        *v = mul255(*v, o);
                     }
                 }
             }

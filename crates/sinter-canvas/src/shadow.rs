@@ -47,7 +47,7 @@ pub(crate) fn blur(data: &mut [u8], width: usize, blur: f64) -> Result<(), Error
     let longest = width.max(height);
     let mut a = alloc(longest)?;
     let mut b = alloc(longest)?;
-    let mut run = |a: &mut Vec<u8>, b: &mut Vec<u8>, n: usize| {
+    let run = |a: &mut Vec<u8>, b: &mut Vec<u8>, n: usize| {
         for p in passes {
             pass(&a[..n], &mut b[..n], p);
             std::mem::swap(a, b);

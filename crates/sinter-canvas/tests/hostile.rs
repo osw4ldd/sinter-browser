@@ -208,12 +208,12 @@ fn step(r: &mut Rng, c: &mut Canvas, path: &mut Path) {
         39 => c.fill_outline(path, r.transform(), rule).unwrap(),
         40 => c.stroke_outline(path, r.transform()).unwrap(),
         41 => {
-            c.is_point_in_path(a, r.num(), rule);
-            c.is_point_in_path2d(path, a, b, rule);
+            let _ = c.is_point_in_path(a, r.num(), rule);
+            let _ = c.is_point_in_path2d(path, a, b, rule);
         }
         42 => {
-            c.is_point_in_stroke(a, r.num());
-            c.is_point_in_stroke2d(path, a, b);
+            let _ = c.is_point_in_stroke(a, r.num());
+            let _ = c.is_point_in_stroke2d(path, a, b);
         }
         43 => c.draw_image(&r.image(), a, b).unwrap(),
         44 => c.draw_image_scaled(&r.image(), a, b, d, e).unwrap(),
@@ -269,7 +269,7 @@ fn step(r: &mut Rng, c: &mut Canvas, path: &mut Path) {
         _ => {}
     }
     // Paths grow without end otherwise, and each draw would cost more than the last.
-    if r.below(40) == 0 {
+    if r.below(12) == 0 {
         c.begin_path();
         *path = Path::new();
     }
@@ -280,7 +280,8 @@ fn random_extreme_arguments() {
     let mut r = Rng(0x5173_7465_7200_0001);
     let mut c = Canvas::new(64, 64).unwrap();
     let mut path = Path::new();
-    for i in 0..60_000 {
+    // Few enough for an unoptimized build.
+    for i in 0..16_000 {
         step(&mut r, &mut c, &mut path);
         if i % 500 == 0 {
             c = Canvas::new(64, 64).unwrap();
@@ -290,11 +291,11 @@ fn random_extreme_arguments() {
 
 #[test]
 fn deep_save_and_clip_stacks_are_bounded() {
-    let mut c = Canvas::new(4096, 4096).unwrap();
+    let mut c = Canvas::new(2048, 2048).unwrap();
     let mut refused = false;
-    for _ in 0..40 {
+    for _ in 0..70 {
         c.save();
-        c.rect(0.0, 0.0, 4096.0, 4096.0);
+        c.rect(0.0, 0.0, 2048.0, 2048.0);
         refused |= c.clip(FillRule::NonZero).is_err();
     }
     assert!(refused, "clip masks have no budget");

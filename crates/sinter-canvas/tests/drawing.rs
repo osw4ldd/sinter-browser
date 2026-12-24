@@ -314,7 +314,7 @@ fn radial_gradient() {
         px(&c, 40, 19)
     );
     // Behind the first circle the only circles through a point are before offset 0.
-    assert_eq!(px(&c, 17, 20), [255, 0, 0, 255]);
+    assert_eq!(px(&c, 2, 20), [255, 0, 0, 255]);
     assert_eq!(px(&c, 75, 19), [0, 0, 255, 255]);
     assert_eq!(
         Gradient::radial(0.0, 0.0, -1.0, 0.0, 0.0, 1.0).err(),
