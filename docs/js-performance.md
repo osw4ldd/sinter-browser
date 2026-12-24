@@ -384,3 +384,14 @@ pixel.
 
 Next, by size: the parser (allocation and copies of large syntax tree nodes; it has to be vendored
 first), nested flexbox layouts, then garbage from calls (an environment takes two allocations).
+
+### The Verge did not come to rest
+
+With Intl, a headless run of https://www.theverge.com went on for more than 150 s. 91 % of the
+cycles went to `addEventListener`, in the `load` events of images. A library of the page waits
+with `addEventListener('load', () => wait(), true)` on `window` and adds itself again until
+`document.readyState` is `complete`. Sinter passed the `load` events of images on to `window`,
+which the DOM standard (§4.5, "get the parent" of a document) rules out, so every image doubled
+the listeners. `window` now hears only its own `load`, and listeners are kept by target, so that
+adding one compares it only with those of the same target. Runs now end after 43 to 51 s, of
+which 28 s are the page's own scripts, mostly timers.
