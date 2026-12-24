@@ -219,7 +219,7 @@ impl Realm {
             custom: custom_elements::State::default(),
             selection: None,
             all: None,
-            listeners: Vec::new(),
+            listeners: HashMap::new(),
             handlers: HashMap::new(),
             attr_handlers: HashMap::new(),
             timers: BTreeMap::new(),

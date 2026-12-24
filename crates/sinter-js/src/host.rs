@@ -21,7 +21,7 @@ use boa_engine::{
 use sinter_dom::{Document, NodeId};
 use url::Url;
 
-use crate::events::Listener;
+use crate::events::{Listener, Target};
 use crate::{FetchRequest, Geometry};
 
 /// Prototypes created once per realm.
@@ -76,7 +76,8 @@ pub(crate) struct Host {
     pub selection: Option<JsObject>,
     /// `document.all`, always the same object.
     pub all: Option<JsObject>,
-    pub listeners: Vec<Listener>,
+    /// By target, in the order they were added.
+    pub listeners: HashMap<Target, Vec<Listener>>,
     /// `onclick = fn` style handlers, keyed by target and event type.
     pub handlers: HashMap<(crate::events::Target, String), JsValue>,
     /// Compiled `onclick="…"` attributes: (source, function).

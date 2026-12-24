@@ -2012,3 +2012,34 @@ fn names_added_and_deleted_by_eval_are_found() {
          number/t/string/false/p,14,9,-Infinity"
     );
 }
+
+#[test]
+fn load_events_of_elements_do_not_reach_the_window() {
+    let (mut r, mut d) = realm("<img src=a.png><img src=b.png><p id=p>x</p>");
+    ev(
+        &mut r,
+        &mut d,
+        "var log = [], again = 0;
+         // Like the web-vitals library, which would double its listeners with every image.
+         const wait = () => document.readyState === 'complete' ? log.push('complete')
+           : (again++, addEventListener('load', () => wait(), true));
+         wait();
+         document.addEventListener('load', e => log.push('document ' + e.target.tagName), true);
+         addEventListener('load', e => log.push('window ' + (e.target === window || e.target === document)));",
+    );
+    r.document_loaded(&mut d);
+    assert_eq!(
+        ev(&mut r, &mut d, "[again, ...log].join()"),
+        "1,document IMG,document IMG,complete,window true"
+    );
+    // All other events still get there.
+    let got = ev(
+        &mut r,
+        &mut d,
+        "log = []; const p = document.getElementById('p'), f = e => log.push(e.type + e.eventPhase);
+         for (const t of [window, p, p]) { t.addEventListener('x', f, true); t.addEventListener('x', f, { once: true }) }
+         for (let i = 0; i < 2; i++) p.dispatchEvent(new Event('x', { bubbles: true }));
+         p.removeEventListener('x', f, true); p.dispatchEvent(new Event('x')); log.join()",
+    );
+    assert_eq!(got, "x1,x2,x2,x3,x1,x2,x1");
+}
