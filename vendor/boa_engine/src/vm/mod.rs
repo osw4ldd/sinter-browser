@@ -15,6 +15,7 @@ use crate::{
     vm::opcode::{OPCODE_HANDLERS, OPCODE_HANDLERS_BUDGET},
     vm::shadow_stack::ErrorStack,
 };
+use arrayvec::ArrayVec;
 use boa_gc::{Finalize, Gc, Trace, custom_trace};
 use shadow_stack::ShadowStack;
 use std::{future::Future, ops::ControlFlow, path::Path, pin::Pin, task};
@@ -231,6 +232,16 @@ impl Stack {
     ) -> Vec<JsValue> {
         let index = self.stack.len() - argument_count;
         self.stack.split_off(index)
+    }
+
+    /// Like [`Self::calling_convention_pop_arguments`] without an allocation, for up to `N`
+    /// arguments.
+    pub(crate) fn calling_convention_pop_few_arguments<const N: usize>(
+        &mut self,
+        argument_count: usize,
+    ) -> ArrayVec<JsValue, N> {
+        let index = self.stack.len() - argument_count;
+        self.stack.drain(index..).collect()
     }
 
     /// Push the function arguments according to the calling convention.

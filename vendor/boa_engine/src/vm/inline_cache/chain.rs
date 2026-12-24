@@ -7,8 +7,11 @@
 use std::cell::Cell;
 
 use crate::{
-    JsObject,
-    object::{internal_methods::ORDINARY_INTERNAL_METHODS, shape::slot::Slot},
+    JsObject, JsValue,
+    object::{
+        internal_methods::ORDINARY_INTERNAL_METHODS,
+        shape::{Shape, slot::Slot},
+    },
     property::PropertyKey,
 };
 
@@ -26,6 +29,12 @@ pub(crate) fn chain_changed() {
     EPOCH.set(EPOCH.get().wrapping_add(1));
 }
 
+/// Counts the calls of [`chain_changed`].
+#[inline]
+pub(super) fn epoch() -> u64 {
+    EPOCH.get()
+}
+
 /// Where a property is, for all objects of one shape.
 #[derive(Debug, Clone)]
 pub(crate) enum Holder {
@@ -34,6 +43,9 @@ pub(crate) enum Holder {
     /// In this object of the prototype chain, which is part of the shape.
     Prototype(JsObject, Slot),
     Missing,
+    /// Writing it adds an ordinary property, which gives objects of this shape the shape here.
+    /// Only at accesses that write.
+    Adds(Shape),
 }
 
 #[derive(Debug)]
@@ -96,6 +108,48 @@ pub(crate) fn is_ordinary(object: &JsObject) -> bool {
         && std::ptr::fn_addr_eq(methods.__set__, ordinary.__set__)
         && std::ptr::fn_addr_eq(methods.__get_own_property__, ordinary.__get_own_property__)
         && std::ptr::fn_addr_eq(methods.__get_prototype_of__, ordinary.__get_prototype_of__)
+}
+
+/// Whether adding a property to `object` follows the ordinary rules, except that it may not be
+/// extensible.
+fn adds_ordinarily(object: &JsObject) -> bool {
+    is_ordinary(object)
+        && std::ptr::fn_addr_eq(
+            object.vtable().__define_own_property__,
+            ORDINARY_INTERNAL_METHODS.__define_own_property__,
+        )
+}
+
+/// Adds the property of a [`Holder::Adds`] to an object that has the shape of its entry.
+/// Returns whether it did.
+#[inline]
+pub(crate) fn add(object: &JsObject, shape: &Shape, value: &JsValue) -> bool {
+    if !adds_ordinarily(object) {
+        return false;
+    }
+    let mut object = object.borrow_mut();
+    let properties = object.properties_mut();
+    if properties.non_extensible {
+        return false;
+    }
+    properties.shape_changes();
+    properties.shape = shape.clone();
+    properties.storage.push(value.clone());
+    true
+}
+
+/// What to remember after `object`, which had the shape at address `before`, was given `key`.
+/// `None` if this was anything else than adding an ordinary property.
+pub(crate) fn added(object: &JsObject, before: usize, key: &PropertyKey) -> Option<Holder> {
+    if !adds_ordinarily(object) {
+        return None;
+    }
+    let object = object.borrow();
+    object
+        .shape()
+        .as_shared()?
+        .adds_ordinary_property(before, key)
+        .then(|| Holder::Adds(object.shape().clone()))
 }
 
 /// Searches `object` and its prototypes for `key`.

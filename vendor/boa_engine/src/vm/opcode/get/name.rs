@@ -19,6 +19,12 @@ impl GetName {
         (value, index): (RegisterOperand, IndexOperand),
         context: &mut Context,
     ) -> JsResult<()> {
+        let locator = &context.vm.frame().code_block.bindings[usize::from(index)];
+        if let Some(result) = context.get_placed_binding(locator) {
+            context.vm.set_register(value.into(), result);
+            return Ok(());
+        }
+
         let mut binding_locator =
             context.vm.frame().code_block.bindings[usize::from(index)].clone();
         context.find_runtime_binding(&mut binding_locator)?;

@@ -3,7 +3,7 @@ use crate::JsValue;
 use crate::value::JsVariant;
 use crate::vm::opcode::{IndexOperand, RegisterOperand};
 use crate::{
-    Context, JsNativeError, JsResult,
+    Context, JsNativeError, JsObject, JsResult,
     builtins::function::set_function_name,
     object::{internal_methods::InternalMethodPropertyContext, shape::slot::SlotAttributes},
     property::{PropertyDescriptor, PropertyKey},
@@ -60,25 +60,49 @@ fn set_by_name(
     }
     let shape = object_borrowed.shape().to_addr_usize();
     let site = std::ptr::from_ref(ic).addr();
+    let megamorphic = ic.megamorphic.get();
     drop(object_borrowed);
 
     let name: PropertyKey = ic.name.clone().into();
+    let to_itself = receiver
+        .as_object()
+        .is_some_and(|receiver| JsObject::equals(&receiver, &object));
 
-    // Setters further up the prototype chain. Plain values become properties of the object
-    // itself, which the ordinary path below does and caches.
     let known = context.vm.chain_cache.get(shape, site).is_some();
-    if !known && let Some(holder) = chain::search(&object, &name, false) {
+    if !known && let Some(holder) = chain::search(&object, &name, true) {
         context.vm.chain_cache.set(shape, site, holder);
     }
-    if let Some(Holder::Prototype(holder, slot)) = context.vm.chain_cache.get(shape, site)
-        && slot.attributes.has_set()
-        && chain::is_ordinary(&object)
-    {
-        let setter = holder.borrow().properties().storage[slot.index as usize + 1].clone();
-        if let Some(setter) = setter.as_object() {
-            setter.call(receiver, std::slice::from_ref(&value), context)?;
+    // Whether the property is known to be missing or a plain value further up, so that writing
+    // it adds it to the object and runs no code of the page.
+    let mut may_add = false;
+    match context.vm.chain_cache.get(shape, site) {
+        Some(Holder::Prototype(holder, slot))
+            if slot.attributes.has_set() && chain::is_ordinary(&object) =>
+        {
+            let setter = holder.borrow().properties().storage[slot.index as usize + 1].clone();
+            if let Some(setter) = setter.as_object() {
+                setter.call(receiver, std::slice::from_ref(&value), context)?;
+                return Ok(());
+            }
+        }
+        Some(Holder::Prototype(_, slot)) => {
+            may_add = to_itself && slot.attributes.contains(SlotAttributes::WRITABLE);
+        }
+        Some(Holder::Missing) => may_add = to_itself,
+        Some(Holder::Adds(added)) if to_itself && chain::add(&object, added, &value) => {
             return Ok(());
         }
+        // The inline cache holds these while it has room.
+        Some(Holder::Own(slot))
+            if megamorphic
+                && to_itself
+                && slot.attributes.contains(SlotAttributes::WRITABLE)
+                && chain::is_ordinary(&object) =>
+        {
+            object.borrow_mut().properties_mut().storage[slot.index as usize] = value;
+            return Ok(());
+        }
+        _ => {}
     }
 
     let context = &mut InternalMethodPropertyContext::new(context);
@@ -87,6 +111,10 @@ fn set_by_name(
         return Err(JsNativeError::typ()
             .with_message(format!("cannot set non-writable property: {name}"))
             .into());
+    }
+
+    if may_add && let Some(holder) = chain::added(&object, shape, &name) {
+        context.vm.chain_cache.set(shape, site, holder);
     }
 
     // Cache the property.

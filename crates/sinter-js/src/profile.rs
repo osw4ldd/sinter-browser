@@ -1,8 +1,9 @@
 //! Optional script profiler (off by default; see [`crate::Realm::enable_profile`]).
 //!
 //! Records where script time goes: wall time per entry into the realm, call
-//! counts and inclusive time per native DOM binding, and the distinct uncaught
-//! errors (missing APIs show up as `X is not defined` / `is not a function`).
+//! counts and time per native DOM binding (in all, and without the scripts and
+//! other bindings it ran), and the distinct uncaught errors (missing APIs show up
+//! as `X is not defined` / `is not a function`).
 //! With the profiler off, each hook costs one `Option` check on the host state.
 
 use std::collections::HashMap;
@@ -24,12 +25,21 @@ pub(crate) struct Entry {
 pub(crate) struct Native {
     pub calls: u64,
     pub total: Duration,
+    /// `total` without other bindings and scripts that ran inside.
+    pub own: Duration,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct Profile {
     pub entries: Vec<Entry>,
     pub natives: HashMap<(&'static str, &'static str), Native>,
+    /// Time that scripts started by bindings (custom element reactions, inserted
+    /// scripts) spent outside of bindings.
+    pub nested_scripts: Duration,
+    /// Time of the bindings and scripts that ran inside the current one.
+    inner: Duration,
+    /// Bindings that are running.
+    depth: u32,
     /// Uncaught error message to count.
     pub errors: HashMap<String, u64>,
     pub error_total: u64,
@@ -60,13 +70,14 @@ impl Profile {
             .map(|((name, suffix), n)| (format!("{name}{suffix}"), n))
             .collect();
         natives.sort_by(|a, b| b.1.total.cmp(&a.1.total).then(a.0.cmp(&b.0)));
-        let native_ms: f64 = natives.iter().map(|(_, n)| ms(n.total)).sum();
+        let native_ms: f64 = natives.iter().map(|(_, n)| ms(n.own)).sum();
         let mut errors: Vec<_> = self.errors.iter().collect();
         errors.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
 
         let mut o = String::from("{\n");
         o += &format!("  \"script_ms\": {script_ms:.3},\n");
         o += &format!("  \"native_ms\": {native_ms:.3},\n");
+        o += &format!("  \"nested_script_ms\": {:.3},\n", ms(self.nested_scripts));
         o += &format!("  \"wrappers\": {wrappers},\n");
         o += &format!("  \"dom_nodes\": {},\n", self.nodes);
         o += &format!("  \"exceptions\": {},\n", self.error_total);
@@ -84,10 +95,11 @@ impl Profile {
         for (i, (name, n)) in natives.iter().enumerate() {
             o += if i == 0 { "\n" } else { ",\n" };
             o += &format!(
-                "    {{\"name\": {}, \"calls\": {}, \"ms\": {:.3}}}",
+                "    {{\"name\": {}, \"calls\": {}, \"ms\": {:.3}, \"own_ms\": {:.3}}}",
                 quote(name),
                 n.calls,
-                ms(n.total)
+                ms(n.total),
+                ms(n.own)
             );
         }
         o += "\n  ],\n  \"errors\": [";
@@ -130,19 +142,53 @@ pub(crate) fn native<R>(
     suffix: &'static str,
     f: impl FnOnce(&mut Context) -> R,
 ) -> R {
-    let on = host(ctx).borrow().profile.is_some();
-    if !on {
-        return f(ctx);
-    }
-    let start = Instant::now();
-    let r = f(ctx);
-    let d = start.elapsed();
-    if let Some(p) = host(ctx).borrow_mut().profile.as_mut() {
+    let (r, spent) = timed(ctx, 1, f);
+    if let Some((total, own)) = spent
+        && let Some(p) = host(ctx).borrow_mut().profile.as_mut()
+    {
         let n = p.natives.entry((name, suffix)).or_default();
         n.calls += 1;
-        n.total += d;
+        n.total += total;
+        n.own += own;
     }
     r
+}
+
+/// Runs a script on behalf of a binding, so that its time is not taken for the binding's.
+pub(crate) fn script<R>(ctx: &mut Context, f: impl FnOnce(&mut Context) -> R) -> R {
+    let (r, spent) = timed(ctx, 0, f);
+    if let Some((_, own)) = spent
+        && let Some(p) = host(ctx).borrow_mut().profile.as_mut()
+        && p.depth > 0
+    {
+        p.nested_scripts += own;
+    }
+    r
+}
+
+/// Runs `f`; when profiling is on, also returns its time in all and without what ran inside.
+fn timed<R>(
+    ctx: &mut Context,
+    depth: u32,
+    f: impl FnOnce(&mut Context) -> R,
+) -> (R, Option<(Duration, Duration)>) {
+    let outer = host(ctx).borrow_mut().profile.as_mut().map(|p| {
+        p.depth += depth;
+        std::mem::take(&mut p.inner)
+    });
+    let Some(outer) = outer else {
+        return (f(ctx), None);
+    };
+    let start = Instant::now();
+    let r = f(ctx);
+    let total = start.elapsed();
+    let mut own = total;
+    if let Some(p) = host(ctx).borrow_mut().profile.as_mut() {
+        own = total.saturating_sub(p.inner);
+        p.inner = outer + total;
+        p.depth -= depth;
+    }
+    (r, Some((total, own)))
 }
 
 /// Whether the profiler is on.

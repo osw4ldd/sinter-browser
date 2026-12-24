@@ -325,10 +325,22 @@ pub(crate) fn native_function_call(
     argument_count: usize,
     context: &mut InternalMethodCallContext<'_>,
 ) -> JsResult<CallValue> {
-    let args = context
-        .vm
-        .stack
-        .calling_convention_pop_arguments(argument_count);
+    // Almost all calls pass a few arguments, which then need no allocation.
+    const FEW: usize = 6;
+    let (few, many);
+    let args: &[JsValue] = if argument_count <= FEW {
+        few = context
+            .vm
+            .stack
+            .calling_convention_pop_few_arguments::<FEW>(argument_count);
+        &few
+    } else {
+        many = context
+            .vm
+            .stack
+            .calling_convention_pop_arguments(argument_count);
+        &many
+    };
     let _func = context.vm.stack.pop();
     let this = context.vm.stack.pop();
 
@@ -360,9 +372,9 @@ pub(crate) fn native_function_call(
     context.vm.native_active_function = Some(this_function_object);
 
     let result = if constructor.is_some() {
-        function.call(&JsValue::undefined(), &args, context)
+        function.call(&JsValue::undefined(), args, context)
     } else {
-        function.call(&this, &args, context)
+        function.call(&this, args, context)
     }
     .map_err(|err| err.inject_realm(context.realm().clone()));
 

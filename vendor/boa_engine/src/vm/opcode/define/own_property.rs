@@ -1,8 +1,11 @@
 use crate::{
     Context, JsNativeError, JsResult,
     object::internal_methods::InternalMethodPropertyContext,
-    property::PropertyDescriptor,
-    vm::opcode::{IndexOperand, Operation, RegisterOperand},
+    property::{PropertyDescriptor, PropertyKey},
+    vm::{
+        inline_cache::chain::{self, Holder},
+        opcode::{IndexOperand, Operation, RegisterOperand},
+    },
 };
 
 /// `DefineOwnPropertyByName` implements the Opcode Operation for `Opcode::DefineOwnPropertyByName`
@@ -20,14 +23,21 @@ impl DefineOwnPropertyByName {
     ) -> JsResult<()> {
         let object = context.vm.get_register(object.into()).clone();
         let value = context.vm.get_register(value.into()).clone();
-        let name = context
-            .vm
-            .frame()
-            .code_block()
-            .constant_string(index.into());
         let object = object.to_object(context)?;
+
+        // Literals and class fields make many objects of the same shapes.
+        let shape = object.borrow().shape().to_addr_usize();
+        let code_block = context.vm.frame().code_block();
+        let site = code_block.constant_address(index.into());
+        if let Some(Holder::Adds(added)) = context.vm.chain_cache.get(shape, site)
+            && chain::add(&object, added, &value)
+        {
+            return Ok(());
+        }
+
+        let name: PropertyKey = code_block.constant_string(index.into()).into();
         object.__define_own_property__(
-            &name.into(),
+            &name,
             PropertyDescriptor::builder()
                 .value(value.clone())
                 .writable(true)
@@ -36,6 +46,9 @@ impl DefineOwnPropertyByName {
                 .build(),
             &mut InternalMethodPropertyContext::new(context),
         )?;
+        if let Some(holder) = chain::added(&object, shape, &name) {
+            context.vm.chain_cache.set(shape, site, holder);
+        }
         Ok(())
     }
 }

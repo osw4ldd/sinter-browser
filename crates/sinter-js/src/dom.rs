@@ -4,6 +4,7 @@
 //! prototype layered on top. Collections are returned as static arrays.
 
 use boa_engine::builtins::is_html_dda::IsHTMLDDA;
+use boa_engine::builtins::object::OrdinaryObject;
 use boa_engine::object::builtins::JsArray;
 use boa_engine::{Context, JsArgs, JsObject, JsResult, JsString, JsValue, NativeFunction};
 use sinter_dom::{Document, FRAGMENT, NodeId, NodeKind};
@@ -13,9 +14,9 @@ use sinter_style::selector::Selector;
 use crate::custom_elements;
 use crate::events;
 use crate::host::{
-    arg_string, arg_string_or_empty, define_accessor, define_fn, define_hidden, define_value, host,
-    js_str, node_of, object_with_proto, protos, resolve_url, syntax_error, this_node, to_string,
-    type_error, with_doc, with_doc_mut, wrap, wrap_opt,
+    arg_string, arg_string_or_empty, bound, define_accessor, define_fn, define_value, host, js_str,
+    node_of, protos, resolve_url, syntax_error, this_node, to_string, type_error, with_doc,
+    with_doc_mut, wrap, wrap_opt,
 };
 use crate::interfaces::{is_svg, svg_interface};
 use crate::profile;
@@ -465,14 +466,6 @@ pub(crate) fn token_list_proto(ctx: &mut Context) -> JsObject {
     proto
 }
 
-/// An object of `proto` bound to node `id` (style declaration, class list).
-fn bound(ctx: &mut Context, proto: &JsObject, id: NodeId) -> JsValue {
-    let obj = object_with_proto(ctx, proto);
-    let key = host(ctx).borrow().node_key.clone();
-    define_hidden(ctx, &obj, key, JsValue::from(id.raw()));
-    obj.into()
-}
-
 // ---------------------------------------------------------------------------
 // Node.prototype
 // ---------------------------------------------------------------------------
@@ -793,7 +786,7 @@ pub(crate) fn node_proto(ctx: &mut Context) -> JsObject {
         "style",
         |ctx, id| {
             let proto = protos(ctx).style;
-            Ok(bound(ctx, &proto, id))
+            Ok(bound(ctx, &proto, id).into())
         },
         // WebIDL `PutForwards=cssText`.
         Some(|ctx, id, v| {
@@ -808,7 +801,7 @@ pub(crate) fn node_proto(ctx: &mut Context) -> JsObject {
         "classList",
         |ctx, id| {
             let proto = protos(ctx).token_list;
-            Ok(bound(ctx, &proto, id))
+            Ok(bound(ctx, &proto, id).into())
         },
         // WebIDL `PutForwards=value`.
         Some(|ctx, id, v| {
@@ -1610,7 +1603,7 @@ fn implementation(ctx: &mut Context) -> JsObject {
 }
 
 pub(crate) fn document_proto(ctx: &mut Context, node_proto: &JsObject) -> JsObject {
-    let p = object_with_proto(ctx, node_proto);
+    let p = JsObject::from_proto_and_data(node_proto.clone(), OrdinaryObject);
     prop(
         ctx,
         &p,

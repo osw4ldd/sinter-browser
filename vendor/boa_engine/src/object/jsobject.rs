@@ -231,8 +231,12 @@ impl JsObject {
     /// with the difference that the `additionalInternalSlotsList` parameter is determined by
     /// the provided `data`.
     ///
+    /// Objects made with the same prototype share their shape, so that caches of property
+    /// accesses work across them. Use this for objects of which there are many.
+    ///
     /// [`OrdinaryObjectCreate`]: https://tc39.es/ecma262/#sec-ordinaryobjectcreate
-    pub(crate) fn from_proto_and_data_with_shared_shape<O: Into<Option<Self>>, T: NativeObject>(
+    #[must_use]
+    pub fn from_proto_and_data_with_shared_shape<O: Into<Option<Self>>, T: NativeObject>(
         root_shape: &RootShape,
         prototype: O,
         data: T,

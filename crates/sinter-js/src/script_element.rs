@@ -85,7 +85,7 @@ pub(crate) fn run(ctx: &mut Context, id: NodeId, source: &str, url: Option<&str>
     if let Some(url) = url {
         src = src.with_path(std::path::Path::new(url));
     }
-    if let Err(e) = ctx.eval(src) {
+    if let Err(e) = crate::profile::script(ctx, |ctx| ctx.eval(src)) {
         report(ctx, &e);
     }
     host(ctx).borrow_mut().current_script = prev;

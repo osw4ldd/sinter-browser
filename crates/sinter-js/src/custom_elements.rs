@@ -274,7 +274,8 @@ fn upgrade(ctx: &mut Context, id: NodeId, definition: &Rc<Definition>) {
         (attributes, h.doc.is_connected(id))
     };
     definition.upgrading.borrow_mut().push(Some(id));
-    let result = definition.constructor.construct(&[], None, ctx);
+    let result =
+        crate::profile::script(ctx, |ctx| definition.constructor.construct(&[], None, ctx));
     definition.upgrading.borrow_mut().pop();
     let result = result.and_then(|o| {
         if node_of(ctx, &o.into()) == Some(id) {

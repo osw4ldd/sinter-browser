@@ -7,7 +7,10 @@ use boa_macros::{Finalize, Trace};
 
 use crate::{
     JsString,
-    object::shape::{Shape, WeakShape, slot::Slot},
+    object::shape::{
+        Shape, WeakShape,
+        slot::{Slot, SlotAttributes},
+    },
 };
 
 pub(crate) mod chain;
@@ -23,6 +26,10 @@ pub(crate) struct CacheEntry {
     pub(crate) shape: WeakShape,
     #[unsafe_ignore_trace]
     pub(crate) slot: Slot,
+    /// When a slot of the prototype was found. The shape does not tell when the prototype changes,
+    /// so that the entry is only good until the next change counted by [`chain`].
+    #[unsafe_ignore_trace]
+    epoch: u64,
 }
 
 /// An inline cache entry for a property access.
@@ -70,11 +77,18 @@ impl InlineCache {
 
         let mut entries = self.entries.borrow_mut();
 
+        if slot.attributes.contains(SlotAttributes::PROTOTYPE)
+            && let Some(prototype) = shape.prototype()
+        {
+            prototype.borrow().properties().in_chain.set(true);
+        }
+
         // Add a new entry if there's space.
         if entries
             .try_push(CacheEntry {
                 shape: shape.into(),
                 slot,
+                epoch: chain::epoch(),
             })
             .is_err()
         {
@@ -86,7 +100,7 @@ impl InlineCache {
 
     /// Returns the cached `(Shape, Slot)` if a matching shape exists in the inline cache.
     ///
-    /// Opportunistically cleans up stale weak shape references during lookup.
+    /// Opportunistically cleans up stale entries during lookup.
     pub(crate) fn get(&self, shape: &Shape) -> Option<(Shape, Slot)> {
         if self.megamorphic.get() {
             return None;
@@ -98,6 +112,12 @@ impl InlineCache {
         let shape_addr = shape.to_addr_usize();
 
         while i < entries.len() {
+            if entries[i].slot.attributes.contains(SlotAttributes::PROTOTYPE)
+                && entries[i].epoch != chain::epoch()
+            {
+                entries.swap_remove(i);
+                continue;
+            }
             if let Some(upgraded) = entries[i].shape.upgrade() {
                 if upgraded.to_addr_usize() == shape_addr {
                     result = Some((upgraded, entries[i].slot));

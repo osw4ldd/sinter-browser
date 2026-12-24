@@ -43,6 +43,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
+use boa_engine::optimizer::OptimizerOptions;
 use boa_engine::{Context, JsString, JsSymbol, JsValue, Source};
 use sinter_dom::{Document, NodeId};
 
@@ -211,7 +212,6 @@ impl Realm {
             .unwrap_or_else(|_| url::Url::parse("about:blank").expect("valid URL"));
         let host = Rc::new(RefCell::new(Host {
             doc: Document::default(),
-            node_key: JsSymbol::new(Some(JsString::from("node"))).expect("symbol"),
             data_key: JsSymbol::new(Some(JsString::from("data"))).expect("symbol"),
             stop_key: JsSymbol::new(Some(JsString::from("stop"))).expect("symbol"),
             wrappers: HashMap::new(),
@@ -219,7 +219,7 @@ impl Realm {
             custom: custom_elements::State::default(),
             selection: None,
             all: None,
-            listeners: Vec::new(),
+            listeners: HashMap::new(),
             handlers: HashMap::new(),
             attr_handlers: HashMap::new(),
             timers: BTreeMap::new(),
@@ -274,6 +274,9 @@ impl Realm {
             .module_loader(Rc::new(modules::Loader(modules.clone())))
             .build()
             .expect("JavaScript context");
+        // Folding constants walks every function of a script before it runs, though most are
+        // never called, and saves next to nothing in those that are.
+        ctx.set_optimizer_options(OptimizerOptions::empty());
         ctx.runtime_limits_mut()
             .set_loop_iteration_limit(LOOP_LIMIT);
         ctx.runtime_limits_mut()
