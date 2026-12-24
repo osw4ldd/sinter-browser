@@ -874,6 +874,7 @@ fn profile_records_entries_native_calls_and_errors() {
         "{json}"
     );
     assert!(json.contains("\"exceptions\": 1"), "{json}");
+    assert!(json.contains("\"nested_script_ms\": 0.000"), "{json}");
     assert!(r.take_profile().is_none(), "recording ends with take");
 }
 

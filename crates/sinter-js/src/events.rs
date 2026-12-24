@@ -429,7 +429,8 @@ fn invoke(ctx: &mut Context, target: Target, ev: &JsObject, ty: &str, phase: u8)
     if let Some(h) = handler
         && let Some(f) = h.as_callable()
     {
-        match f.call(&current, std::slice::from_ref(&ev_val), ctx) {
+        let args = std::slice::from_ref(&ev_val);
+        match crate::profile::script(ctx, |ctx| f.call(&current, args, ctx)) {
             // `return false` cancels the event (HTML §8.1.8.1).
             Ok(v) if v.as_boolean() == Some(false) => {
                 let _ = ev.set(JsString::from("defaultPrevented"), true, false, ctx);

@@ -406,7 +406,7 @@ pub(crate) fn this_node(ctx: &mut Context, this: &JsValue) -> JsResult<NodeId> {
 /// Calls a callable value, reporting (not propagating) exceptions.
 pub(crate) fn call_reporting(ctx: &mut Context, f: &JsValue, this: &JsValue, args: &[JsValue]) {
     if let Some(func) = f.as_callable()
-        && let Err(e) = func.call(this, args, ctx)
+        && let Err(e) = crate::profile::script(ctx, |ctx| func.call(this, args, ctx))
     {
         report(ctx, &e);
     }
