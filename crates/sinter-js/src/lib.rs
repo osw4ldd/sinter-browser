@@ -673,6 +673,11 @@ impl Realm {
         std::mem::take(&mut self.host.borrow_mut().console)
     }
 
+    /// Serialized origin of the document, `"null"` when opaque.
+    pub fn origin(&self) -> String {
+        self.host.borrow().location.origin().ascii_serialization()
+    }
+
     /// Viewport in CSS px, as scripts see it.
     pub fn viewport(&self) -> (f32, f32) {
         self.host.borrow().viewport

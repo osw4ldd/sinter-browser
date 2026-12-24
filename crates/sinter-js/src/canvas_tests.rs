@@ -409,11 +409,11 @@ fn image_requests() {
     };
     let url = |s: &str| format!("https://example.test/{s}");
     // `crossOrigin` counts whether it is set before or after `src`.
-    for src in [
-        "var i = new Image(); i.crossOrigin = ''; i.src = '/a'",
-        "var i = new Image(); i.src = '/a'; i.crossOrigin = 'anonymous'",
+    for (src, name) in [
+        ("var i = new Image(); i.crossOrigin = ''; i.src = '/a'", "a"),
+        ("var i = new Image(); i.src = '/b'; i.crossOrigin = 'anonymous'", "b"),
     ] {
-        assert_eq!(keys(src), [(url("a"), CrossOrigin::Anonymous, None)]);
+        assert_eq!(keys(src), [(url(name), CrossOrigin::Anonymous, None)]);
     }
     assert_eq!(
         keys("var i = new Image(); i.src = '/x'; i.src = '/y'; var j = new Image(); j.src = '/y'").len(),
@@ -428,7 +428,7 @@ fn image_requests() {
     );
     assert_eq!(blob[0].2.as_deref(), Some(&b"abc"[..]));
     run_timers(&mut r, &mut d);
-    assert_eq!(r.eval(&mut d, "e").unwrap(), "1");
+    assert_eq!(r.eval(&mut d, "e").unwrap(), "3", "each refusal is an error");
 }
 
 #[test]
@@ -568,17 +568,18 @@ fn videos() {
     let (mut r, mut d) = realm("<canvas id=c width=9 height=9></canvas><video id=v src=a.mp4></video>");
     let v = d.element_by_id("v").unwrap();
     r.document_loaded(&mut d);
-    let load = |r: &mut Realm| {
+    let load = |r: &mut Realm, d: &mut Document| {
+        run_timers(r, d);
         (r.take_media().into_iter().rev())
             .find(|c| matches!(c.op, MediaOp::Load { .. }))
             .expect("a load")
             .load
     };
-    let first = load(&mut r);
+    let first = load(&mut r, &mut d);
     let draw = "ctx.drawImage(document.getElementById('v'), 0, 0); err(() => px(0, 0))";
     assert_eq!(ev(&mut r, &mut d, draw), "none", "no frame yet");
     ev(&mut r, &mut d, "document.getElementById('v').src = 'data:video/mp4,x'");
-    let second = load(&mut r);
+    let second = load(&mut r, &mut d);
     assert_ne!(first, second);
     // A late frame of the old resource is not drawn.
     r.set_video_frame(v, first, Some(picture([1, 1, 1], (9, 9), true)));
@@ -587,7 +588,7 @@ fn videos() {
     assert_eq!(ev(&mut r, &mut d, &format!("{draw}; px(0, 0)")), "1,1,1,255");
     // From the network it may have been redirected: not readable, even from the same origin.
     ev(&mut r, &mut d, "document.getElementById('v').src = 'b.mp4'");
-    let third = load(&mut r);
+    let third = load(&mut r, &mut d);
     r.set_video_frame(v, third, Some(picture([1, 1, 1], (9, 9), true)));
     assert_eq!(ev(&mut r, &mut d, draw), "SecurityError");
 }
@@ -604,7 +605,8 @@ fn animation_frames_draw() {
     let c = d.element_by_id("c").unwrap();
     for _ in 0..4 {
         assert_eq!(r.take_canvas_changes(), [c]);
-        run_timers(&mut r, &mut d);
+        let next = r.next_timer().expect("the next frame");
+        r.run_timers(&mut d, next);
     }
     assert_eq!(ev(&mut r, &mut d, "[n, px(4, 0)].join('|')"), "5|0,0,0,255");
 }

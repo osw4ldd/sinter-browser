@@ -992,7 +992,7 @@ impl App {
     /// requested, and the images its scripts want.
     fn request_images(&mut self, tab: usize, for_scripts: Vec<sinter_js::ImageRequest>) {
         let tab = &mut self.browser.tabs[tab];
-        let origin = browser::origin_of(tab.url());
+        let origin = tab.image_origin();
         let Some(page) = tab.page.as_mut() else {
             return;
         };

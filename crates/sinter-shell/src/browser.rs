@@ -301,6 +301,15 @@ impl Tab {
         }
     }
 
+    /// Origin that images of the shown page are loaded for, which decides whether its
+    /// scripts may read them. Not that of [`Tab::url`]: while another page is loading,
+    /// that is already its address, and the scripts shown must not pass for it.
+    pub fn image_origin(&self) -> String {
+        self.realm
+            .as_ref()
+            .map_or_else(|| "null".into(), Realm::origin)
+    }
+
     /// An image arrived. Returns whether the layout changes.
     pub fn finish_image(&mut self, key: &ImageKey, loaded: Option<LoadedImage>) -> bool {
         self.loading_images.remove(key);
@@ -982,6 +991,19 @@ mod tests {
             interpret_input_with("rust lang", "https://www.mojeek.com/search?q="),
             "https://www.mojeek.com/search?q=rust+lang"
         );
+    }
+
+    #[test]
+    fn images_belong_to_the_shown_page_while_another_loads() {
+        let (mut b, first) = Browser::new("https://evil.test/".into());
+        assert_eq!(b.tab().image_origin(), "null", "no scripts yet");
+        b.finish(first.id, "https://evil.test/".into(), Page::new(""), None);
+        let scripts = sinter_js::PageScripts::default();
+        b.tab_mut()
+            .start_scripts(&scripts, "test", (800.0, 600.0), None, None);
+        b.navigate("https://bank.test/".into());
+        assert_eq!(b.tab().url(), "https://bank.test/");
+        assert_eq!(b.tab().image_origin(), "https://evil.test");
     }
 
     #[test]

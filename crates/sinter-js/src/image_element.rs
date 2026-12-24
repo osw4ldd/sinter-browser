@@ -525,9 +525,4 @@ impl Realm {
             None => frames.remove(&node),
         };
     }
-
-    /// Whether the page has a canvas that could draw images and videos.
-    pub fn has_canvas(doc: &Document) -> bool {
-        doc.has_canvas()
-    }
 }
