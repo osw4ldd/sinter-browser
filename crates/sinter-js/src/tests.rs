@@ -2128,6 +2128,51 @@ fn intl_date_options_do_not_throw() {
 }
 
 #[test]
+fn intl_numeric_dates_follow_cldr() {
+    expect(&[
+        (
+            "['tr-TR', 'de-DE', 'en-GB', 'fr-FR', 'en-US', 'sv-SE']\
+             .map(l => new Date(d).toLocaleDateString(l, utc)).join(' ')",
+            "05.01.2024 5.1.2024 05/01/2024 05/01/2024 1/5/2024 2024-01-05",
+        ),
+        (
+            "['nl-NL', 'de-AT', 'pl-PL', 'ja-JP', 'da-DK', 'es-MX', 'en-IN']\
+             .map(l => date(l, {})).join(' ')",
+            "5-1-2024 5.1.2024 5.01.2024 2024/1/5 5.1.2024 5/1/2024 5/1/2024",
+        ),
+        (
+            "['en-IE', 'en-BE', 'es-CO', 'es-PE', 'fr-BE'].map(l => date(l, {})).join(' ')",
+            "5/1/2024 5/1/2024 5/1/2024 5/1/2024 05/01/2024",
+        ),
+        (
+            "var numbers = { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', \
+             minute: '2-digit' }; ['tr-TR', 'de-DE'].map(l => date(l, numbers)).join(' | ')",
+            "05.01.2024 15:04 | 5.1.2024, 15:04",
+        ),
+        (
+            "['tr-TR', 'de-DE', 'sv-SE', 'en-US']\
+             .map(l => date(l, { month: 'numeric', day: 'numeric' })).join(' ')",
+            "5/1 5.1. 5/1 1/5",
+        ),
+        (
+            "['tr-TR', 'de-DE', 'en-US']\
+             .map(l => date(l, { month: '2-digit', day: '2-digit' })).join(' ')",
+            "05/01 05.01. 01/05",
+        ),
+        (
+            "date('de-DE', { year: 'numeric', month: '2-digit', day: '2-digit' })",
+            "05.01.2024",
+        ),
+        (
+            "['tr-TR', 'de-DE', 'en-GB', 'fr-FR', 'en-US', 'sv-SE']\
+             .map(l => date(l, { day: 'numeric', month: 'long', year: 'numeric' })).join(', ')",
+            "5 Ocak 2024, 5. Januar 2024, 5 January 2024, 5 janvier 2024, January 5, 2024, \
+             5 januari 2024",
+        ),
+    ]);
+}
+
+#[test]
 fn intl_relative_times() {
     expect(&[
         ("rel('en-US').format(-1, 'day')", "1 day ago"),

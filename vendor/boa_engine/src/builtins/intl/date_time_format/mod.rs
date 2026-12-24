@@ -1050,6 +1050,8 @@ fn format_timestamp_to_parts(
         }
     }
 
+    pad_numeric_date(&dtf.locale, &dtf.components, &mut parts);
+
     // ICU4X has one length for all numbers; a width asked for is applied to the part.
     for (kind, value) in &mut parts {
         if dtf
@@ -1061,6 +1063,58 @@ fn format_timestamp_to_parts(
         }
     }
     Ok(parts)
+}
+
+/// ICU4X's short pattern stands in for CLDR's numeric date skeletons (`yMd`, `Md`, `yM`), which
+/// it does not have. These are the locales where the two pad the month or day differently.
+fn pad_numeric_date(
+    locale: &Locale,
+    components: &[(&'static str, &'static str)],
+    parts: &mut [TypedPart],
+) {
+    let numeric = |property| components.contains(&(property, "numeric"));
+    let has = |property| components.iter().any(|(p, _)| *p == property);
+    let region = locale.id.region.as_ref().map(|region| region.as_str());
+    let language = locale.id.language.as_str();
+    // A date with a month written as a word is not a numeric one.
+    if !numeric("month") && !components.contains(&("month", "2-digit")) {
+        return;
+    }
+    // The number of digits of the month and of the day.
+    let (month, day) = if has("year") && has("day") {
+        match (language, region) {
+            ("tr", _) | ("fr", Some("BE")) => (None, Some(2)),
+            ("de" | "nl" | "ja" | "cs" | "da" | "nb" | "et" | "id" | "vi" | "sl" | "ka", _)
+            | ("es", Some("MX" | "CO" | "PE"))
+            | ("en", Some("IN" | "IE" | "BE")) => (Some(1), Some(1)),
+            ("pl" | "lv", _) => (None, Some(1)),
+            ("ms", _) => (Some(1), None),
+            _ => return,
+        }
+    } else if has("day") {
+        match language {
+            "tr" | "de" | "sv" => (Some(1), Some(1)),
+            _ => return,
+        }
+    } else if has("year") && language == "de" {
+        (Some(1), None)
+    } else {
+        return;
+    };
+    for (kind, value) in parts {
+        let width = match *kind {
+            "month" if numeric("month") => month,
+            "day" if numeric("day") => day,
+            _ => None,
+        };
+        match width {
+            Some(2) => set_two_digits(kind, value),
+            Some(_) if value.len() == 2 && value.starts_with('0') => {
+                value.remove(0);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// ICU4X has no time without an hour, so it is taken out of the text, with the day period.

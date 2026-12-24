@@ -75,8 +75,12 @@ Sinter builds with `intl_bundled`. Changes to `builtins/intl` and what it needs:
 - `parts.rs`: what the `formatToParts` methods share.
 - `Array` and typed array `toLocaleString` join with `,`, as other browsers do.
 
-Still missing: `DisplayNames`, `DurationFormat`, `supportedValuesOf`, `formatRange`. Numeric
-dates follow ICU4X's short patterns, which differ from other browsers in places: `tr-TR` writes
-`5.01.2024` (elsewhere `05.01.2024`), `de-DE` `05.01.2024` (elsewhere `5.1.2024`).
+Still missing: `DisplayNames`, `DurationFormat`, `supportedValuesOf`, `formatRange`.
+ICU4X has no CLDR date skeletons, so numeric dates are its short patterns with the month and day
+padding corrected by a table (`pad_numeric_date`). `yMd`: `tr`, `de`, `nl`, `ja`, `cs`, `da`,
+`nb`, `et`, `id`, `vi`, `sl`, `ka`, `pl`, `lv`, `ms`, `fr-BE`, `es-MX`, `es-CO`, `es-PE`,
+`en-IN`, `en-IE`, `en-BE`; without a year only `tr`, `de`, `sv`. The expectations come from
+CLDR 48 as shipped in Node; other locales may still differ. `month: 'short'` with a day and year is still
+numeric in `de-DE`.
 `resolvedOptions` reports `gregory` and `latn` for locales with another calendar or other digits
 (`th-TH`, `ar-EG`), though they are used in the text.
