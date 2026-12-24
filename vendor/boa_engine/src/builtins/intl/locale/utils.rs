@@ -14,14 +14,13 @@ use crate::{
 };
 
 use icu_locale::extensions::unicode::value;
+use icu_locale::locale;
 use icu_locale::{LanguageIdentifier, Locale, LocaleCanonicalizer};
 use icu_provider::{
     DataIdentifierBorrowed, DataLocale, DataMarker, DataMarkerAttributes, DataRequest,
     DataRequestMetadata, DryDataProvider,
 };
 use indexmap::IndexSet;
-
-use tap::TapOptional;
 
 /// Abstract operation `DefaultLocale ( )`
 ///
@@ -32,13 +31,9 @@ use tap::TapOptional;
 ///  - [ECMAScript reference][spec]
 ///
 /// [spec]: https://tc39.es/ecma402/#sec-defaultlocale
-pub(crate) fn default_locale(canonicalizer: &LocaleCanonicalizer) -> Locale {
-    sys_locale::get_locale()
-        .and_then(|loc| loc.parse::<Locale>().ok())
-        .tap_some_mut(|loc| {
-            canonicalizer.canonicalize(loc);
-        })
-        .unwrap_or(Locale::UNKNOWN)
+pub(crate) fn default_locale(_: &LocaleCanonicalizer) -> Locale {
+    // Sinter: the locale of `navigator.language`, which tells a page nothing about the user.
+    locale!("en-US")
 }
 
 /// Gets the `Locale` struct from a `JsValue`.

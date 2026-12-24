@@ -1838,3 +1838,310 @@ fn scripts_move_the_focus() {
          focus b,focusin b,blur b,focusout b"
     );
 }
+
+/// Evaluates each expression in one realm and compares it with its text.
+fn expect(cases: &[(&str, &str)]) {
+    let (mut r, mut d) = realm("");
+    ev(
+        &mut r,
+        &mut d,
+        "var d = new Date(Date.UTC(2024, 0, 5, 15, 4, 9)), utc = { timeZone: 'UTC' };
+         var date = (l, o) => d.toLocaleDateString(l, { ...utc, ...o });
+         var time = (l, o) => d.toLocaleTimeString(l, { ...utc, ...o });
+         var both = (l, o) => d.toLocaleString(l, { ...utc, ...o });
+         var num = (l, o, v) => new Intl.NumberFormat(l, o).format(v);
+         var rel = (l, o) => new Intl.RelativeTimeFormat(l, o);
+         var types = parts => parts.map(p => `${p.type}=${p.value}`).join('|');",
+    );
+    for (src, want) in cases {
+        assert_eq!(ev(&mut r, &mut d, src), *want, "{src}");
+    }
+}
+
+#[test]
+fn intl_dates_and_times() {
+    expect(&[
+        (
+            "new Intl.DateTimeFormat('en-US', utc).format(d)",
+            "1/5/2024",
+        ),
+        ("both('en-US')", "1/5/2024, 3:04:09\u{202f}PM"),
+        (
+            "both('tr-TR', { dateStyle: 'medium', timeStyle: 'short' })",
+            "5 Oca 2024 15:04",
+        ),
+        (
+            "both('tr-TR', { dateStyle: 'full', timeStyle: 'medium' })",
+            "5 Ocak 2024 Cuma 15:04:09",
+        ),
+        ("both('de-DE', { dateStyle: 'long' })", "5. Januar 2024"),
+        ("date('tr-TR', { dateStyle: 'short' })", "5.01.2024"),
+        ("date('en-US', { dateStyle: 'short' })", "1/5/24"),
+        (
+            "date('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })",
+            "Friday, January 5, 2024",
+        ),
+        (
+            "date('tr-TR', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })",
+            "5 Ocak 2024 Cuma",
+        ),
+        (
+            "date('en-US', { month: '2-digit', day: '2-digit', year: 'numeric' })",
+            "01/05/2024",
+        ),
+        ("date('en-US', { month: 'short', day: 'numeric' })", "Jan 5"),
+        (
+            "time('en-US', { hour: '2-digit', minute: '2-digit' })",
+            "03:04\u{202f}PM",
+        ),
+        (
+            "time('tr-TR', { hour: '2-digit', minute: '2-digit' })",
+            "15:04",
+        ),
+        ("time('en-US', { hour12: false })", "15:04:09"),
+        ("time('en-US', { hourCycle: 'h23' })", "15:04:09"),
+        ("time('de-DE')", "15:04:09"),
+        (
+            "time('en-US', { minute: '2-digit', second: '2-digit' })",
+            "04:09",
+        ),
+        // IANA names, with summer time, and the zone's name.
+        (
+            "both('en-US', { timeZone: 'Europe/Istanbul' })",
+            "1/5/2024, 6:04:09\u{202f}PM",
+        ),
+        (
+            "time('en-US', { timeZone: 'America/New_York', timeZoneName: 'short' })",
+            "10:04:09\u{202f}AM EST",
+        ),
+        (
+            "new Date(Date.UTC(2024, 6, 5, 15)).toLocaleTimeString('en-US', \
+             { timeZone: 'America/New_York' })",
+            "11:00:00\u{202f}AM",
+        ),
+        (
+            "both('en-US', { dateStyle: 'long', timeStyle: 'full' })",
+            "January 5, 2024 at 3:04:09\u{202f}PM Coordinated Universal Time",
+        ),
+        (
+            "new Intl.DateTimeFormat('en', { timeZone: 'europe/istanbul' })\
+             .resolvedOptions().timeZone",
+            "Europe/Istanbul",
+        ),
+        (
+            "types(new Intl.DateTimeFormat('en-US', utc).formatToParts(d))",
+            "month=1|literal=/|day=5|literal=/|year=2024",
+        ),
+        (
+            "types(new Intl.DateTimeFormat('en-US', { ...utc, minute: '2-digit', \
+             second: '2-digit', fractionalSecondDigits: 3 }).formatToParts(d))",
+            "minute=04|literal=:|second=09|literal=.|fractionalSecond=000",
+        ),
+        (
+            "JSON.stringify((({ hourCycle, hour, year }) => ({ hourCycle, hour, year }))\
+             (new Intl.DateTimeFormat('tr-TR', { hour: 'numeric' }).resolvedOptions()))",
+            r#"{"hourCycle":"h23","hour":"numeric"}"#,
+        ),
+    ]);
+}
+
+#[test]
+fn intl_numbers() {
+    expect(&[
+        ("(1234567.891).toLocaleString('en-US')", "1,234,567.891"),
+        ("(1234567.891).toLocaleString('tr-TR')", "1.234.567,891"),
+        ("(1234567.891).toLocaleString('de-DE')", "1.234.567,891"),
+        (
+            "12345678901234567890n.toLocaleString('en-US')",
+            "12,345,678,901,234,567,890",
+        ),
+        (
+            "num('en-US', { minimumFractionDigits: 2 }, 1234.5)",
+            "1,234.50",
+        ),
+        ("num('en-US', { useGrouping: false }, 1234567)", "1234567"),
+        (
+            "num('en-US', {}, -Infinity) + num('en-US', {}, NaN)",
+            "-∞NaN",
+        ),
+        ("num('en-US', { style: 'percent' }, 0.25)", "25%"),
+        ("num('tr-TR', { style: 'percent' }, 0.25)", "%25"),
+        (
+            "num('de-DE', { style: 'percent', maximumFractionDigits: 1 }, -0.1234)",
+            "-12,3\u{a0}%",
+        ),
+        (
+            "num('en-US', { style: 'percent', signDisplay: 'always' }, 0.5)",
+            "+50%",
+        ),
+        (
+            "num('en-US', { style: 'currency', currency: 'USD' }, 1234.5)",
+            "$1,234.50",
+        ),
+        (
+            "num('en-US', { style: 'currency', currency: 'JPY' }, 1234.5)",
+            "¥1,235",
+        ),
+        (
+            "num('tr-TR', { style: 'currency', currency: 'TRY' }, -1234.5)",
+            "-₺1.234,50",
+        ),
+        (
+            "num('de-DE', { style: 'currency', currency: 'EUR' }, 1234.5)",
+            "1.234,50\u{a0}€",
+        ),
+        (
+            "num('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 }, 1234.5)",
+            "$1,235",
+        ),
+        (
+            "num('en-US', { style: 'currency', currency: 'USD', currencySign: 'accounting' }, -5)",
+            "($5.00)",
+        ),
+        (
+            "num('en-US', { style: 'currency', currency: 'USD', currencyDisplay: 'name' }, 2)",
+            "2.00 US dollars",
+        ),
+        ("num('en-US', { notation: 'compact' }, 1234567)", "1.2M"),
+        ("num('tr-TR', { notation: 'compact' }, 1234)", "1,2\u{a0}B"),
+        (
+            "num('de-DE', { notation: 'compact', compactDisplay: 'long' }, 1234567)",
+            "1,2 Millionen",
+        ),
+        (
+            "types(new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' })\
+             .formatToParts(-1234.5))",
+            "minusSign=-|currency=$|integer=1|group=,|integer=234|decimal=.|fraction=50",
+        ),
+        (
+            "types(new Intl.NumberFormat('tr-TR', { notation: 'compact' }).formatToParts(-1500))",
+            "minusSign=-|integer=1|decimal=,|fraction=5|literal=\u{a0}|compact=B",
+        ),
+        // Not supported: an error rather than a number without its unit or exponent.
+        (
+            "[{ style: 'unit', unit: 'byte' }, { notation: 'scientific' }].map(o => { \
+             try { return num('en', o, 1) } catch (e) { return e.name } }).join()",
+            "RangeError,RangeError",
+        ),
+    ]);
+}
+
+#[test]
+fn intl_relative_times() {
+    expect(&[
+        ("rel('en-US').format(-1, 'day')", "1 day ago"),
+        (
+            "rel('en-US', { numeric: 'auto' }).format(-1, 'day')",
+            "yesterday",
+        ),
+        ("rel('en-US').format(-0, 'seconds')", "0 seconds ago"),
+        ("rel('tr-TR').format(3, 'weeks')", "3 hafta sonra"),
+        (
+            "rel('tr-TR', { numeric: 'auto' }).format(1, 'day')",
+            "yarın",
+        ),
+        (
+            "rel('de-DE', { style: 'short' }).format(-1000.5, 'month')",
+            "vor 1.000,5\u{a0}Monaten",
+        ),
+        (
+            "types(rel('en-US').formatToParts(1000, 'days'))",
+            "literal=in |integer=1|group=,|integer=000|literal= days",
+        ),
+        ("rel('en').formatToParts(2, 'days')[1].unit", "day"),
+        (
+            "try { rel('en').format(1, 'fortnight') } catch (e) { e.name }",
+            "RangeError",
+        ),
+    ]);
+}
+
+#[test]
+fn intl_words() {
+    expect(&[
+        (
+            "['en-US', 'tr-TR'].map(l => new Intl.PluralRules(l).select(1)).join()",
+            "one,one",
+        ),
+        (
+            "new Intl.PluralRules('en-US', { type: 'ordinal' }).select(3)",
+            "few",
+        ),
+        ("new Intl.PluralRules('ar-EG').select(3)", "few"),
+        (
+            "['z', 'ç', 'i', 'c', 'ı'].sort(new Intl.Collator('tr-TR').compare).join()",
+            "c,ç,ı,i,z",
+        ),
+        (
+            "'ä'.localeCompare('z', 'de-DE') + ',' + 'ä'.localeCompare('z', 'sv-SE')",
+            "-1,1",
+        ),
+        (
+            "['a10', 'a2'].sort(new Intl.Collator('en', { numeric: true }).compare).join()",
+            "a2,a10",
+        ),
+        (
+            "'a'.localeCompare('A', 'en-US', { sensitivity: 'base' })",
+            "0",
+        ),
+        (
+            "new Intl.ListFormat('en-US').format(['a', 'b', 'c'])",
+            "a, b, and c",
+        ),
+        (
+            "new Intl.ListFormat('tr-TR').format(['a', 'b', 'c'])",
+            "a, b ve c",
+        ),
+        (
+            "new Intl.ListFormat('de-DE', { type: 'disjunction' }).format(['a', 'b'])",
+            "a oder b",
+        ),
+        (
+            "[...new Intl.Segmenter('tr-TR', { granularity: 'word' }).segment('Merhaba dünya!')]\
+             .map(s => s.segment).join('|')",
+            "Merhaba| |dünya|!",
+        ),
+        ("[...new Intl.Segmenter().segment('a👨‍👩‍👧b')].length", "3"),
+        ("new Intl.Locale('en').maximize().toString()", "en-Latn-US"),
+        (
+            "'I'.toLocaleLowerCase('tr-TR') + 'i'.toLocaleUpperCase('tr-TR')",
+            "ıİ",
+        ),
+        (
+            "Intl.getCanonicalLocales(['EN-us', 'tr-tr']).join()",
+            "en-US,tr-TR",
+        ),
+        (
+            "Intl.DateTimeFormat.supportedLocalesOf(['tr-TR', 'xx']).join()",
+            "tr-TR",
+        ),
+        (
+            "[1234, new Date(0)].toLocaleString('en-US', utc)",
+            "1,234,1/1/1970, 12:00:00\u{202f}AM",
+        ),
+    ]);
+}
+
+#[test]
+fn intl_tells_no_more_than_navigator_and_date() {
+    expect(&[
+        (
+            "new Intl.NumberFormat().resolvedOptions().locale === navigator.language",
+            "true",
+        ),
+        (
+            "d.toLocaleString() === d.toLocaleString(navigator.language)",
+            "true",
+        ),
+        // The default zone is the one of `Date`, known by its offset only.
+        (
+            "var a = new Date(2024, 0, 5, 15, 4), b = new Date(2024, 6, 5, 15, 4);
+             [a, b].map(x => x.toLocaleTimeString('en-GB')).join()",
+            "15:04:00,15:04:00",
+        ),
+        (
+            "/^(UTC|[+-]\\d\\d:\\d\\d)$/.test(Intl.DateTimeFormat().resolvedOptions().timeZone)",
+            "true",
+        ),
+    ]);
+}

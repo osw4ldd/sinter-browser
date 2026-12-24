@@ -12,7 +12,7 @@ encoding_rs = "0.8"
 sinter-canvas.workspace = true
 sinter-dom.workspace = true
 sinter-style.workspace = true
-boa_engine = { version = "0.22", default-features = false, features = ["annex-b"] }
+boa_engine = { version = "0.22", default-features = false, features = ["annex-b", "intl_bundled"] }
 # `Trace`/`Finalize` derives for native classes (boa_engine's own GC crate).
 boa_gc = "0.22"
 url = "2"
