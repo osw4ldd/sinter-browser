@@ -1,6 +1,6 @@
 # Plan: Media Source Extensions (MSE)
 
-Status: researched on 24 December 2026, nothing built. This is step A6 of the
+Status: researched on 24 December 2026, S1 in progress. This is step A6 of the
 [web features plan](web-features-plan.md) and replaces steps V1 to V3 of the
 [YouTube plan](youtube-video-plan.md).
 
@@ -50,7 +50,10 @@ script ── appendBuffer ──> SourceBuffer ──> fmp4 parser ──> trac
           (sinter-js)      (event loop)     (sinter-media)  (shared, locked)  (player thread)
 ```
 
-- **Parser** (`sinter-media/src/fmp4.rs`), written here. It takes bytes in any split and returns the
+- **Ported from Chromium** where it has the part: the MP4 parser, frame processing, buffer ranges and
+  the script interface, about 20,000 lines there including what Sinter leaves out (encryption, other
+  formats). The port is safe, idiomatic Rust with the original's tests, and keeps its BSD notice.
+- **Parser** (`sinter-media/src/fmp4.rs`). It takes bytes in any split and returns the
   tracks and the coded frames with their times. It has to accept `ftyp`, `moov` with `mvex`, one
   edit list entry, `moof` with relative addressing, and to skip unknown top-level boxes.
 - **Track buffers** hold coded frames sorted by time and follow the standard's "coded frame

@@ -43,6 +43,18 @@ it trusts. Which property decides that is not known. Finding out would mean taki
 in order to satisfy it, which this project does not do. If Sinter gains features for other reasons
 (canvas is the largest one missing), the test can be repeated.
 
+### Repeated with new features (24 December, afternoon)
+
+`Intl`, canvas and faster scripts were added for all sites, and the test was repeated:
+
+- The watch page runs without an uncaught script error now. YouTube's answer still holds only the
+  fallback token. The official embed page (`youtube-nocookie.com/embed`) gets the same.
+- In Ladybird the video [stopped at the same point](https://github.com/LadybirdBrowser/ladybird/issues/17838)
+  for a user whose pages saw the time zone `UTC`, and played on with the real one. Sinter names only
+  the offset (`+03:00`), for privacy. A throwaway build that named the real zone was compared with
+  one that did not, side by side: both got status 2, then 3, and 62.2 s of video. So the zone is not
+  the reason here, or not the only one, and Sinter keeps naming the offset.
+
 This is the refusal that the plan names below as its end: V4 to V6 are on hold for YouTube. Sinter
 does not forge the proof, take one from another browser or pose as one. V1 to V3 do not depend on
 YouTube, since other sites with streaming video use the same interface.
