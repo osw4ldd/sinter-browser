@@ -368,6 +368,11 @@ impl CodeBlock {
         panic!("expected string constant at index {index}")
     }
 
+    /// The address of a constant, to tell the instruction or instructions that use it from others.
+    pub(crate) fn constant_address(&self, index: usize) -> usize {
+        std::ptr::from_ref(&self.constants[index]).addr()
+    }
+
     /// Get the function ([`Gc<CodeBlock>`]) constant from the [`CodeBlock`].
     ///
     /// # Panics

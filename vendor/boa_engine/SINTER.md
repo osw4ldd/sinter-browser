@@ -38,8 +38,28 @@ It relies on three rules:
 - Objects with unique shapes or with internal methods of their own (proxies, strings) are left
   to the ordinary path.
 
+## Adding properties is remembered
+
+Constructors and object literals add the same properties to many objects, and each addition
+searched the object (and its prototypes, for `o.x = v`) and then the transitions of its shape.
+`Holder::Adds` in `chain.rs` keeps the shape that the object gets. An addition is remembered only
+if it ran no code of the page and made an ordinary property (`chain::added`), and it is repeated
+only on extensible objects that define properties the ordinary way (`chain::add`).
+
+boa's `InlineCache` kept slots of the direct prototype without noticing when the prototype
+changed, which read a wrong slot or panicked. These entries now follow the first rule above.
+
 ## Smaller changes
 
+- `environments/runtime/declarative/function.rs`: the lists of bindings that `eval` added are
+  made when it adds some, not for every call, and the slots are part of the environment.
+- `native_function/mod.rs`: up to six arguments of a native call need no allocation.
+- `vm/opcode/get/name.rs`: reading an outer variable does not copy its locator, unless a `with`
+  or `eval` is in the way.
+- `value/mod.rs`: integers in floating point form become index keys without a string.
+- `builtins/object/for_in_iterator.rs`: visited keys go into a hash set only when a prototype has
+  an enumerable property.
+- `object/jsobject.rs`: `from_proto_and_data_with_shared_shape` is public.
 - `builtins/regexp`: compiled patterns are kept by source and flags. A literal in a function was
   compiled again on every call.
 - `bytecompiler/register.rs`: allocating a register no longer scans all used ones.

@@ -149,6 +149,22 @@ impl SharedShape {
             .expect("There should be a property");
         (key.clone(), *slot)
     }
+    /// Whether this is the shape at address `before` with `key` added as an ordinary property:
+    /// a value that can be written, listed and configured.
+    pub(crate) fn adds_ordinary_property(&self, before: usize, key: &PropertyKey) -> bool {
+        self.flags().is_insert_transition_type()
+            && self
+                .previous()
+                .is_some_and(|previous| previous.to_addr_usize() == before)
+            && {
+                let (added, slot) = self.property();
+                added == *key
+                    && slot.attributes
+                        == SlotAttributes::WRITABLE
+                            | SlotAttributes::ENUMERABLE
+                            | SlotAttributes::CONFIGURABLE
+            }
+    }
     /// Get the flags of the shape.
     fn flags(&self) -> ShapeFlags {
         self.inner.flags

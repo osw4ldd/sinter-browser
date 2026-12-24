@@ -18,7 +18,7 @@ fn held_value(object: &JsObject, holder: &Holder) -> (JsValue, bool) {
     let (object, slot) = match holder {
         Holder::Own(slot) => (object, slot),
         Holder::Prototype(prototype, slot) => (prototype, slot),
-        Holder::Missing => return Default::default(),
+        Holder::Missing | Holder::Adds(_) => return Default::default(),
     };
     let value = object.borrow().properties().storage[slot.index as usize].clone();
     let getter = slot.attributes.has_get() && value.is_object();
