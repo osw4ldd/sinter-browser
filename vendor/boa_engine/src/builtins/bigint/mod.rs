@@ -225,9 +225,6 @@ impl BigInt {
         #[cfg(feature = "intl")]
         {
             use crate::builtins::intl::NumberFormat;
-            use fixed_decimal::Decimal;
-            use writeable::Writeable;
-
             // 1. Let x be ? ThisBigIntValue(this value).
             let x = Self::this_bigint_value(this)?;
             let locales = args.get_or_undefined(0).clone();
@@ -235,11 +232,8 @@ impl BigInt {
 
             // 2. Let numberFormat be ? Construct(%Intl.NumberFormat%, « locales, options »).
             let number_format = NumberFormat::new(&locales, &options, context)?;
-            let x = &mut Decimal::try_from_str(&x.to_string())
-                .map_err(|err| JsNativeError::range().with_message(err.to_string()))?;
-
             // 3. Return FormatNumeric(numberFormat, ℝ(x)).
-            Ok(js_string!(number_format.format(x).write_to_string()).into())
+            Ok(number_format.value_to_string(&JsValue::from(x), context)?.into())
         }
 
         #[cfg(not(feature = "intl"))]

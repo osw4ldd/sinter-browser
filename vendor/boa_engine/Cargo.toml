@@ -84,8 +84,9 @@ intl = [
     "dep:icu_list",
     "dep:icu_segmenter",
     "dep:icu_decimal",
+    "dep:icu_experimental",
     "dep:writeable",
-    "dep:sys-locale",
+    "dep:temporal_rs",
     "dep:yoke",
     "dep:zerofrom",
     "dep:fixed_decimal",
@@ -243,6 +244,13 @@ features = [
 optional = true
 default-features = false
 
+# Sinter: percentages, money and relative times; only the data used is linked.
+[dependencies.icu_experimental]
+version = "~0.6.0"
+features = ["compiled_data"]
+optional = true
+default-features = false
+
 [dependencies.icu_list]
 version = "~2.3.0"
 features = [
@@ -365,10 +373,6 @@ version = "~0.1.0"
 
 [dependencies.static_assertions]
 version = "1.1.0"
-
-[dependencies.sys-locale]
-version = "0.3.2"
-optional = true
 
 [dependencies.tag_ptr]
 version = "~0.1.0"
