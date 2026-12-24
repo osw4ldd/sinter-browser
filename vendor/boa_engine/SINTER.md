@@ -45,3 +45,31 @@ It relies on three rules:
 - `bytecompiler/register.rs`: allocating a register no longer scans all used ones.
 
 `vendor/boa_ast` shares function bodies and parameters (`Rc`) for this.
+
+## `Intl`
+
+Sinter builds with `intl_bundled`. Changes to `builtins/intl` and what it needs:
+
+- `Cargo.toml`: `intl` also needs `temporal_rs` (it did not build without `temporal`), takes
+  `icu_experimental` for percentages, money and relative times, and drops `sys-locale`.
+- `context/mod.rs`: the time zone provider exists with `intl` alone.
+- The default locale is `en-US`, as `navigator.language` says, not the operating system's.
+- The default time zone is the one `Date` uses (`HostHooks::local_timezone_offset_seconds`).
+  `resolvedOptions().timeZone` gives its offset, such as `+03:00`, or `UTC`: an IANA name would
+  tell a page more than `Date` does.
+- `DateTimeFormat`: numeric years have four digits outside `dateStyle`; `hour12`, `hourCycle`,
+  `calendar` and `numberingSystem` reach the formatter; `2-digit` pads; full and long times and
+  `timeZoneName` name the zone; `timeZone` resolves to the IANA name (was ICU's short code);
+  `resolvedOptions` lists the components; `formatToParts`.
+- `NumberFormat`: percent (printed `0`) and currency (threw) work; `NaN` and infinities format;
+  `formatToParts`. The unit style and scientific and engineering notation, which were ignored,
+  throw a `RangeError`, as does compact notation with percent or currency.
+- `relative_time_format`: new, with `context/intrinsics.rs` and `builtins/mod.rs`.
+- `parts.rs`: what the `formatToParts` methods share.
+- `Array` and typed array `toLocaleString` join with `,`, as other browsers do.
+
+Still missing: `DisplayNames`, `DurationFormat`, `supportedValuesOf`, `formatRange`. Numeric
+dates follow ICU4X's short patterns, which differ from other browsers in places: `tr-TR` writes
+`5.01.2024` (elsewhere `05.01.2024`), `de-DE` `05.01.2024` (elsewhere `5.1.2024`).
+`resolvedOptions` reports `gregory` and `latn` for locales with another calendar or other digits
+(`th-TH`, `ar-EG`), though they are used in the text.

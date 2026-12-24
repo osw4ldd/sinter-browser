@@ -263,6 +263,58 @@ impl FormatOptions {
         true
     }
 
+    pub(super) fn has_year(&self) -> bool {
+        self.year.is_some()
+    }
+
+    /// The date and time components by property name, for `resolvedOptions` and part widths.
+    pub(super) fn components(&self) -> Vec<(&'static str, &'static str)> {
+        fn numeric(two_digit: bool) -> &'static str {
+            if two_digit { "2-digit" } else { "numeric" }
+        }
+        fn text(length: Length) -> &'static str {
+            match length {
+                Length::Long => "long",
+                Length::Medium => "short",
+                _ => "narrow",
+            }
+        }
+        [
+            ("weekday", self.week_day.map(|v| text(v.to_length()))),
+            ("era", self.era.map(|v| text(v.to_length()))),
+            (
+                "year",
+                self.year.map(|v| numeric(matches!(v, Year::TwoDigit))),
+            ),
+            (
+                "month",
+                self.month.map(|v| match v {
+                    Month::Numeric => "numeric",
+                    Month::TwoDigit => "2-digit",
+                    Month::Narrow => "narrow",
+                    Month::Short => "short",
+                    Month::Long => "long",
+                }),
+            ),
+            ("day", self.day.map(|v| numeric(matches!(v, Day::TwoDigit)))),
+            (
+                "hour",
+                self.hour.map(|v| numeric(matches!(v, Hour::TwoDigit))),
+            ),
+            (
+                "minute",
+                self.minute.map(|v| numeric(matches!(v, Minute::TwoDigit))),
+            ),
+            (
+                "second",
+                self.second.map(|v| numeric(matches!(v, Second::TwoDigit))),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| Some((name, value?)))
+        .collect()
+    }
+
     pub(super) fn has_date_defaults(&self) -> bool {
         self.week_day.is_some() || self.year.is_some() || self.month.is_some() || self.day.is_some()
     }

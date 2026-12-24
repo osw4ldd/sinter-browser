@@ -27,7 +27,7 @@ use super::{
     Service,
     locale::{canonicalize_locale_list, filter_locales, resolve_locale},
     options::{IntlOptions, coerce_options_to_object},
-    parts::{TypedPart, join, record, to_array},
+    parts::{TypedPart, join, push, record, to_array},
 };
 use crate::{
     Context, JsArgs, JsData, JsNativeError, JsObject, JsResult, JsString, JsSymbol, JsValue,
@@ -111,9 +111,7 @@ enum Formatter {
 impl Formatter {
     fn format<'l>(&'l self, decimal: &'l Decimal) -> FormattedNumber<'l, impl Writeable> {
         match self {
-            Formatter::Standard(fmt) => {
-                FormattedNumber::Decimal(fmt.format(decimal))
-            }
+            Formatter::Standard(fmt) => FormattedNumber::Decimal(fmt.format(decimal)),
             Formatter::Compact { inner, .. } => FormattedNumber::Compact(inner.format(decimal)),
         }
     }
@@ -124,7 +122,7 @@ impl Formatter {
 pub(crate) struct NumberFormat {
     locale: Locale,
     formatter: Formatter,
-    numbering_system: NumberingSystem,
+    pub(super) numbering_system: NumberingSystem,
     unit_options: UnitFormatOptions,
     digit_options: DigitFormatOptions,
     use_grouping: GroupingStrategy,
@@ -156,6 +154,16 @@ impl NumberFormat {
         }
         self.digit_options.format_fixed_decimal(&mut value);
         value.apply_sign_display(self.sign_display);
+
+        if let Formatter::Compact { inner, .. } = &self.formatter {
+            // ICU4X does not annotate compact numbers.
+            let point = Decimal::try_from_str("1.5").map_or_else(
+                |_| String::new(),
+                |probe| affixes::text(&inner.format(&probe)),
+            );
+            let point = point.chars().find(|c| !c.is_numeric());
+            return compact_parts(&affixes::text(&self.formatter.format(&value)), point);
+        }
 
         let Some(affixes) = &self.affixes else {
             return record(&self.formatter.format(&value), "decimal");
@@ -209,7 +217,9 @@ impl NumberFormat {
     fn format_value(&self, value: &JsValue, context: &mut Context) -> JsResult<Vec<TypedPart>> {
         let value = value.to_primitive(context, PreferredType::Number)?;
         match value.variant() {
-            JsVariant::BigInt(_) => Ok(self.format_decimal(to_intl_mathematical_value(&value, context)?)),
+            JsVariant::BigInt(_) => {
+                Ok(self.format_decimal(to_intl_mathematical_value(&value, context)?))
+            }
             JsVariant::String(s) => match js_string_to_fixed_decimal(&s) {
                 Some(value) => Ok(self.format_decimal(value)),
                 None => self.format_f64(value.to_number(context)?),
@@ -219,7 +229,11 @@ impl NumberFormat {
     }
 
     /// The text of any formatted value.
-    pub(crate) fn value_to_string(&self, value: &JsValue, context: &mut Context) -> JsResult<JsString> {
+    pub(crate) fn value_to_string(
+        &self,
+        value: &JsValue,
+        context: &mut Context,
+    ) -> JsResult<JsString> {
         Ok(js_string!(join(&self.format_value(value, context)?)))
     }
 
@@ -236,7 +250,10 @@ impl NumberFormat {
         let nf = unwrap_number_format(this, context)?;
         let value = args.get_or_undefined(0);
         let parts = nf.borrow().data().format_value(value, context)?;
-        to_array(parts.into_iter().map(|part| (part, None)).collect(), context)
+        to_array(
+            parts.into_iter().map(|part| (part, None)).collect(),
+            context,
+        )
     }
 }
 
@@ -457,9 +474,7 @@ impl NumberFormat {
         // c. Let mnfdDefault be cDigits, d. Let mxfdDefault be cDigits.
         // 17. Else, mnfdDefault is 0; mxfdDefault is 0 for percentages, 3 otherwise.
         let (min_fractional, max_fractional) = match (unit_options.style(), &affixes) {
-            (Style::Currency, Some(affixes)) => {
-                (affixes.fraction_digits, affixes.fraction_digits)
-            }
+            (Style::Currency, Some(affixes)) => (affixes.fraction_digits, affixes.fraction_digits),
             (Style::Percent, _) => (0, 0),
             _ => (0, 3),
         };
@@ -579,7 +594,9 @@ impl NumberFormat {
                 return Err(js_error!(RangeError: "this notation is not supported"));
             }
             if notation == NotationKind::Compact && affixes.is_some() {
-                return Err(js_error!(RangeError: "compact notation is only supported for decimals"));
+                return Err(
+                    js_error!(RangeError: "compact notation is only supported for decimals"),
+                );
             }
 
             let formatter = match (notation, compact_display) {
@@ -899,6 +916,33 @@ impl NumberFormat {
         // 6. Return options.
         Ok(options.build().into())
     }
+}
+
+/// Types the digits, separators, sign and word of a number in compact notation.
+fn compact_parts(text: &str, point: Option<char>) -> Vec<TypedPart> {
+    let mut parts = Vec::new();
+    let end = text.rfind(char::is_numeric).unwrap_or(0);
+    let mut fraction = false;
+    for (i, c) in text.char_indices() {
+        let kind = if c.is_numeric() {
+            if fraction { "fraction" } else { "integer" }
+        } else if c == '-' || c == '\u{2212}' {
+            "minusSign"
+        } else if c == '+' {
+            "plusSign"
+        } else if i < end && Some(c) == point {
+            fraction = true;
+            "decimal"
+        } else if i < end && text[..i].ends_with(char::is_numeric) {
+            "group"
+        } else if c.is_whitespace() || matches!(c, '\u{200e}' | '\u{200f}' | '\u{61c}') {
+            "literal"
+        } else {
+            "compact"
+        };
+        push(&mut parts, kind, c.encode_utf8(&mut [0; 4]));
+    }
+    parts
 }
 
 fn currency_affixes(

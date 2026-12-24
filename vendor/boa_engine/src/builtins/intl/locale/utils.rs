@@ -14,12 +14,12 @@ use crate::{
 };
 
 use icu_locale::extensions::unicode::value;
+use icu_locale::locale;
 use icu_locale::{LanguageIdentifier, Locale, LocaleCanonicalizer};
 use icu_provider::{
     DataIdentifierBorrowed, DataLocale, DataMarker, DataMarkerAttributes, DataRequest,
     DataRequestMetadata, DryDataProvider,
 };
-use icu_locale::locale;
 use indexmap::IndexSet;
 
 /// Abstract operation `DefaultLocale ( )`
