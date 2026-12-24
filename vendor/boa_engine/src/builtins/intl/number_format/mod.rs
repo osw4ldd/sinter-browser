@@ -52,6 +52,7 @@ use crate::{js_error, value::JsVariant};
 mod affixes;
 mod options;
 use affixes::Affixes;
+mod units;
 pub(crate) use options::*;
 
 #[cfg(test)]
@@ -130,6 +131,7 @@ pub(crate) struct NumberFormat {
     bound_format: Option<JsFunction>,
     /// Set for percentages and money.
     affixes: Option<Affixes>,
+    notation: NotationKind,
 }
 
 // SAFETY: the implementation correctly traces the only field
@@ -147,14 +149,67 @@ impl NumberFormat {
     ///
     /// [parts]: https://tc39.es/ecma402/#sec-formatnumbertoparts
     fn format_decimal(&self, mut value: Decimal) -> Vec<TypedPart> {
-        // TODO: Missing support from ICU4X for Unit formatting and Scientific/Engineering
-        // notation; the constructor rejects them.
         if self.unit_options.style() == Style::Percent {
             value.multiply_pow10(2);
         }
-        self.digit_options.format_fixed_decimal(&mut value);
+        let exponent = match self.notation {
+            NotationKind::Scientific => Some(self.shift(&mut value, 1)),
+            NotationKind::Engineering => Some(self.shift(&mut value, 3)),
+            NotationKind::Standard | NotationKind::Compact => {
+                self.digit_options.format_fixed_decimal(&mut value);
+                None
+            }
+        };
         value.apply_sign_display(self.sign_display);
+        let rounded = value.clone();
 
+        let sign = value.sign();
+        if self.affixes.is_some() {
+            value.set_sign(fixed_decimal::Sign::None);
+        }
+        let mut number = self.digits(&value);
+        if let Some(exponent) = exponent {
+            number.push(("exponentSeparator", "E".to_owned()));
+            let mut digits = Decimal::from(exponent);
+            if exponent < 0 {
+                number.push(("exponentMinusSign", "-".to_owned()));
+                digits.set_sign(fixed_decimal::Sign::None);
+            }
+            number.push((
+                "exponentInteger",
+                affixes::text(&self.formatter.format(&digits)),
+            ));
+        }
+
+        match &self.affixes {
+            Some(affixes) => affixes.surround(sign, number),
+            None => self.with_unit(&rounded, number),
+        }
+    }
+
+    /// Rounds `value` to a mantissa and returns the exponent, a multiple of `step`.
+    fn shift(&self, value: &mut Decimal, step: i16) -> i16 {
+        let exponent_of = |value: &Decimal| {
+            if value.absolute.is_zero() {
+                0
+            } else {
+                value.absolute.nonzero_magnitude_start().div_euclid(step) * step
+            }
+        };
+        let exponent = exponent_of(value);
+        value.multiply_pow10(-exponent);
+        self.digit_options.format_fixed_decimal(value);
+        // Rounding may have reached the next power.
+        let more = exponent_of(value);
+        if more != 0 {
+            value.multiply_pow10(-more);
+            self.digit_options.format_fixed_decimal(value);
+        }
+        exponent + more
+    }
+
+    /// The parts of a number as written, without affixes.
+    fn digits(&self, value: &Decimal) -> Vec<TypedPart> {
         if let Formatter::Compact { inner, .. } = &self.formatter {
             // ICU4X does not annotate compact numbers.
             let point = Decimal::try_from_str("1.5").map_or_else(
@@ -162,15 +217,32 @@ impl NumberFormat {
                 |probe| affixes::text(&inner.format(&probe)),
             );
             let point = point.chars().find(|c| !c.is_numeric());
-            return compact_parts(&affixes::text(&self.formatter.format(&value)), point);
+            return compact_parts(&affixes::text(&self.formatter.format(value)), point);
         }
+        record(&self.formatter.format(value), "decimal")
+    }
 
-        let Some(affixes) = &self.affixes else {
-            return record(&self.formatter.format(&value), "decimal");
+    /// Adds the words of the unit, if the style is one.
+    fn with_unit(&self, value: &Decimal, number: Vec<TypedPart>) -> Vec<TypedPart> {
+        let UnitFormatOptions::Unit { unit, display } = &self.unit_options else {
+            return number;
         };
-        let sign = value.sign();
-        value.set_sign(fixed_decimal::Sign::None);
-        affixes.surround(sign, record(&self.formatter.format(&value), "decimal"))
+        let mut unsigned = value.clone();
+        unsigned.set_sign(fixed_decimal::Sign::None);
+        let written = match &self.formatter {
+            Formatter::Standard(formatter) => affixes::text(&formatter.format(&unsigned)),
+            // ICU4X names units for the plain number only.
+            Formatter::Compact { .. } => unsigned.to_string(),
+        };
+        let unit = unit.to_js_string().to_std_string_escaped();
+        let (before, after) = units::around(&self.locale, &unit, *display, value, &written);
+        let mut parts = Vec::new();
+        affixes::word(&mut parts, &before, "unit");
+        for (kind, text) in number {
+            push(&mut parts, kind, &text);
+        }
+        affixes::word(&mut parts, &after, "unit");
+        parts
     }
 
     /// Formats a Number, including the values that are not finite.
@@ -464,24 +536,24 @@ impl NumberFormat {
                 sign,
             } => Some(currency_affixes(&locale, *currency, *display, *sign)?),
             UnitFormatOptions::Percent => Some(percent_affixes(&locale)?),
-            UnitFormatOptions::Decimal => None,
-            UnitFormatOptions::Unit { .. } => {
-                return Err(js_error!(RangeError: "the unit style is not supported"));
-            }
+            UnitFormatOptions::Decimal | UnitFormatOptions::Unit { .. } => None,
         };
         // a. Let currency be numberFormat.[[Currency]].
         // b. Let cDigits be CurrencyDigits(currency).
         // c. Let mnfdDefault be cDigits, d. Let mxfdDefault be cDigits.
         // 17. Else, mnfdDefault is 0; mxfdDefault is 0 for percentages, 3 otherwise.
-        let (min_fractional, max_fractional) = match (unit_options.style(), &affixes) {
-            (Style::Currency, Some(affixes)) => (affixes.fraction_digits, affixes.fraction_digits),
-            (Style::Percent, _) => (0, 0),
-            _ => (0, 3),
-        };
-
         // 18. Let notation be ? GetOption(options, "notation", string, « "standard", "scientific", "engineering", "compact" », "standard").
         // 19. Set numberFormat.[[Notation]] to notation.
         let notation = get_option(&options, js_string!("notation"), context)?.unwrap_or_default();
+
+        // The currency's own digits do not apply to compact amounts.
+        let (min_fractional, max_fractional) = match (unit_options.style(), &affixes) {
+            (Style::Currency, Some(affixes)) if notation != NotationKind::Compact => {
+                (affixes.fraction_digits, affixes.fraction_digits)
+            }
+            (Style::Currency | Style::Percent, _) => (0, 0),
+            _ => (0, 3),
+        };
 
         // 20. Perform ? SetNumberFormatDigitOptions(numberFormat, options, mnfdDefault, mxfdDefault, notation).
         let digit_options = DigitFormatOptions::from_options(
@@ -587,18 +659,6 @@ impl NumberFormat {
                 nu: Cell::new(None),
             };
 
-            if matches!(
-                notation,
-                NotationKind::Scientific | NotationKind::Engineering
-            ) {
-                return Err(js_error!(RangeError: "this notation is not supported"));
-            }
-            if notation == NotationKind::Compact && affixes.is_some() {
-                return Err(
-                    js_error!(RangeError: "compact notation is only supported for decimals"),
-                );
-            }
-
             let formatter = match (notation, compact_display) {
                 (NotationKind::Compact, CompactDisplay::Long) => Formatter::Compact {
                     inner: CompactDecimalFormatter::try_new_long_with_buffer_provider(
@@ -652,6 +712,7 @@ impl NumberFormat {
             sign_display,
             bound_format: None,
             affixes,
+            notation,
         })
     }
 
@@ -863,9 +924,10 @@ impl NumberFormat {
 
         options.property(js_string!("useGrouping"), use_grouping, Attribute::all());
 
-        let (notation, compact_display) = match &nf.formatter {
-            Formatter::Standard(_) => (NotationKind::Standard, None),
-            Formatter::Compact { display, .. } => (NotationKind::Compact, Some(*display)),
+        let notation = nf.notation;
+        let compact_display = match &nf.formatter {
+            Formatter::Standard(_) => None,
+            Formatter::Compact { display, .. } => Some(*display),
         };
 
         options.property(

@@ -39,22 +39,25 @@ use crate::{
 };
 
 use boa_gc::{Finalize, Trace};
-use icu_calendar::{Iso, preferences::CalendarAlgorithm};
+use icu_calendar::{Gregorian, Iso, preferences::CalendarAlgorithm};
 use icu_datetime::{
     DateTimeFormatter, DateTimeFormatterPreferences,
     fieldsets::{
         builder::{DateFields, FieldSetBuilder, ZoneStyle},
-        enums::CompositeFieldSet,
+        enums::{CompositeFieldSet, DateFieldSet},
     },
     input::{Date, DateTime, Time, TimeZone, UtcOffset},
     options::{Length, TimePrecision, YearStyle},
+    pattern::{DateTimePattern, FixedCalendarDateTimeNames, MonthNameLength, WeekdayNameLength},
     preferences::HourCycle as IcuHourCycle,
 };
 use icu_decimal::preferences::NumberingSystem;
 use icu_decimal::provider::DecimalSymbolsV1;
 use icu_locale::{Locale, extensions::unicode::Value};
+use icu_provider::buf::AsDeserializingBufferProvider;
 use icu_time::{ZonedDateTime, zone::IanaParser};
 use timezone_provider::provider::TimeZoneId;
+use writeable::TryWriteable;
 
 mod options;
 
@@ -85,6 +88,12 @@ pub(crate) struct DateTimeFormat {
     time_zone: FormatTimeZone,
     fieldset: CompositeFieldSet,
     formatter: DateTimeFormatter<CompositeFieldSet>,
+    /// The formatter of the time and what joins it to the date, when ICU4X cannot do both.
+    time: Option<(Box<DateTimeFormatter<CompositeFieldSet>>, String)>,
+    /// Only `dayPeriod` was asked for.
+    day_period_only: bool,
+    /// Midnight is hour 24.
+    h24: bool,
     /// The components asked for, or filled in by default, when no style was given.
     components: Vec<(&'static str, &'static str)>,
     bound_format: Option<JsFunction>,
@@ -418,7 +427,7 @@ impl DateTimeFormat {
             if let Some(hc) = &dtf.hour_cycle {
                 options.property(
                     js_string!("hourCycle"),
-                    js_string!(hc.as_str()),
+                    js_string!(if dtf.h24 { "h24" } else { hc.as_str() }),
                     Attribute::all(),
                 );
                 //h11/h12 -> true, h23/h24 -> false , because its h12 conversion time
@@ -617,20 +626,11 @@ pub(crate) fn create_date_time_format(
     let hour_12 = get_option::<bool>(&options, js_string!("hour12"), context)?;
 
     // { [[Key]]: "hc", [[Property]]: "hourCycle", [[Values]]: « "h11", "h12", "h23", "h24" » }
-    preferences.hour_cycle =
-        get_option::<options::HourCycle>(&options, js_string!("hourCycle"), context)?
-            .map(|hc| {
-                // Handle steps 3.a-c here
-                // c. If hour12 is not undefined, set options.[[hc]] to null.
-                if hour_12.is_some() {
-                    Ok(None)
-                } else {
-                    IcuHourCycle::try_from(hc).map(Some)
-                }
-            })
-            .transpose()
-            .map_err(|_icu4x_error| js_error!(RangeError: "unknown hour cycle"))?
-            .flatten();
+    // Handle steps 3.a-c here: c. If hour12 is not undefined, set options.[[hc]] to null.
+    let hour_cycle = get_option::<options::HourCycle>(&options, js_string!("hourCycle"), context)?
+        .filter(|_| hour_12.is_none());
+    let h24 = matches!(hour_cycle, Some(options::HourCycle::H24));
+    preferences.hour_cycle = hour_cycle.map(IcuHourCycle::try_from).transpose()?;
 
     let mut intl_options = IntlOptions {
         matcher,
@@ -769,7 +769,7 @@ pub(crate) fn create_date_time_format(
     let time_style = get_option::<TimeStyle>(&options, js_string!("timeStyle"), context)?;
     // 29. (deferred) Set dateTimeFormat.[[TimeStyle]] to timeStyle.
     // 30. If dateStyle is not undefined or timeStyle is not undefined, then
-    let fieldset = if date_style.is_some() || time_style.is_some() {
+    let (fieldset, time_fieldset) = if date_style.is_some() || time_style.is_some() {
         // a. If hasExplicitFormatComponents is true, then
         if format_options.has_explicit_format_components() {
             // i. Throw a TypeError exception.
@@ -795,7 +795,7 @@ pub(crate) fn create_date_time_format(
         // TODO (nekevss): Do we have access to the styles?
         // d. Let styles be resolvedLocaleData.[[styles]].[[<resolvedCalendar>]].
         // e. Let bestFormat be DateTimeStyleFormat(dateStyle, timeStyle, styles).
-        date_time_style_format(date_style, time_style)?
+        (date_time_style_format(date_style, time_style)?, None)
     // 31. Else,
     } else {
         // a. Let needDefaults be true.
@@ -834,6 +834,25 @@ pub(crate) fn create_date_time_format(
             }
         }
     };
+    // A time next to a date without a day is formatted on its own and joined to the date.
+    let time = match time_fieldset {
+        Some(time_fieldset) => {
+            let preferences = formatter_preferences(&resolved_locale, &requested);
+            let formatter = DateTimeFormatter::try_new_with_buffer_provider(
+                context.intl_provider().erased_provider(),
+                preferences,
+                time_fieldset,
+            )
+            .map_err(|e| {
+                JsNativeError::range().with_message(format!("failed to load formatter: {e}"))
+            })?;
+            Some((Box::new(formatter), date_time_glue(preferences, context)?))
+        }
+        None => None,
+    };
+
+    let day_period_only =
+        date_style.is_none() && time_style.is_none() && format_options.is_day_period_only();
     let components = if date_style.is_some() || time_style.is_some() {
         Vec::new()
     } else {
@@ -862,6 +881,9 @@ pub(crate) fn create_date_time_format(
         time_zone,
         fieldset,
         formatter,
+        time,
+        day_period_only,
+        h24,
         components,
         bound_format: None,
         resolved_options: None,
@@ -994,6 +1016,21 @@ fn format_timestamp_to_parts(
         zone: zone.with_offset(offset).at_date_time(dt),
     };
     let mut parts = record(&dtf.formatter.format(&zdt), "datetime");
+    if let Some((time, glue)) = &dtf.time {
+        parts.push(("literal", glue.clone()));
+        parts.extend(record(&time.format(&zdt), "datetime"));
+    }
+    // There is no format for the day period alone, so the hour is left out.
+    if dtf.day_period_only && parts.iter().any(|(kind, _)| *kind == "dayPeriod") {
+        parts.retain(|(kind, _)| *kind == "dayPeriod");
+    }
+    if dtf.h24 {
+        for (kind, value) in &mut parts {
+            if *kind == "hour" && value.chars().all(|c| c == '0') {
+                "24".clone_into(value);
+            }
+        }
+    }
 
     let asked = |property| dtf.components.iter().any(|(p, _)| *p == property);
     if (asked("minute") || asked("second")) && !asked("hour") {
@@ -1016,6 +1053,24 @@ fn format_timestamp_to_parts(
         }
     }
 
+    let asked_as = |property, width| dtf.components.contains(&(property, width));
+    if matches!(
+        dtf.calendar_algorithm,
+        None | Some(CalendarAlgorithm::Gregory | CalendarAlgorithm::Iso8601)
+    ) {
+        let date = zdt.date.to_calendar(Gregorian);
+        for (kind, value) in &mut parts {
+            if matches!(*kind, "month" | "weekday")
+                && asked_as(*kind, "narrow")
+                && let Some(name) = narrow_name(dtf, kind, &date, context)
+            {
+                *value = name;
+            }
+        }
+    }
+
+    pad_numeric_date(&dtf.locale, &dtf.components, &mut parts);
+
     // ICU4X has one length for all numbers; a width asked for is applied to the part.
     for (kind, value) in &mut parts {
         if dtf
@@ -1027,6 +1082,98 @@ fn format_timestamp_to_parts(
         }
     }
     Ok(parts)
+}
+
+/// The narrow name of the date's month or weekday.
+fn narrow_name(
+    dtf: &DateTimeFormat,
+    kind: &str,
+    date: &Date<Gregorian>,
+    context: &mut Context,
+) -> Option<String> {
+    let provider = context.intl_provider().erased_provider();
+    let preferences = DateTimeFormatterPreferences::from(&dtf.locale);
+    // Some languages capitalise a name that stands on its own.
+    let alone = dtf.components.len() == 1;
+    let mut names =
+        FixedCalendarDateTimeNames::<Gregorian, DateFieldSet>::try_new_with_buffer_provider(
+            provider,
+            preferences,
+        )
+        .ok()?;
+    let data = provider.as_deserializing();
+    let pattern = if kind == "month" {
+        let (length, pattern) = if alone {
+            (MonthNameLength::StandaloneNarrow, "LLLLL")
+        } else {
+            (MonthNameLength::Narrow, "MMMMM")
+        };
+        names.load_month_names(&data, length).ok()?;
+        pattern
+    } else {
+        let (length, pattern) = if alone {
+            (WeekdayNameLength::StandaloneNarrow, "ccccc")
+        } else {
+            (WeekdayNameLength::Narrow, "EEEEE")
+        };
+        names.load_weekday_names(&data, length).ok()?;
+        pattern
+    };
+    let pattern = DateTimePattern::try_from_pattern_str(pattern).ok()?;
+    let name = names.with_pattern_unchecked(&pattern).format(date);
+    Some(name.try_write_to_string().ok()?.into_owned())
+}
+
+/// ICU4X's short pattern stands in for CLDR's numeric date skeletons (`yMd`, `Md`, `yM`), which
+/// it does not have. These are the locales where the two pad the month or day differently.
+fn pad_numeric_date(
+    locale: &Locale,
+    components: &[(&'static str, &'static str)],
+    parts: &mut [TypedPart],
+) {
+    let numeric = |property| components.contains(&(property, "numeric"));
+    let has = |property| components.iter().any(|(p, _)| *p == property);
+    let region = locale.id.region.as_ref().map(|region| region.as_str());
+    let language = locale.id.language.as_str();
+    // A date with a month written as a word is not a numeric one.
+    if !numeric("month") && !components.contains(&("month", "2-digit")) {
+        return;
+    }
+    // The number of digits of the month and of the day.
+    let (month, day) = if has("year") && has("day") {
+        match (language, region) {
+            ("tr", _) | ("fr", Some("BE")) => (None, Some(2)),
+            ("de" | "nl" | "ja" | "cs" | "da" | "nb" | "et" | "id" | "vi" | "sl" | "ka", _)
+            | ("es", Some("MX" | "CO" | "PE"))
+            | ("en", Some("IN" | "IE" | "BE")) => (Some(1), Some(1)),
+            ("pl" | "lv", _) => (None, Some(1)),
+            ("ms", _) => (Some(1), None),
+            _ => return,
+        }
+    } else if has("day") {
+        match language {
+            "tr" | "de" | "sv" => (Some(1), Some(1)),
+            _ => return,
+        }
+    } else if has("year") && language == "de" {
+        (Some(1), None)
+    } else {
+        return;
+    };
+    for (kind, value) in parts {
+        let width = match *kind {
+            "month" if numeric("month") => month,
+            "day" if numeric("day") => day,
+            _ => None,
+        };
+        match width {
+            Some(2) => set_two_digits(kind, value),
+            Some(_) if value.len() == 2 && value.starts_with('0') => {
+                value.remove(0);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// ICU4X has no time without an hour, so it is taken out of the text, with the day period.
@@ -1103,7 +1250,37 @@ fn date_time_style_format(
         .map_err(|e| JsNativeError::range().with_message(e.to_string()).into())
 }
 
-fn best_fit_date_time_format(format_options: &FormatOptions) -> JsResult<CompositeFieldSet> {
+/// The text a locale puts between a date and a time.
+fn date_time_glue(
+    preferences: DateTimeFormatterPreferences,
+    context: &mut Context,
+) -> JsResult<String> {
+    let fieldset = date_time_style_format(Some(DateStyle::Short), Some(TimeStyle::Short))?;
+    let formatter = DateTimeFormatter::try_new_with_buffer_provider(
+        context.intl_provider().erased_provider(),
+        preferences,
+        fieldset,
+    )
+    .map_err(|e| JsNativeError::range().with_message(format!("failed to load formatter: {e}")))?;
+    let dt = ToLocalTime::from_local_epoch_milliseconds(0.0)?.to_formattable_datetime()?;
+    let zdt = ZonedDateTime {
+        date: dt.date,
+        time: dt.time,
+        zone: TimeZone::UNKNOWN.with_offset(None).at_date_time(dt),
+    };
+    let parts = record(&formatter.format(&zdt), "datetime");
+    let is_time = |kind: &str| matches!(kind, "hour" | "dayPeriod");
+    let start = parts.iter().position(|(kind, _)| is_time(kind));
+    Ok(start
+        .and_then(|at| parts.get(at.checked_sub(1)?))
+        .filter(|(kind, _)| *kind == "literal")
+        .map_or_else(|| " ".to_owned(), |(_, text)| text.clone()))
+}
+
+/// The field set for the components, and one for the time and zone if they cannot be part of it.
+fn best_fit_date_time_format(
+    format_options: &FormatOptions,
+) -> JsResult<(CompositeFieldSet, Option<CompositeFieldSet>)> {
     let mut builder = FieldSetBuilder::default();
     builder.length = format_options.to_length();
     builder.date_fields = format_options.to_date_fields();
@@ -1113,9 +1290,33 @@ fn best_fit_date_time_format(format_options: &FormatOptions) -> JsResult<Composi
     if format_options.has_year() {
         builder.year_style = Some(YearStyle::Full);
     }
-    builder
-        .build_composite()
-        .map_err(|e| JsNativeError::range().with_message(e.to_string()).into())
+    let build = |builder: FieldSetBuilder| {
+        builder
+            .build_composite()
+            .map_err(|e| JsNativeError::range().with_message(e.to_string()))
+    };
+    // `dayPeriod` alone names no field ICU4X knows.
+    if builder.date_fields.is_none() && builder.time_precision.is_none() {
+        builder.time_precision = Some(TimePrecision::Hour);
+    }
+    match build(builder.clone()) {
+        Ok(fieldset) => Ok((fieldset, None)),
+        Err(_)
+            if builder.date_fields.is_some()
+                && (builder.time_precision.is_some() || builder.zone_style.is_some()) =>
+        {
+            let mut time = builder.clone();
+            time.date_fields = None;
+            time.year_style = None;
+            if time.time_precision.is_none() {
+                time.length = None;
+            }
+            builder.time_precision = None;
+            builder.zone_style = None;
+            Ok((build(builder)?, Some(build(time)?)))
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Identifies a specific category of date-time components.

@@ -2009,11 +2009,192 @@ fn intl_numbers() {
             "types(new Intl.NumberFormat('tr-TR', { notation: 'compact' }).formatToParts(-1500))",
             "minusSign=-|integer=1|decimal=,|fraction=5|literal=\u{a0}|compact=B",
         ),
-        // Not supported: an error rather than a number without its unit or exponent.
         (
-            "[{ style: 'unit', unit: 'byte' }, { notation: 'scientific' }].map(o => { \
-             try { return num('en', o, 1) } catch (e) { return e.name } }).join()",
-            "RangeError,RangeError",
+            "try { num('en', { style: 'unit', unit: 'furlong' }, 1) } catch (e) { e.name }",
+            "RangeError",
+        ),
+    ]);
+}
+
+#[test]
+fn intl_compact_money_and_percent() {
+    expect(&[
+        (
+            "[1234, 12345, 5.25, -1500].map(v => num('en-US', \
+             { style: 'currency', currency: 'USD', notation: 'compact' }, v)).join(' ')",
+            "$1.2K $12K $5.3 -$1.5K",
+        ),
+        (
+            "num('de-DE', { style: 'currency', currency: 'EUR', notation: 'compact' }, 1234567)",
+            "1,2\u{a0}Mio.\u{a0}€",
+        ),
+        (
+            "num('en-US', { style: 'percent', notation: 'compact' }, 12.34)",
+            "1.2K%",
+        ),
+    ]);
+}
+
+#[test]
+fn intl_units() {
+    expect(&[
+        (
+            "var unit = (l, u, d, v = 5) => num(l, { style: 'unit', unit: u, unitDisplay: d }, v); \
+             ['short', 'narrow', 'long'].map(d => unit('en-US', 'kilometer-per-hour', d)).join(';')",
+            "5 km/h;5km/h;5 kilometers per hour",
+        ),
+        (
+            "['byte', 'megabyte', 'celsius', 'percent', 'mile-per-hour', 'hour']\
+             .map(u => unit('en-US', u)).join(';')",
+            "5 byte;5 MB;5°C;5%;5 mph;5 hr",
+        ),
+        (
+            "[1, 2].map(v => unit('en', 'byte', 'long', v) + ' ' + unit('en', 'hour', 'long', v))\
+             .join()",
+            "1 byte 1 hour,2 bytes 2 hours",
+        ),
+        (
+            "['meter', 'liter', 'fahrenheit', 'megabit-per-second']\
+             .map(u => unit('en', u, 'long')).join(';')",
+            "5 meters;5 liters;5 degrees Fahrenheit;5 megabits per second",
+        ),
+        (
+            "['celsius', 'kilometer-per-hour', 'percent'].map(u => unit('tr-TR', u, 'long'))\
+             .join(';')",
+            "5 santigrat derece;saatte 5 kilometre;yüzde 5",
+        ),
+        (
+            "unit('de-DE', 'kilometer-per-hour', 'long')",
+            "5 Kilometer pro Stunde",
+        ),
+        (
+            "types(new Intl.NumberFormat('en', { style: 'unit', unit: 'kilobyte' })\
+             .formatToParts(-1234.5))",
+            "minusSign=-|integer=1|group=,|integer=234|decimal=.|fraction=5|literal= |unit=kB",
+        ),
+    ]);
+}
+
+#[test]
+fn intl_exponents() {
+    expect(&[
+        (
+            "[12345, 0.000123, 0, -5, 999999].map(v => num('en-US', { notation: 'scientific' }, v))\
+             .join(' ')",
+            "1.235E4 1.23E-4 0E0 -5E0 1E6",
+        ),
+        (
+            "[12345, 0.000123].map(v => num('en-US', { notation: 'engineering' }, v)).join(' ')",
+            "12.345E3 123E-6",
+        ),
+        ("num('de-DE', { notation: 'scientific' }, 12345)", "1,235E4"),
+        (
+            "types(new Intl.NumberFormat('en', { notation: 'scientific' }).formatToParts(-0.000123))",
+            "minusSign=-|integer=1|decimal=.|fraction=23|exponentSeparator=E|exponentMinusSign=-|\
+             exponentInteger=4",
+        ),
+    ]);
+}
+
+#[test]
+fn intl_date_options_do_not_throw() {
+    expect(&[
+        (
+            "var bad = [], o = { era: 'short', year: 'numeric', month: 'long', day: 'numeric', \
+             weekday: 'long', dayPeriod: 'short', hour: 'numeric', minute: '2-digit', \
+             second: '2-digit', fractionalSecondDigits: 2, timeZoneName: 'short' }; \
+             const keys = Object.keys(o); \
+             for (let m = 0; m < 1 << keys.length; m++) { \
+               const some = Object.fromEntries(keys.filter((k, i) => m >> i & 1).map(k => [k, o[k]])); \
+               try { new Intl.DateTimeFormat('en', some).format(0) } \
+               catch (e) { bad.push(Object.keys(some).join('+')) } \
+             } bad.slice(0, 5).join()",
+            "",
+        ),
+        (
+            "both('en-US', { year: 'numeric', hour: 'numeric' })",
+            "2024, 3\u{202f}PM",
+        ),
+        (
+            "both('tr-TR', { month: 'long', hour: '2-digit', minute: '2-digit' })",
+            "Ocak 15:04",
+        ),
+        (
+            "new Intl.DateTimeFormat('en', { timeZone: 'UTC', hour: '2-digit', hourCycle: 'h24' })\
+             .format(0)",
+            "24",
+        ),
+        ("time('en-US', { dayPeriod: 'short' })", "PM"),
+    ]);
+}
+
+#[test]
+fn intl_numeric_dates_follow_cldr() {
+    expect(&[
+        (
+            "['tr-TR', 'de-DE', 'en-GB', 'fr-FR', 'en-US', 'sv-SE']\
+             .map(l => new Date(d).toLocaleDateString(l, utc)).join(' ')",
+            "05.01.2024 5.1.2024 05/01/2024 05/01/2024 1/5/2024 2024-01-05",
+        ),
+        (
+            "['nl-NL', 'de-AT', 'pl-PL', 'ja-JP', 'da-DK', 'es-MX', 'en-IN']\
+             .map(l => date(l, {})).join(' ')",
+            "5-1-2024 5.1.2024 5.01.2024 2024/1/5 5.1.2024 5/1/2024 5/1/2024",
+        ),
+        (
+            "['en-IE', 'en-BE', 'es-CO', 'es-PE', 'fr-BE'].map(l => date(l, {})).join(' ')",
+            "5/1/2024 5/1/2024 5/1/2024 5/1/2024 05/01/2024",
+        ),
+        (
+            "var numbers = { year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', \
+             minute: '2-digit' }; ['tr-TR', 'de-DE'].map(l => date(l, numbers)).join(' | ')",
+            "05.01.2024 15:04 | 5.1.2024, 15:04",
+        ),
+        (
+            "['tr-TR', 'de-DE', 'sv-SE', 'en-US']\
+             .map(l => date(l, { month: 'numeric', day: 'numeric' })).join(' ')",
+            "5/1 5.1. 5/1 1/5",
+        ),
+        (
+            "['tr-TR', 'de-DE', 'en-US']\
+             .map(l => date(l, { month: '2-digit', day: '2-digit' })).join(' ')",
+            "05/01 05.01. 01/05",
+        ),
+        (
+            "date('de-DE', { year: 'numeric', month: '2-digit', day: '2-digit' })",
+            "05.01.2024",
+        ),
+        (
+            "['tr-TR', 'de-DE', 'en-GB', 'fr-FR', 'en-US', 'sv-SE']\
+             .map(l => date(l, { day: 'numeric', month: 'long', year: 'numeric' })).join(', ')",
+            "5 Ocak 2024, 5. Januar 2024, 5 January 2024, 5 janvier 2024, January 5, 2024, \
+             5 januari 2024",
+        ),
+    ]);
+}
+
+#[test]
+fn intl_narrow_names() {
+    expect(&[
+        (
+            "['en', 'tr', 'de', 'fr'].map(l => date(l, { month: 'narrow' }) + \
+             date(l, { weekday: 'narrow' })).join(' ')",
+            "JF OC JF JV",
+        ),
+        ("date('ja', { weekday: 'narrow' })", "\u{91d1}"),
+        (
+            "date('pl', { month: 'narrow' }) + date('pl', { weekday: 'narrow' })",
+            "SP",
+        ),
+        (
+            "['en', 'de'].map(l => date(l, { month: 'narrow', day: 'numeric', year: 'numeric' }))\
+             .join(' | ')",
+            "J 5, 2024 | 5. J 2024",
+        ),
+        (
+            "var f = new Intl.DateTimeFormat('en', { weekday: 'narrow', timeZone: 'UTC' }); \
+             f.resolvedOptions().weekday + ' ' + types(f.formatToParts(d))",
+            "narrow weekday=F",
         ),
     ]);
 }
