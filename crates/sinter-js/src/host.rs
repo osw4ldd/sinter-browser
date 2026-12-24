@@ -10,12 +10,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use boa_engine::builtins::object::OrdinaryObject;
 use boa_engine::object::FunctionObjectBuilder;
 use boa_engine::object::builtins::JsFunction;
 use boa_engine::property::PropertyDescriptor;
 use boa_engine::{
-    Context, JsArgs, JsError, JsNativeError, JsObject, JsResult, JsString, JsSymbol, JsValue,
-    NativeFunction,
+    Context, Finalize, JsArgs, JsData, JsError, JsNativeError, JsObject, JsResult, JsString,
+    JsSymbol, JsValue, NativeFunction, Trace,
 };
 use sinter_dom::{Document, NodeId};
 use url::Url;
@@ -65,8 +66,7 @@ impl Timer {
 pub(crate) struct Host {
     /// The page's DOM, swapped in for the duration of each entry into the realm.
     pub doc: Document,
-    /// Hidden property holding a wrapper's node id (or other internal data).
-    pub node_key: JsSymbol,
+    /// Hidden property holding internal data.
     pub data_key: JsSymbol,
     pub stop_key: JsSymbol,
     pub wrappers: HashMap<NodeId, JsObject>,
@@ -358,11 +358,21 @@ pub(crate) fn define_hidden(ctx: &mut Context, obj: &JsObject, key: JsSymbol, va
     .expect("define hidden on fresh object");
 }
 
-/// Plain object with the given prototype.
+/// Plain object with the given prototype. Objects of one prototype share a shape, without which
+/// the engine could not cache any property access on them.
 pub(crate) fn object_with_proto(ctx: &mut Context, proto: &JsObject) -> JsObject {
-    let obj = JsObject::with_object_proto(ctx.intrinsics());
-    obj.set_prototype(Some(proto.clone()));
-    obj
+    JsObject::from_proto_and_data_with_shared_shape(ctx.root_shape(), proto.clone(), OrdinaryObject)
+        .upcast()
+}
+
+/// Native data of the objects that stand for a node: wrappers, style declarations, class lists.
+#[derive(Debug, Trace, Finalize, JsData)]
+struct NodeRef(#[unsafe_ignore_trace] NodeId);
+
+/// Object of `proto` bound to node `id`.
+pub(crate) fn bound(ctx: &mut Context, proto: &JsObject, id: NodeId) -> JsObject {
+    JsObject::from_proto_and_data_with_shared_shape(ctx.root_shape(), proto.clone(), NodeRef(id))
+        .upcast()
 }
 
 /// JS wrapper for a node; the same object is returned for the same node.
@@ -371,18 +381,16 @@ pub(crate) fn wrap(ctx: &mut Context, id: NodeId) -> JsValue {
     if let Some(o) = h.borrow().wrappers.get(&id) {
         return o.clone().into();
     }
-    let (proto, key) = {
+    let proto = {
         let h = h.borrow();
         let p = h.protos.as_ref().expect("protos initialized");
-        let proto = if id == NodeId::ROOT {
+        if id == NodeId::ROOT {
             p.interfaces.named("HTMLDocument")
         } else {
             p.interfaces.of(&h.doc, id)
-        };
-        (proto, h.node_key.clone())
+        }
     };
-    let obj = object_with_proto(ctx, &proto);
-    define_hidden(ctx, &obj, key, JsValue::from(id.raw()));
+    let obj = bound(ctx, &proto, id);
     h.borrow_mut().wrappers.insert(id, obj.clone());
     obj.into()
 }
@@ -393,10 +401,8 @@ pub(crate) fn wrap_opt(ctx: &mut Context, id: Option<NodeId>) -> JsValue {
 
 /// Node behind a wrapper (or a style/classList object bound to one).
 pub(crate) fn node_of(ctx: &mut Context, v: &JsValue) -> Option<NodeId> {
-    let obj = v.as_object()?;
-    let key = host(ctx).borrow().node_key.clone();
-    let raw = obj.get(key, ctx).ok()?.as_number()?;
-    with_doc(ctx, |d| d.node_id(raw as u32))
+    let id = v.as_object()?.downcast_ref::<NodeRef>()?.0;
+    with_doc(ctx, |d| d.node_id(id.raw()))
 }
 
 pub(crate) fn this_node(ctx: &mut Context, this: &JsValue) -> JsResult<NodeId> {

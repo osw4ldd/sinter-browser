@@ -1830,3 +1830,185 @@ fn scripts_move_the_focus() {
          focus b,focusin b,blur b,focusout b"
     );
 }
+
+/// Runs `body` with an array `out` and returns it joined.
+fn collect(html: &str, body: &str) -> String {
+    let (mut r, mut d) = realm(html);
+    ev(
+        &mut r,
+        &mut d,
+        &format!("(() => {{ const out = []; {body}; return out.join() }})()"),
+    )
+}
+
+#[test]
+fn only_wrappers_stand_for_nodes() {
+    let got = collect(
+        "<p id=p class=c>x</p>",
+        "const p = document.getElementById('p');
+         const fails = f => { try { f(); return 'no' } catch (e) { return e.name } };
+         const tag = Object.getOwnPropertyDescriptor(Element.prototype, 'tagName').get;
+         out.push(tag.call(p), fails(() => tag.call({})), fails(() => tag.call(Object.create(p))));
+         out.push(Object.getOwnPropertySymbols(p).length, Reflect.ownKeys(p).length);
+         const copy = Object.assign({}, p); out.push(fails(() => tag.call(copy)));
+         p.style.color = 'red'; out.push(p.style.color, p.classList.contains('c'));
+         out.push(Object.getPrototypeOf(p) === HTMLParagraphElement.prototype)",
+    );
+    assert_eq!(got, "P,TypeError,TypeError,0,0,TypeError,red,true,true");
+}
+
+#[test]
+fn properties_of_wrappers_follow_their_prototypes() {
+    // The accesses in the functions below meet many wrappers, so that caches hold their results.
+    let got = collect(
+        "<p></p><p></p><p></p><div></div>",
+        "const [a, b, c] = document.querySelectorAll('p'), div = document.querySelector('div');
+         const read = x => x.extra, tag = x => x.tagName;
+         for (const x of [a, b, c, div, a]) out.push(read(x), tag(x));
+         a.extra = 1; out.push(read(a), read(b));
+         HTMLParagraphElement.prototype.other = 0;
+         HTMLParagraphElement.prototype.extra = 2; out.push(read(a), read(b), read(div));
+         delete HTMLParagraphElement.prototype.other; out.push(read(b));
+         Element.prototype.extra = 3; out.push(read(b), read(div));
+         delete HTMLParagraphElement.prototype.extra; out.push(read(b), read(a));
+         delete a.extra; out.push(read(a));
+         Object.setPrototypeOf(c, { extra: 4 }); out.push(read(c), tag(c), read(b));
+         Object.defineProperty(b, 'tagName', { value: 'own' }); out.push(tag(b), tag(a))",
+    );
+    assert_eq!(got, ",P,,P,,P,,DIV,,P,1,,1,2,,2,2,3,3,1,3,4,,3,own,P");
+}
+
+#[test]
+fn remembered_additions_notice_changes() {
+    let got = collect(
+        "",
+        "const put = (o, v) => { 'use strict'; o.x = v; return o };
+         const fresh = () => ({ a: 0 });
+         const tryPut = o => { try { put(o, 9); return 'x' in o ? o.x : 'none' }
+                               catch (e) { return e.name } };
+         for (let i = 0; i < 4; i++) out.push(put(fresh(), i).x);
+         out.push(tryPut(Object.preventExtensions(fresh())), tryPut(Object.freeze(fresh())));
+         let trapped = 0;
+         const proxy = new Proxy(fresh(), { set() { trapped++; return true } });
+         out.push(tryPut(proxy), trapped);
+         const child = Object.create(proxy); put(child, 1); out.push(trapped, Object.hasOwn(child, 'x'));
+         out.push(JSON.stringify(put(put(fresh(), 5), 6)));
+         // Now something further up the chain has a say.
+         Object.defineProperty(Object.prototype, 'x',
+           { set(v) { this.seen = v }, get() { return 'got' }, configurable: true });
+         out.push(tryPut(fresh()), put(fresh(), 8).seen);
+         Object.defineProperty(Object.prototype, 'x', { value: 7, writable: false });
+         out.push(tryPut(fresh()));
+         delete Object.prototype.x; out.push(tryPut(fresh()));
+         Object.prototype.x = 'default';
+         for (let i = 0; i < 3; i++) out.push(put(fresh(), i).x);
+         out.push(Object.keys(put(fresh(), 1)).join('+'));
+         Object.defineProperty(Object.prototype, 'x', { writable: false }); out.push(tryPut(fresh()));
+         delete Object.prototype.x",
+    );
+    assert_eq!(
+        got,
+        "0,1,2,3,TypeError,TypeError,none,1,2,false,{\"a\":0,\"x\":6},got,8,TypeError,9,\
+         0,1,2,a+x,TypeError"
+    );
+}
+
+#[test]
+fn accesses_that_see_many_shapes_write_the_right_object() {
+    let got = collect(
+        "",
+        "const put = (o, v) => { o.x = v };
+         const all = [];
+         for (let i = 0; i < 12; i++) { const o = { ['k' + i]: i, x: -1 }; all.push(o) }
+         for (let round = 0; round < 3; round++) all.forEach((o, i) => put(o, round * 100 + i));
+         out.push(all.map(o => o.x).join('+'));
+         const fixed = Object.freeze({ k0: 0, x: -1 }); put(fixed, 5); out.push(fixed.x);
+         // Writing through `super` changes the receiver, not the object searched.
+         class A {} class B extends A { set(v) { super.y = v } }
+         const b = new B; for (let i = 0; i < 3; i++) b.set(i);
+         out.push(b.y, Object.hasOwn(b, 'y'), 'y' in A.prototype);
+         for (let i = 0; i < 3; i++) { const n = new B; n.set(i); out.push(n.y) }",
+    );
+    assert_eq!(
+        got,
+        "200+201+202+203+204+205+206+207+208+209+210+211,-1,2,true,false,0,1,2"
+    );
+}
+
+#[test]
+fn literals_and_class_fields_define_their_own_properties() {
+    let got = collect(
+        "",
+        "Object.defineProperty(Object.prototype, 'q', { set() { out.push('setter') }, configurable: true });
+         const make = v => ({ q: v, r: v, q: v + 1, 0: v });
+         for (let i = 0; i < 3; i++) out.push(JSON.stringify(make(i)));
+         delete Object.prototype.q;
+         class Sealed { constructor() { return Object.preventExtensions({}) } }
+         class F extends Sealed { q = 1 }
+         class G { q = 1; r = 2 }
+         for (let i = 0; i < 3; i++) out.push(Object.keys(new G).join('+'));
+         for (let i = 0; i < 2; i++) try { new F; out.push('no') } catch (e) { out.push(e.name) }",
+    );
+    assert_eq!(
+        got,
+        "{\"0\":0,\"q\":1,\"r\":0},{\"0\":1,\"q\":2,\"r\":1},{\"0\":2,\"q\":3,\"r\":2},\
+         q+r,q+r,q+r,TypeError,TypeError"
+    );
+}
+
+#[test]
+fn integral_numbers_are_index_keys() {
+    let got = collect(
+        "",
+        "const a = [10, 20, 30], o = { '-1': 'm', '1.5': 'h', '4294967295': 'max', '1e+21': 'e',
+           NaN: 'n', Infinity: 'i' };
+         out.push(a[4 / 2], a[-0], a[Math.floor(1.7)], a[0.5]);
+         out.push(o[-2 / 2], o[3 / 2], o[2 ** 32 - 1], o[1e21], o[0 / 0], o[1 / 0]);
+         a[6 / 2] = 40; out.push(a.length, Object.keys({ [8 / 2]: 1, [2 ** 32]: 1, [-0]: 1 }).join('+'))",
+    );
+    assert_eq!(got, "30,10,20,,m,h,max,e,n,i,4,0+4+4294967296");
+}
+
+#[test]
+fn for_in_lists_each_key_once() {
+    let got = collect(
+        "",
+        "const keys = o => { const k = []; for (const x in o) k.push(x); return k.join('+') };
+         const base = { a: 1, b: 2, c: 3 }, o = Object.create(base, {
+           b: { value: 0, enumerable: false }, d: { value: 0, enumerable: true } });
+         o.a = 5; o[1] = 0; out.push(keys(o), keys([7, 8]), keys('ab'), keys(null));
+         // A hidden property of one prototype hides that of the next.
+         const mid = Object.create(base, { c: { value: 0, enumerable: false } });
+         out.push(keys(Object.create(mid)));
+         const gone = { x: 1, y: 2, z: 3 }, seen = [];
+         for (const k in gone) { seen.push(k); delete gone.y } out.push(seen.join('+'));
+         const asked = [];
+         const proxy = new Proxy({ a: 1, e: 1 }, { getOwnPropertyDescriptor(t, k) {
+           asked.push(k); return Reflect.getOwnPropertyDescriptor(t, k) } });
+         out.push(keys(Object.create(proxy, { a: { value: 1, enumerable: true } })), asked.join('+'))",
+    );
+    assert_eq!(got, "1+d+a+c,0+1,0+1,,a+b,x+z,a+e,e");
+}
+
+#[test]
+fn names_added_and_deleted_by_eval_are_found() {
+    let got = collect(
+        "",
+        "const run = new Function('code', 'after', `
+           return (function (p) {
+             var inner = () => typeof v;
+             eval(code);
+             var first = inner(), gone = eval(after);
+             return [first, gone, inner(), delete p, p].join('/');
+           })('p')`);
+         out.push(run('var v = 1', 'delete v'), run('', 'delete p'));
+         out.push(run('var v = 1', 'delete v; var v = \"s\"; delete v; var v = \"t\"; v'));
+         const many = new Function('a', 'b', 'c', 'd', 'e', 'f', 'g', 'return arguments.length + g');
+         out.push(many(1, 2, 3, 4, 5, 6, 7), Math.max(1, 9, 3, 4, 5, 6, 7, 8), Math.max())",
+    );
+    assert_eq!(
+        got,
+        "number/true/undefined/false/p,undefined/false/undefined/false/p,\
+         number/t/string/false/p,14,9,-Infinity"
+    );
+}
