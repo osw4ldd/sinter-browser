@@ -1,6 +1,6 @@
 # Plan: missing web features and the speed of YouTube's watch page
 
-Status: plan, nothing built yet. Written 24 December 2026.
+Status: first steps started. Written 24 December 2026.
 
 ## Why
 
@@ -43,7 +43,7 @@ Watch page, one run of 85 s: 69 s of script.
 | A4 Canvas: text | `fillText`, `strokeText`, `measureText` with the page's fonts, using glyph outlines from DirectWrite | Text matches the page's own text in size and position | Medium |
 | A5 Transforms and animations | CSS `transform`, transitions, `@keyframes`, `element.animate()` | Moves and fades run at the display's rate without a new layout per frame | Large |
 | A6 Streaming video | Steps V1 to V3 of the video plan | As written there | Large |
-| A7 WebGL | Needs a decision first: the usual library (ANGLE) is C++, and the Rust way (`wgpu`) does not accept WebGL 1 shaders as they are | Decision written down | Very large |
+| A7 WebGL | Shader translator: ANGLE's Rust part plus a front end of our own, or all our own; drawing through `wgpu`. Limits on memory and time, because sites send programs to the graphics card | Decision written down, then the Khronos conformance tests | Very large |
 
 ## Part B: speed of the watch page
 
@@ -57,18 +57,53 @@ Watch page, one run of 85 s: 69 s of script.
 Aim: the check ends within 30 s, before the first minute of video data runs out. Today: 55 s.
 Interpreters have limits; without a JIT YouTube will stay slower than in other browsers.
 
+## Found on 24 December
+
+- **WebGL shaders.** ANGLE, the usual library, now has a large part of its shader translator in
+  Rust, with output for `wgpu`'s language (BSD-3-Clause). The part that reads WebGL's shader
+  language still appears to be C++. A7 is therefore smaller than thought, if that code builds on
+  its own, which is not tried yet.
+- **Another JavaScript engine.** [jsc-rs](https://github.com/project-oxreact/jsc-rs) ports Safari's
+  engine to Rust and reports speeds close to the original. It is no candidate today: its authors
+  allow only trusted scripts, its compiler to machine code runs on Linux only, it is eleven days
+  old, and parts taken from WebKit keep their own licences, which have to be checked against
+  MIT/Apache-2.0. Its interpreter's speed on Windows is worth one measurement, because it tells
+  how much an interpreter can still gain over boa.
+
+## YouTube
+
+Playing YouTube videos needs three things, and only the first two are in our hands:
+
+1. The check has to end in time: part B.
+2. Streaming video has to work: A6, useful for other sites in any case.
+3. YouTube has to accept the answer. This is unknown until it is tried.
+
+| Result of the test after steps 1, 3 and 4 below | What follows |
+|---|---|
+| YouTube keeps sending video after the first minute | A6 next, then V4 to V6 of the video plan |
+| Refused, but the answer changed | Compare which step changed it, continue in the order below |
+| Refused as today | Videos get a button that opens them in the default browser; A6 for other sites |
+
 ## Order
 
-1. **A1**, the smallest step with a certain gain.
-2. **B1**, so that the work on speed rests on numbers.
-3. **A2, A3, A4**: canvas. The drawing core has no ties to the rest and can be written at the same
-   time as B2.
-4. **B2, B3**.
+1. **A1** `Intl`, **A2** the canvas core and **B1** the profile, at the same time: they touch
+   different files.
+2. **B2**, with the numbers from B1.
+3. **A3, A4**: canvas in pages.
+4. **B3**, **B4**.
 5. Then a new decision: A5, A6 or A7.
-
-**YouTube is tried again after steps 1, 3 and 4** with the test that leaves the page alone. If the
-answer changes, streaming video (A6) comes next. If it does not, A6 is still useful for other
-sites, and YouTube videos get a button that opens them in the default browser.
 
 Every step ends with clippy, all tests, `cargo deny`, a comparison of six sites pixel by pixel, and
 a commit.
+
+## Who does what
+
+Each piece of work is done on a branch of its own. The lead reviews it, runs all checks again on
+the merged result and only then puts it on `main`.
+
+| Work | Branch may change |
+|---|---|
+| Lead: plan, review, merging, sites and YouTube tests | everything |
+| `Intl` (A1) | `sinter-js/Cargo.toml`, `vendor/boa_engine/src/builtins/intl`, tests |
+| Canvas core (A2) | the new crate `sinter-canvas` only |
+| Speed (B1, B2, later B3) | `sinter-js` DOM code, `sinter-dom`, `vendor/boa_engine` outside `intl` |
