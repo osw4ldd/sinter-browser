@@ -62,8 +62,15 @@ Sinter builds with `intl_bundled`. Changes to `builtins/intl` and what it needs:
   `timeZoneName` name the zone; `timeZone` resolves to the IANA name (was ICU's short code);
   `resolvedOptions` lists the components; `formatToParts`.
 - `NumberFormat`: percent (printed `0`) and currency (threw) work; `NaN` and infinities format;
-  `formatToParts`. The unit style and scientific and engineering notation, which were ignored,
-  throw a `RangeError`, as does compact notation with percent or currency.
+  `formatToParts`, also for compact money and percentages (the compact number between the
+  affixes, without the currency's own fraction digits) and for scientific and engineering
+  notation.
+- `number_format/units.rs`: the unit style. ICU4X names the units of time; the others come from a
+  table: CLDR's international symbols, with long names in English, German and Turkish (other
+  languages get the symbol). Only hours, kilometres per hour and miles per hour are special in
+  compounds.
+- No option ECMA-402 allows throws: a date with a time (or zone name) that ICU4X cannot format
+  together is formatted in two halves; `h24` writes midnight as 24; `dayPeriod` alone works.
 - `relative_time_format`: new, with `context/intrinsics.rs` and `builtins/mod.rs`.
 - `parts.rs`: what the `formatToParts` methods share.
 - `Array` and typed array `toLocaleString` join with `,`, as other browsers do.

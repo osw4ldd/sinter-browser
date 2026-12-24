@@ -59,9 +59,8 @@ impl TryFrom<HourCycle> for IcuHourCycle {
             HourCycle::H11 => Ok(IcuHourCycle::H11),
             HourCycle::H12 => Ok(IcuHourCycle::H12),
             HourCycle::H23 => Ok(IcuHourCycle::H23),
-            // TODO: Work on support for H24, potentially remove depending on fate
-            // of H24 option.
-            HourCycle::H24 => Err(js_error!(RangeError: "h24 not currently supported.")),
+            // ICU4X has no H24: it formats as H23 and the caller writes midnight as 24.
+            HourCycle::H24 => Ok(IcuHourCycle::H23),
         }
     }
 }
@@ -261,6 +260,13 @@ impl FormatOptions {
             return false;
         }
         true
+    }
+
+    pub(super) fn is_day_period_only(&self) -> bool {
+        self.day_period.is_some()
+            && !self.has_year()
+            && self.to_date_fields().is_none()
+            && self.to_time_fields().is_none()
     }
 
     pub(super) fn has_year(&self) -> bool {
