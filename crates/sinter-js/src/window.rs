@@ -9,8 +9,8 @@ use boa_engine::{Context, JsArgs, JsObject, JsResult, JsString, JsValue, NativeF
 
 use crate::events;
 use crate::host::{
-    Timer, arg_string, arg_string_or_empty, define_accessor, define_fn, define_value, host, js_str,
-    log, resolve_url, type_error,
+    Idle, Timer, arg_string, arg_string_or_empty, define_accessor, define_fn, define_value, host,
+    js_str, log, resolve_url, type_error,
 };
 
 fn global_value(ctx: &mut Context, name: &str, v: JsValue) {
@@ -181,9 +181,80 @@ fn add_timer(ctx: &mut Context, args: &[JsValue], repeat: bool, min_ms: f64) -> 
             callback,
             args: args.iter().skip(2).cloned().collect(),
             nesting,
+            idle: None,
         },
     );
     Ok(id.into())
+}
+
+/// How long an idle period lasts at most (Cooperative Scheduling, §5.1).
+const IDLE_PERIOD: Duration = Duration::from_millis(50);
+
+/// `requestIdleCallback()`: runs when no timer is due, or once the `timeout` option
+/// has passed. A callback that asks again from inside one waits for the next period.
+fn add_idle_callback(ctx: &mut Context, args: &[JsValue]) -> JsResult<JsValue> {
+    let callback = args.get_or_undefined(0).clone();
+    if callback.as_callable().is_none() {
+        return Err(type_error("requestIdleCallback needs a function"));
+    }
+    let timeout = match args.get_or_undefined(1).as_object() {
+        Some(options) => options
+            .get(boa_engine::js_string!("timeout"), ctx)?
+            .to_number(ctx)?,
+        None => 0.0,
+    };
+    let now = Instant::now();
+    let timeout = (timeout > 0.0 && timeout.is_finite())
+        .then(|| now + Duration::from_secs_f64((timeout / 1000.0).min(86_400.0)));
+    let h = host(ctx);
+    let mut h = h.borrow_mut();
+    let next_period = if h.in_idle_callback {
+        now + IDLE_PERIOD
+    } else {
+        now
+    };
+    h.next_timer += 1;
+    let id = h.next_timer;
+    h.timers.insert(
+        id,
+        Timer {
+            due: timeout.map_or(next_period, |t| t.min(next_period)),
+            every: None,
+            callback,
+            args: Vec::new(),
+            nesting: 0,
+            idle: Some(Idle { timeout }),
+        },
+    );
+    Ok(id.into())
+}
+
+/// The `IdleDeadline` passed to an idle callback that starts now.
+pub(crate) fn idle_deadline(ctx: &mut Context, idle: Idle) -> JsValue {
+    let now = Instant::now();
+    let timed_out = idle.timeout.is_some_and(|t| t <= now);
+    let end = if timed_out {
+        now
+    } else {
+        let h = host(ctx);
+        let h = h.borrow();
+        let timer = h.timers.values().filter(|t| t.idle.is_none());
+        let next = timer.map(|t| t.due).min();
+        next.map_or(now + IDLE_PERIOD, |t| t.min(now + IDLE_PERIOD))
+    };
+    let remaining = NativeFunction::from_copy_closure(move |_, _, _| {
+        let left = end.saturating_duration_since(Instant::now());
+        Ok((left.as_secs_f64() * 1000.0).into())
+    });
+    boa_engine::object::ObjectInitializer::new(ctx)
+        .function(remaining, boa_engine::js_string!("timeRemaining"), 0)
+        .property(
+            boa_engine::js_string!("didTimeout"),
+            timed_out,
+            boa_engine::property::Attribute::all(),
+        )
+        .build()
+        .into()
 }
 
 /// Queues `callback` as a task (a zero-delay timer), as `postMessage` does.
@@ -210,12 +281,7 @@ fn install_timers(ctx: &mut Context) {
         )
     });
     global_fn(ctx, "requestIdleCallback", 1, |_, args, ctx| {
-        add_timer(
-            ctx,
-            &[args.get_or_undefined(0).clone(), 50.into()],
-            false,
-            50.0,
-        )
+        add_idle_callback(ctx, args)
     });
     fn clear(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
         let id = args.get_or_undefined(0).to_u32(ctx)?;

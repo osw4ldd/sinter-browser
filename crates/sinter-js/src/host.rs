@@ -40,6 +40,26 @@ pub(crate) struct Timer {
     pub args: Vec<JsValue>,
     /// How many timers in a row set each other (HTML "timer nesting level").
     pub nesting: u8,
+    pub idle: Option<Idle>,
+}
+
+/// What sets a `requestIdleCallback` apart from a timer.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Idle {
+    /// When it runs even though other timers wait.
+    pub timeout: Option<Instant>,
+}
+
+impl Timer {
+    /// Whether due timers go first: true of idle callbacks, but not for longer than
+    /// half a second, or a page that is always busy would never run them.
+    pub fn waits_for_idle(&self, now: Instant) -> bool {
+        const PATIENCE: Duration = Duration::from_millis(500);
+        self.idle.is_some_and(|idle| {
+            idle.timeout.is_none_or(|t| t > now)
+                && now.saturating_duration_since(self.due) < PATIENCE
+        })
+    }
 }
 
 pub(crate) struct Host {
@@ -92,6 +112,8 @@ pub(crate) struct Host {
     pub boxes: Arc<Geometry>,
     /// Nesting level of the timer that is running; 0 outside timers.
     pub timer_nesting: u8,
+    /// An idle callback is running.
+    pub in_idle_callback: bool,
     /// Lays out the document as it is now; set while the embedder can.
     pub layout_hook: Option<crate::LayoutHook>,
     /// Document generation of the last layout made for a script, how long that

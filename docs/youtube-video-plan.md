@@ -1,7 +1,8 @@
 # Plan: playing YouTube videos
 
 Status: V0 is done, nothing else is built. **YouTube sends Sinter about one minute of a video, then
-asks for proof of a genuine client and stops.** Findings from 23 December 2026.
+asks for proof of a genuine client and stops.** The page's own check runs to its end in Sinter,
+and YouTube still does not accept the result. Findings from 23 and 24 December 2026.
 
 ## Result of V0
 
@@ -17,10 +18,30 @@ a real one, so that the end of the buffer came sooner. Test video: `aqz-KE-bpKQ`
   answer on and 3 in the last ones, which held no media. The projects that document this format
   call these values "attestation pending" and "attestation required". YouTube does not document
   them.
-- The recorded requests show none that looks like the page's own check (BotGuard). Whether it
-  failed, never started, or was missed by the recording is not known.
 - Also seen: `fetch()` of `data:` URLs is not supported, some requests to the video servers failed
   in Sinter, and the page kept the main thread busy for up to 20 s at a time.
+
+### Why it stops (24 December)
+
+The first runs left open whether the page's check (BotGuard) failed or never started. It starts,
+and it was slow:
+
+- The check works in slices and asks for the next one with `requestIdleCallback(f, {timeout: 4})`.
+  Sinter ignored the timeout, waited 50 ms each time and passed no `IdleDeadline`. This is fixed.
+  Alone on a small page the check went from 5.7 s to 1.1 s.
+- On the watch page it still ends only after 55 s, because the page's other scripts take the time.
+- After that every step runs: the check hands over its result, the page sends it
+  (`youtubei/v1/att/log`), and YouTube answers with status 200.
+- That answer holds only a "fallback" token instead of a full one, and the check did not return the
+  function that would make tokens for a video. In a run that went on for 30 s after this answer,
+  the video servers kept refusing.
+- The recording wrapped some of the page's functions, which the check might have noticed. A run
+  that left the page alone, with only the browser noting the answer, got the same fallback token.
+
+So Sinter is no longer just late: YouTube has seen the result and does not treat Sinter as a client
+it trusts. Which property decides that is not known. Finding out would mean taking the check apart
+in order to satisfy it, which this project does not do. If Sinter gains features for other reasons
+(canvas is the largest one missing), the test can be repeated.
 
 This is the refusal that the plan names below as its end: V4 to V6 are on hold for YouTube. Sinter
 does not forge the proof, take one from another browser or pose as one. V1 to V3 do not depend on

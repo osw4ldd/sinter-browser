@@ -1612,6 +1612,34 @@ fn chained_timers_run_together_until_they_nest_too_deep() {
 }
 
 #[test]
+fn idle_callbacks_wait_for_timers_and_honor_their_timeout() {
+    let (mut r, mut d) = realm("");
+    ev(
+        &mut r,
+        &mut d,
+        "var out = [], left, chained = 0;
+         requestIdleCallback((d) => { left = d.timeRemaining(); out.push('idle ' + d.didTimeout); });
+         setTimeout(() => out.push('timer'), 0);
+         cancelIdleCallback(requestIdleCallback(() => out.push('cancelled')));
+         (function again() { chained++; requestIdleCallback(again, { timeout: 2 }); })();",
+    );
+    r.run_due_timers(&mut d, std::time::Duration::from_millis(300));
+    assert_eq!(ev(&mut r, &mut d, "out.join()"), "timer,idle false");
+    let left: f64 = ev(&mut r, &mut d, "left").parse().unwrap();
+    assert!((0.0..=50.0).contains(&left), "{left}");
+    r.run_due_timers(&mut d, std::time::Duration::from_millis(300));
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    r.run_due_timers(&mut d, std::time::Duration::from_millis(300));
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    r.run_due_timers(&mut d, std::time::Duration::from_millis(300));
+    let n: u32 = ev(&mut r, &mut d, "chained").parse().unwrap();
+    assert!(
+        n >= 3,
+        "a chain waits for its timeout, not for a full period: {n}"
+    );
+}
+
+#[test]
 fn functions_compiled_on_first_call_behave_like_others() {
     let (mut r, mut d) = realm("");
     let mut is = |code: &str, want: &str| {

@@ -133,6 +133,7 @@ pub(crate) fn schedule(h: &mut Host) {
         callback: h.observer_check.clone(),
         args: Vec::new(),
         nesting: 0,
+        idle: None,
     };
     h.timers.insert(h.next_timer, timer);
 }

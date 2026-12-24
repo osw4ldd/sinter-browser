@@ -249,6 +249,7 @@ impl Realm {
             console: Vec::new(),
             boxes: Arc::default(),
             timer_nesting: 0,
+            in_idle_callback: false,
             layout_hook: None,
             forced_layout: None,
             layouts: 0,
@@ -537,13 +538,14 @@ impl Realm {
                         .timers
                         .iter()
                         .filter(|(_, t)| t.due <= now)
-                        .min_by_key(|(id, t)| (t.due, **id))
+                        .min_by_key(|(id, t)| (t.waits_for_idle(now), t.due, **id))
                     else {
                         break;
                     };
                     let t = h.timers.remove(&id).expect("present");
-                    let fired = (t.callback.clone(), t.args.clone(), id);
+                    let fired = (t.callback.clone(), t.args.clone(), id, t.idle);
                     h.timer_nesting = t.nesting;
+                    h.in_idle_callback = t.idle.is_some();
                     if let Some(every) = t.every {
                         h.timers.insert(
                             id,
@@ -556,7 +558,13 @@ impl Realm {
                     fired
                 };
                 let start = profile::enabled(ctx).then(Instant::now);
-                window::fire_timer(ctx, &next.0, &next.1);
+                match next.3 {
+                    Some(idle) => {
+                        let deadline = window::idle_deadline(ctx, idle);
+                        window::fire_timer(ctx, &next.0, &[deadline]);
+                    }
+                    None => window::fire_timer(ctx, &next.0, &next.1),
+                }
                 let label = format!("timer #{}", next.2);
                 if let Some(start) = start {
                     profile::entry(ctx, "timer", &label, start.elapsed());
@@ -568,7 +576,10 @@ impl Realm {
                 if let Some(start) = start {
                     profile::entry(ctx, "microtasks", &label, start.elapsed());
                 }
-                host(ctx).borrow_mut().timer_nesting = 0;
+                let h = host(ctx);
+                let mut h = h.borrow_mut();
+                h.timer_nesting = 0;
+                h.in_idle_callback = false;
             }
         });
     }
