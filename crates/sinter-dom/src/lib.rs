@@ -16,6 +16,10 @@
 //! every mutation bumps [`Document::generation`] so callers know to restyle.
 #![forbid(unsafe_code)]
 
+mod images;
+
+pub use images::{CrossOrigin, ImageKey};
+
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -114,7 +118,9 @@ pub struct Document {
     quirks: bool,
     /// A media element was created: tree changes must be checked for them.
     has_media: bool,
+    has_canvas: bool,
     media_changes: Vec<MediaChange>,
+    canvas_changes: Vec<NodeId>,
     style_inputs: Option<StyleInputs>,
 }
 
@@ -261,6 +267,7 @@ impl Document {
         let id = NodeId(u32::try_from(self.nodes.len()).expect("DOM exceeds u32::MAX nodes"));
         if let NodeKind::Element { local_name, .. } = &kind {
             self.has_media |= is_media_name(local_name);
+            self.has_canvas |= local_name == "canvas";
         }
         self.nodes.push(Node {
             kind,
@@ -881,6 +888,7 @@ impl Document {
             if name == "src" && self.is_media(id) {
                 self.media_changes.push(MediaChange::Source(id));
             }
+            self.note_canvas_attr(id, &name);
             if changed {
                 self.touch_attr(id, &name, old.as_deref(), Some(value));
             }
@@ -900,6 +908,7 @@ impl Document {
         {
             let old = attrs.remove(i).value;
             self.note_custom_attr(id, &name, Some(&old), None);
+            self.note_canvas_attr(id, &name);
             self.touch_attr(id, &name, Some(&old), None);
             self.record(Mutation::Attribute {
                 target: id,

@@ -12,6 +12,9 @@
 #![forbid(unsafe_code)]
 
 mod blob;
+mod canvas;
+mod canvas2d;
+mod canvas_objects;
 mod cssom;
 mod custom_elements;
 mod dom;
@@ -20,6 +23,7 @@ mod fetch_api;
 mod geometry;
 mod history;
 mod host;
+mod image_element;
 mod interfaces;
 mod media;
 mod media_element;
@@ -48,6 +52,8 @@ use sinter_dom::{Document, NodeId};
 
 use crate::events::Target;
 use crate::host::{Host, HostRef, Protos, host, report};
+pub use crate::canvas::CanvasFrame;
+pub use crate::image_element::{ImageHook, ImageRequest, ImageStatus, Picture};
 pub use crate::media_element::{
     CanPlay, MediaAction, MediaCommand, MediaEvent, MediaOp, MediaState, MediaSupport,
 };
@@ -263,6 +269,8 @@ impl Realm {
             focus_request: None,
             media_watches: Vec::new(),
             media: media_element::State::default(),
+            canvas: canvas::State::default(),
+            images: image_element::State::default(),
             mutation_observers: Vec::new(),
             blob_urls: HashMap::new(),
             mutation_delivery_queued: false,
@@ -302,6 +310,7 @@ impl Realm {
         if let Err(e) = media_element::install(&mut ctx) {
             host::report(&ctx, &e);
         }
+        image_element::install(&mut ctx);
         if let Err(e) = traversal::install(&mut ctx) {
             host::report(&ctx, &e);
         }
@@ -317,6 +326,9 @@ impl Realm {
             host::report(&ctx, &e);
         }
         fetch_api::install(&mut ctx);
+        if let Err(e) = canvas::install(&mut ctx) {
+            host::report(&ctx, &e);
+        }
         if let Err(e) = platform::install(&mut ctx) {
             host::report(&ctx, &e);
         }
@@ -432,6 +444,8 @@ impl Realm {
 
     /// Notes the document size while the realm still holds the document.
     fn finish_entry(&mut self) {
+        image_element::start_loads(&mut self.ctx);
+        canvas::sweep_if_worthwhile(&mut self.ctx);
         let mut h = self.host.borrow_mut();
         let nodes = h.doc.len();
         if let Some(p) = h.profile.as_mut() {
@@ -486,11 +500,12 @@ impl Realm {
             let ev = events::make_event(ctx, "DOMContentLoaded", true, false, true);
             let _ = events::dispatch(ctx, Target::Node(NodeId::ROOT), &ev);
             perf::record_loaded(ctx, 0);
-            script_element::fire_image_loads(ctx);
-            host(ctx).borrow_mut().ready_state = "complete";
-            let ev = events::make_event(ctx, "load", false, false, true);
-            let _ = events::dispatch(ctx, Target::Window, &ev);
-            perf::record_loaded(ctx, 1);
+            image_element::fire_finished(ctx);
+            if image_element::delays_load(ctx) {
+                host(ctx).borrow_mut().images.load_deferred = true;
+            } else {
+                finish_load(ctx);
+            }
         });
     }
 
@@ -727,6 +742,14 @@ impl Realm {
     }
 }
 
+/// The window's `load` event.
+pub(crate) fn finish_load(ctx: &mut Context) {
+    host(ctx).borrow_mut().ready_state = "complete";
+    let ev = events::make_event(ctx, "load", false, false, true);
+    let _ = events::dispatch(ctx, Target::Window, &ev);
+    perf::record_loaded(ctx, 1);
+}
+
 fn fire_trusted(
     ctx: &mut Context,
     target: NodeId,
@@ -840,5 +863,7 @@ pub(crate) fn click(ctx: &mut Context, target: NodeId) {
     }
 }
 
+#[cfg(test)]
+mod canvas_tests;
 #[cfg(test)]
 mod tests;

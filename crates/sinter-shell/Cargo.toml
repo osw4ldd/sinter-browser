@@ -12,6 +12,7 @@ name = "sinter"
 path = "src/main.rs"
 
 [dependencies]
+sinter-canvas.workspace = true
 sinter-dom.workspace = true
 sinter-render.workspace = true
 sinter-net.workspace = true

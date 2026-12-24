@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use sinter_dom::Document;
-pub use sinter_dom::{ElementState, NodeId};
+pub use sinter_dom::{CrossOrigin, ElementState, ImageKey, NodeId};
 pub use sinter_image::DecodedImage;
 use sinter_layout::{Anchor, BoxKind, ImageSizes, LayoutBox, LayoutEnv};
 pub use sinter_layout::{ApproxMeasurer, FontSpec, Rect, TextMeasurer};
@@ -77,6 +77,12 @@ pub enum DisplayItem {
         rect: Rect,
         node: NodeId,
         poster: Option<ImageRef>,
+    },
+    /// Bitmap of a `<canvas>` element, stretched over `rect`. The embedder looks it up
+    /// when it paints, so that drawing needs a repaint but no layout.
+    Canvas {
+        rect: Rect,
+        node: NodeId,
     },
     /// `linear-gradient()` filling `rect`: angle in degrees (0 = to top,
     /// 90 = to right) and color stops at 0..=1 along the gradient line.
@@ -212,8 +218,22 @@ pub struct WebFont {
 #[derive(Debug, Clone)]
 enum ImageEntry {
     Loading,
-    Ready(ImageRef),
+    /// The picture, and whether scripts may read its pixels.
+    Ready(ImageRef, bool),
     Failed,
+}
+
+/// What a page knows about a picture a script wants to draw.
+#[derive(Debug, Clone)]
+pub enum ScriptImage {
+    /// It did not load, or never will.
+    Broken,
+    Loading,
+    Ready {
+        image: Arc<DecodedImage>,
+        /// It comes from the page's own origin, or its server lets the page read it.
+        clean: bool,
+    },
 }
 
 /// Ordered paint commands (painter's algorithm) plus document metrics.
@@ -244,6 +264,17 @@ impl DisplayList {
             }
         }
         out
+    }
+
+    /// Whether the box of one of the canvases `nodes` is within the viewport.
+    pub fn shows_canvas(&self, nodes: &[NodeId], view: &View<'_>) -> bool {
+        let dys = self.offsets(view);
+        self.items.iter().zip(dys).any(|(item, dy)| {
+            matches!(item, DisplayItem::Canvas { rect, node }
+                if nodes.contains(node)
+                    && rect.y + dy < view.scroll_y + view.height
+                    && rect.y + rect.height + dy > view.scroll_y)
+        })
     }
 
     /// Items whose clip contains document point (`x`, `y`), in paint order,
@@ -321,6 +352,8 @@ pub struct Resources<'a> {
     pub image: &'a dyn Fn(NodeId) -> Option<ImageRef>,
     /// `<video>` elements, with their poster if it is loaded.
     pub video: &'a dyn Fn(NodeId) -> Option<Option<ImageRef>>,
+    /// Whether an element is a `<canvas>`.
+    pub canvas: &'a dyn Fn(NodeId) -> bool,
     /// Background `i` of the styled document and its decoded image, if loaded.
     pub background: &'a dyn Fn(u32) -> Option<(Background, Option<ImageRef>)>,
 }
@@ -629,6 +662,11 @@ fn paint_self(b: &LayoutBox, images: Images<'_>, out: &mut Vec<DisplayItem>) {
                     node: *node,
                     poster,
                 });
+            } else if (images.canvas)(*node) {
+                out.push(DisplayItem::Canvas {
+                    rect: b.rect,
+                    node: *node,
+                });
             } else if let Some(image) = (images.image)(*node)
                 && b.rect.width > 0.0
                 && b.rect.height > 0.0
@@ -767,6 +805,7 @@ pub fn build_display_list_with(
     let res = Resources {
         image: images,
         video: &|_| None,
+        canvas: &|_| false,
         background: &|_| None,
     };
     let mut items = Vec::new();
@@ -829,8 +868,7 @@ pub struct Page {
     refreshed: bool,
     /// Document URL, for resolving image sources.
     base: Option<url::Url>,
-    /// Images by absolute URL.
-    images: HashMap<String, ImageEntry>,
+    images: HashMap<ImageKey, ImageEntry>,
     /// Inline `<svg>` drawings by element, and the decoded ones by document
     /// (icons repeat, and restyling usually leaves them unchanged).
     drawings: HashMap<NodeId, ImageRef>,
@@ -847,6 +885,10 @@ impl ImageSizes for PageImages<'_> {
     fn natural_size(&self, node: NodeId) -> Option<(f32, f32)> {
         if self.0.is_media(node) {
             return Some(self.0.video_box(node));
+        }
+        if self.0.is_canvas(node) {
+            let (w, h) = self.0.doc.canvas_size(node);
+            return Some((w as f32, h as f32));
         }
         let image = self.0.image_for(node)?;
         Some(image.0.natural_size())
@@ -903,33 +945,27 @@ impl Page {
         self.base = url::Url::parse(url).ok();
     }
 
-    /// Absolute URL of an `<img>` element's source (`src`, else the first `srcset` candidate).
-    pub fn image_url(&self, node: NodeId) -> Option<String> {
-        let src = self
-            .doc
-            .attr(node, "src")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                self.doc
-                    .attr(node, "srcset")?
-                    .split(',')
-                    .next()?
-                    .split_whitespace()
-                    .next()
-            })?;
-        self.absolute_url(src)
+    /// The picture of an `<img>` element (`src`, else the first `srcset` candidate).
+    pub fn image_key(&self, node: NodeId) -> Option<ImageKey> {
+        Some(ImageKey {
+            url: self.absolute_url(self.doc.image_source(node)?)?,
+            cors: self.doc.cross_origin(node),
+        })
     }
 
-    /// Image URLs referenced by the document that have not been requested yet;
+    fn is_canvas(&self, node: NodeId) -> bool {
+        self.doc.local_name(node) == Some("canvas")
+    }
+
+    /// Images referenced by the document that have not been requested yet;
     /// they are marked as loading.
-    pub fn take_image_requests(&mut self) -> Vec<String> {
-        let wanted: Vec<String> = self
+    pub fn take_image_requests(&mut self) -> Vec<ImageKey> {
+        let wanted: Vec<ImageKey> = self
             .doc
             .elements()
             .filter_map(|e| match self.doc.local_name(e)? {
-                "img" => self.image_url(e),
-                "video" => self.poster_url(e),
+                "img" => self.image_key(e),
+                "video" => self.poster_url(e).map(ImageKey::plain),
                 _ => None,
             })
             .chain(
@@ -937,16 +973,16 @@ impl Page {
                     .backgrounds
                     .iter()
                     .filter_map(|b| match &b.image {
-                        BgImage::Url(u) => self.absolute_url(u),
+                        BgImage::Url(u) => self.absolute_url(u).map(ImageKey::plain),
                         BgImage::Linear { .. } => None,
                     }),
             )
             .collect();
         let mut out = Vec::new();
-        for url in wanted {
-            if !self.images.contains_key(&url) {
-                self.images.insert(url.clone(), ImageEntry::Loading);
-                out.push(url);
+        for key in wanted {
+            if !self.images.contains_key(&key) {
+                self.images.insert(key.clone(), ImageEntry::Loading);
+                out.push(key);
             }
         }
         out
@@ -1007,27 +1043,54 @@ impl Page {
             .collect()
     }
 
-    /// Stores a fetched image (`None` = failed). Returns whether layout changes.
-    pub fn set_image(&mut self, url: &str, image: Option<Arc<DecodedImage>>) -> bool {
+    /// Stores a fetched image (`None` = failed); `clean`: scripts may read its pixels.
+    /// Returns whether layout changes.
+    pub fn set_image(
+        &mut self,
+        key: &ImageKey,
+        image: Option<Arc<DecodedImage>>,
+        clean: bool,
+    ) -> bool {
         let entry = match image {
-            Some(i) => ImageEntry::Ready(ImageRef(i)),
+            Some(i) => ImageEntry::Ready(ImageRef(i), clean),
             None => ImageEntry::Failed,
         };
-        let ready = matches!(entry, ImageEntry::Ready(_));
-        self.images.insert(url.to_owned(), entry);
+        let ready = matches!(entry, ImageEntry::Ready(..));
+        self.images.insert(key.clone(), entry);
         ready
+    }
+
+    /// Whether the page asked for this image and still waits for it.
+    pub fn awaits_image(&self, key: &ImageKey) -> bool {
+        matches!(self.images.get(key), Some(ImageEntry::Loading))
+    }
+
+    /// The picture behind address `raw` of the document, for a script.
+    pub fn script_image(&self, raw: &str, cors: CrossOrigin) -> ScriptImage {
+        let Some(url) = self.absolute_url(raw) else {
+            return ScriptImage::Broken;
+        };
+        match self.images.get(&ImageKey { url, cors }) {
+            Some(ImageEntry::Ready(i, clean)) => ScriptImage::Ready {
+                image: Arc::clone(&i.0),
+                clean: *clean,
+            },
+            Some(ImageEntry::Failed) => ScriptImage::Broken,
+            // Not asked for yet, which happens as soon as the script is done.
+            Some(ImageEntry::Loading) | None => ScriptImage::Loading,
+        }
     }
 
     fn image_for(&self, node: NodeId) -> Option<ImageRef> {
         if let Some(i) = self.drawings.get(&node) {
             return Some(i.clone());
         }
-        self.ready_image(&self.image_url(node)?)
+        self.ready_image(&self.image_key(node)?)
     }
 
-    fn ready_image(&self, url: &str) -> Option<ImageRef> {
-        match self.images.get(url)? {
-            ImageEntry::Ready(i) => Some(i.clone()),
+    fn ready_image(&self, key: &ImageKey) -> Option<ImageRef> {
+        match self.images.get(key)? {
+            ImageEntry::Ready(i, _) => Some(i.clone()),
             ImageEntry::Loading | ImageEntry::Failed => None,
         }
     }
@@ -1258,7 +1321,7 @@ impl Page {
         let background = |i: u32| {
             let bg = self.styled.backgrounds.get(i as usize)?.clone();
             let image = match &bg.image {
-                BgImage::Url(u) => self.ready_image(&self.absolute_url(u)?),
+                BgImage::Url(u) => self.ready_image(&ImageKey::plain(self.absolute_url(u)?)),
                 BgImage::Linear { .. } => None,
             };
             Some((bg, image))
@@ -1268,6 +1331,7 @@ impl Page {
             &Resources {
                 image: &|n| self.image_for(n),
                 video: &|n| self.is_media(n).then(|| self.poster(n)),
+                canvas: &|n| self.is_canvas(n),
                 background: &background,
             },
         );
@@ -1541,6 +1605,97 @@ mod tests {
         assert_eq!(page.link_at(&list, 9.0, r.y + 1.0, &View::default()), None);
     }
 
+    fn canvas_rect(page: &Page) -> Option<Rect> {
+        let list = page.layout(800.0, &ApproxMeasurer);
+        assert!(
+            !(list.items.iter()).any(|i| matches!(i, DisplayItem::Text { .. })),
+            "fallback content is not shown"
+        );
+        list.items.iter().find_map(|i| match i {
+            DisplayItem::Canvas { rect, .. } => Some(*rect),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn canvas_boxes_have_the_size_of_the_bitmap_or_of_css() {
+        let size = |attrs: &str| {
+            let html = format!("<body style='margin:0'><canvas {attrs}>old browser</canvas>");
+            let r = canvas_rect(&Page::new(&html))?;
+            Some((r.width, r.height))
+        };
+        assert_eq!(size(""), Some((300.0, 150.0)));
+        assert_eq!(size("width=40 height=20"), Some((40.0, 20.0)));
+        // The attributes are the natural size, not a style: the ratio holds.
+        assert_eq!(
+            size("width=600 height=300 style='width:300px'"),
+            Some((300.0, 150.0))
+        );
+        assert_eq!(
+            size("width=600 height=300 style='width:100px;height:90px'"),
+            Some((100.0, 90.0))
+        );
+        assert_eq!(
+            size("width=1600 height=800 style='max-width:100%'"),
+            Some((800.0, 400.0))
+        );
+        assert_eq!(size("width=0 height=20").map(|s| s.0), Some(0.0));
+        assert_eq!(size("style='display:none'"), None);
+    }
+
+    #[test]
+    fn only_canvases_in_view_ask_for_a_repaint() {
+        let page = Page::new(
+            "<body style='margin:0'><canvas id=a style='display:block'></canvas>\
+             <div style='height:2000px'></div><canvas id=b style='display:block'></canvas>",
+        );
+        let list = page.layout(800.0, &ApproxMeasurer);
+        let id = |s| page.document().element_by_id(s).unwrap();
+        let view = |scroll_y| View {
+            scroll_y,
+            height: 600.0,
+            scrolls: None,
+        };
+        assert!(list.shows_canvas(&[id("a")], &view(0.0)));
+        assert!(!list.shows_canvas(&[id("b")], &view(0.0)));
+        assert!(!list.shows_canvas(&[id("a")], &view(1700.0)));
+        assert!(list.shows_canvas(&[id("a"), id("b")], &view(1700.0)));
+        assert!(!list.shows_canvas(&[], &view(0.0)));
+    }
+
+    #[test]
+    fn pictures_for_scripts_know_who_may_read_them() {
+        let mut page = Page::new("<img src=a.png><img src=a.png crossorigin>");
+        page.set_base_url("https://example.org/");
+        let reqs = page.take_image_requests();
+        assert_eq!(reqs.len(), 2, "one with CORS, one without");
+        let state = |p: &Page, cors| match p.script_image("a.png", cors) {
+            ScriptImage::Broken => "broken",
+            ScriptImage::Loading => "loading",
+            ScriptImage::Ready { clean: true, .. } => "clean",
+            ScriptImage::Ready { clean: false, .. } => "tainted",
+        };
+        assert_eq!(state(&page, CrossOrigin::None), "loading");
+        assert!(page.awaits_image(&reqs[0]));
+        let img = Arc::new(DecodedImage {
+            width: 1,
+            height: 1,
+            pixels: vec![0; 4],
+            density: 1,
+        });
+        page.set_image(&reqs[0], Some(img.clone()), false);
+        assert!(!page.awaits_image(&reqs[0]));
+        page.set_image(&reqs[1], Some(img), true);
+        assert_eq!(state(&page, CrossOrigin::None), "tainted");
+        assert_eq!(state(&page, CrossOrigin::Anonymous), "clean");
+        page.set_image(&reqs[1], None, false);
+        assert_eq!(state(&page, CrossOrigin::Anonymous), "broken");
+        assert!(matches!(
+            page.script_image("file:///C:/a.png", CrossOrigin::None),
+            ScriptImage::Broken
+        ));
+    }
+
     #[test]
     fn images_load_and_paint() {
         let mut page = Page::new(
@@ -1551,8 +1706,8 @@ mod tests {
         assert_eq!(
             reqs,
             [
-                "https://example.org/dir/a.png",
-                "https://example.org/dir/b.png"
+                ImageKey::plain("https://example.org/dir/a.png"),
+                ImageKey::plain("https://example.org/dir/b.png"),
             ]
         );
         assert!(page.take_image_requests().is_empty(), "requested only once");
@@ -1569,8 +1724,8 @@ mod tests {
             pixels: vec![0; 32],
             density: 1,
         });
-        assert!(page.set_image(&reqs[0], Some(img)));
-        assert!(!page.set_image(&reqs[1], None));
+        assert!(page.set_image(&reqs[0], Some(img), true));
+        assert!(!page.set_image(&reqs[1], None, false));
         let list = page.layout(800.0, &ApproxMeasurer);
         let rects: Vec<Rect> = list
             .items

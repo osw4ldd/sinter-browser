@@ -2,17 +2,21 @@
 //! address-bar input interpretation.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use sinter_dom::Document;
 use sinter_js::{
-    FetchRequest, FetchResponse, HistoryOp, MediaCommand, MediaEvent, Realm, RealmOptions,
+    FetchRequest, FetchResponse, HistoryOp, ImageRequest, ImageStatus, MediaCommand, MediaEvent,
+    Picture, Realm, RealmOptions,
 };
 use sinter_net::{Diagnostics, Url};
-use sinter_render::{Boxes, NodeId, Page, TextMeasurer};
+use sinter_render::{Boxes, DecodedImage, ImageKey, NodeId, Page, ScriptImage, TextMeasurer};
+
+use crate::loader::LoadedImage;
 
 /// Key that page zoom is remembered under: the host, or the scheme for hostless URLs.
 fn site_key(url: &str) -> Option<String> {
@@ -68,8 +72,57 @@ impl std::fmt::Debug for Measurer {
     }
 }
 
+/// A decoded image as canvases use it.
+pub fn picture(image: Arc<DecodedImage>, clean: bool) -> Picture {
+    Picture {
+        size: image.natural_size(),
+        clean,
+        bytes: image.pixels.len(),
+        id: Arc::as_ptr(&image) as usize,
+        pixels: Rc::new(move || {
+            let (w, h) = (image.width, image.height);
+            sinter_canvas::Image::from_premultiplied_bgra(w, h, &image.pixels).ok()
+        }),
+    }
+}
+
+/// Serialized origin of the document at `url`; `"null"` when opaque.
+pub fn origin_of(url: &str) -> String {
+    Url::parse(url).map_or_else(|_| "null".into(), |u| u.origin().ascii_serialization())
+}
+
+/// Hands an image that finished loading to the page and to the scripts that wait for it.
+/// Returns whether the layout changes.
+pub fn deliver_image(
+    page: &mut Option<Page>,
+    realm: Option<&mut Realm>,
+    measurer: Option<&Measurer>,
+    key: &ImageKey,
+    loaded: Option<LoadedImage>,
+) -> bool {
+    let Some(p) = page.as_mut() else {
+        return false;
+    };
+    let of_page = p.awaits_image(key);
+    let changed = of_page && {
+        let clean = loaded.as_ref().is_some_and(|l| l.clean);
+        p.set_image(key, loaded.as_ref().map(|l| l.image.clone()), clean)
+    };
+    if let Some(realm) = realm {
+        enter(page, realm, measurer, |realm, doc| {
+            let ok = loaded.is_some();
+            realm.finish_image(doc, key, loaded.map(|l| picture(l.image, l.clean)));
+            if of_page {
+                realm.page_image_done(doc, key, ok);
+            }
+        });
+    }
+    changed
+}
+
 /// Enters `realm` with the page's document. Meanwhile the rest of the page is lent to
-/// the realm, which lays it out when a script asks for the size of an element.
+/// the realm, which lays it out when a script asks for the size of an element, and looks
+/// up its images.
 pub fn enter<R>(
     page: &mut Option<Page>,
     realm: &mut Realm,
@@ -90,9 +143,18 @@ pub fn enter<R>(
         std::mem::swap(page.document_mut(), doc);
         layout
     })));
+    let shared = lent.clone();
+    realm.set_image_hook(Some(Rc::new(move |raw, cors| {
+        match shared.borrow().script_image(raw, cors) {
+            ScriptImage::Broken => ImageStatus::Broken,
+            ScriptImage::Loading => ImageStatus::Loading,
+            ScriptImage::Ready { image, clean } => ImageStatus::Ready(picture(image, clean)),
+        }
+    })));
     let result = f(realm, &mut doc);
     realm.set_layout_hook(None);
-    // The hook held the only other reference.
+    realm.set_image_hook(None);
+    // The hooks held the only other references.
     *page = Rc::into_inner(lent).map(RefCell::into_inner);
     if let Some(page) = page {
         *page.document_mut() = doc;
@@ -119,6 +181,8 @@ pub struct Tab {
     pub measurer: Option<Measurer>,
     /// Load id that produced the shown page (routes late fetch results).
     pub page_id: u64,
+    /// Images of the shown page that are on their way.
+    pub loading_images: HashSet<ImageKey>,
     /// Tells this tab from all others, also after it moved or loaded another page.
     pub id: u64,
 }
@@ -138,6 +202,10 @@ pub struct JsEffects {
     pub focus: Option<Option<NodeId>>,
     /// Work for the page's media players.
     pub media: Vec<MediaCommand>,
+    /// Images that scripts want.
+    pub images: Vec<ImageRequest>,
+    /// Canvases with new pixels.
+    pub canvases: Vec<NodeId>,
 }
 
 static NEXT_TAB: AtomicU64 = AtomicU64::new(1);
@@ -159,6 +227,7 @@ impl Tab {
             realm: None,
             measurer: None,
             page_id: 0,
+            loading_images: HashSet::new(),
             id: NEXT_TAB.fetch_add(1, Ordering::Relaxed),
         }
     }
@@ -227,6 +296,22 @@ impl Tab {
             scroll: realm.take_scroll().map(|(_, y)| y),
             focus: realm.take_focus(),
             media: realm.take_media(),
+            images: realm.take_image_requests(),
+            canvases: realm.take_canvas_changes(),
+        }
+    }
+
+    /// An image arrived. Returns whether the layout changes.
+    pub fn finish_image(&mut self, key: &ImageKey, loaded: Option<LoadedImage>) -> bool {
+        self.loading_images.remove(key);
+        let measurer = self.measurer.as_ref();
+        deliver_image(&mut self.page, self.realm.as_mut(), measurer, key, loaded)
+    }
+
+    /// The player of `node` shows a new frame.
+    pub fn set_video_frame(&mut self, node: NodeId, load: u32, image: Arc<DecodedImage>) {
+        if let Some(realm) = self.realm.as_mut() {
+            realm.set_video_frame(node, load, Some(picture(image, true)));
         }
     }
 
@@ -521,6 +606,7 @@ impl Browser {
         t.diag = diag;
         t.realm = None;
         t.page_id = id;
+        t.loading_images.clear();
         Some(i)
     }
 }

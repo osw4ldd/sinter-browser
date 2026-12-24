@@ -2009,6 +2009,7 @@ dependencies = [
  "boa_gc",
  "encoding_rs",
  "getrandom 0.3.4",
+ "sinter-canvas",
  "sinter-dom",
  "sinter-style",
  "url",
@@ -2069,6 +2070,7 @@ dependencies = [
 name = "sinter-shell"
 version = "0.1.0"
 dependencies = [
+ "sinter-canvas",
  "sinter-dom",
  "sinter-image",
  "sinter-js",

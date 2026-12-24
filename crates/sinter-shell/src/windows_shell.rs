@@ -574,15 +574,13 @@ struct LoadedMsg {
     scripts: sinter_js::PageScripts,
 }
 
-/// Result of a script `fetch()`, posted from a worker to the UI thread.
+/// An image or web font, posted from a worker to the UI thread.
 struct ImageMsg {
     page_id: u64,
-    url: String,
-    image: Option<Arc<sinter_render::DecodedImage>>,
-    /// Set for a web font download (`Some(None)` = failed).
-    font: Option<Option<Vec<u8>>>,
+    what: Resource,
 }
 
+/// Result of a script `fetch()`, posted from a worker to the UI thread.
 struct FetchedMsg {
     page_id: u64,
     id: u32,
@@ -633,6 +631,8 @@ struct App {
     /// Direct2D bitmaps of decoded images, keyed by the decoded image's address
     /// (owned by the render target; dropped with it).
     bitmaps: BitmapCache,
+    /// Direct2D bitmaps of the canvases in view, dropped with the render target too.
+    canvas_bitmaps: CanvasBitmaps,
     /// Video and audio players of all tabs.
     players: media::Players,
     media: MediaUi,
@@ -901,6 +901,18 @@ impl App {
             self.update_title();
             self.invalidate();
         }
+        if tab == self.browser.active
+            && let Some((_, list)) = &self.cache
+        {
+            let view = sinter_render::View {
+                scroll_y: self.browser.tabs[tab].scroll_y,
+                height: self.viewport_h,
+                scrolls: Some(&self.element_scroll),
+            };
+            if !fx.canvases.is_empty() && list.shows_canvas(&fx.canvases, &view) {
+                self.invalidate();
+            }
+        }
         let page_id = self.browser.tabs[tab].page_id;
         if !fx.media.is_empty() {
             self.sync_players();
@@ -971,70 +983,29 @@ impl App {
             let req = self.browser.navigate_tab(tab, url);
             self.start_load(req);
         } else {
-            self.request_images(tab);
+            self.request_images(tab, fx.images);
         }
         self.arm_js_timer();
     }
 
-    /// Starts downloading images the tab's document references but has not requested.
-    fn request_images(&mut self, tab: usize) {
-        let page_id = self.browser.tabs[tab].page_id;
-        let Some(page) = self.browser.tabs[tab].page.as_mut() else {
+    /// Starts downloading the images and fonts the tab's document references but has not
+    /// requested, and the images its scripts want.
+    fn request_images(&mut self, tab: usize, for_scripts: Vec<sinter_js::ImageRequest>) {
+        let tab = &mut self.browser.tabs[tab];
+        let origin = browser::origin_of(tab.url());
+        let Some(page) = tab.page.as_mut() else {
             return;
         };
-        let urls: Vec<(String, bool)> = page
-            .take_image_requests()
-            .into_iter()
-            .map(|u| (u, false))
-            .chain(page.take_font_requests().into_iter().map(|u| (u, true)))
-            .collect();
-        if urls.is_empty() {
-            return;
-        }
-        let queue = Arc::new(std::sync::Mutex::new(urls));
-        for _ in 0..IMAGE_WORKERS {
-            let queue = Arc::clone(&queue);
-            let hwnd = self.hwnd.0 as isize;
-            std::thread::spawn(move || {
-                loop {
-                    let next = queue.lock().ok().and_then(|mut q| q.pop());
-                    let Some((url, is_font)) = next else { break };
-                    if is_font {
-                        let font = crate::loader::fetch_font(&url)
-                            .inspect_err(|e| eprintln!("[font] {url}: {e}"))
-                            .ok();
-                        post_boxed(
-                            hwnd,
-                            WM_APP_IMAGE,
-                            ImageMsg {
-                                page_id,
-                                url,
-                                image: None,
-                                font: Some(font),
-                            },
-                        );
-                        continue;
-                    }
-                    let image = match crate::loader::fetch_image(&url) {
-                        Ok(i) => Some(i),
-                        Err(e) => {
-                            eprintln!("[image] {url}: {e}");
-                            None
-                        }
-                    };
-                    post_boxed(
-                        hwnd,
-                        WM_APP_IMAGE,
-                        ImageMsg {
-                            page_id,
-                            url,
-                            image,
-                            font: None,
-                        },
-                    );
-                }
-            });
-        }
+        let mut wanted = wanted_resources(page, for_scripts);
+        // Both the page and a script may want the same image; the answer is for both.
+        wanted.retain(|w| match w {
+            Wanted::Image(i) => tab.loading_images.insert(i.key.clone()),
+            _ => true,
+        });
+        let (page_id, hwnd) = (tab.page_id, self.hwnd.0 as isize);
+        fetch_resources(wanted, &origin, move |what| {
+            post_boxed(hwnd, WM_APP_IMAGE, ImageMsg { page_id, what });
+        });
     }
 
     fn on_image(&mut self, msg: ImageMsg) {
@@ -1046,17 +1017,22 @@ impl App {
         else {
             return;
         };
-        let changed = self.browser.tabs[i]
-            .page
-            .as_mut()
-            .is_some_and(|p| match msg.font {
-                Some(font) => p.set_font(&msg.url, font),
-                None => p.set_image(&msg.url, msg.image),
-            });
+        let tab = &mut self.browser.tabs[i];
+        let (changed, scripts) = match msg.what {
+            Resource::Font(url, font) => {
+                let changed = (tab.page.as_mut()).is_some_and(|p| p.set_font(&url, font));
+                (changed, false)
+            }
+            Resource::Image(key, image) => (tab.finish_image(&key, image), tab.realm.is_some()),
+        };
         if changed && i == self.browser.active {
             // Relayout happens at the next paint; WM_PAINT coalesces bursts.
             self.cache = None;
             self.invalidate();
+        }
+        if scripts {
+            let fx = self.browser.tabs[i].js_effects();
+            self.apply_js(i, fx);
         }
     }
 
@@ -1088,8 +1064,13 @@ impl App {
             self.cache = None;
             self.invalidate();
         }
-        if reaction.repaint && shown {
-            self.invalidate();
+        if reaction.repaint {
+            if let Some(frame) = self.players.shown(page_id, node) {
+                self.browser.tabs[tab].set_video_frame(node, load, frame.image.0);
+            }
+            if shown {
+                self.invalidate();
+            }
         }
         if let Some(ev) = reaction.script {
             self.browser.tabs[tab].media_event(node, load, ev);
@@ -1117,28 +1098,7 @@ impl App {
             return Ok(bmp.clone());
         }
         cache.retain(|_, (weak, _)| weak.strong_count() > 0);
-        let props = D2D1_BITMAP_PROPERTIES {
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: 96.0,
-            dpiY: 96.0,
-        };
-        let size = D2D_SIZE_U {
-            width: image.width,
-            height: image.height,
-        };
-        // SAFETY: `pixels` holds `width * height` premultiplied BGRA8 pixels (stride
-        // `width * 4`), checked by the decoder; Direct2D copies them during the call.
-        let bmp = unsafe {
-            target.CreateBitmap(
-                size,
-                Some(image.pixels.as_ptr().cast::<c_void>()),
-                image.width * 4,
-                &props,
-            )?
-        };
+        let bmp = create_bitmap(target, (image.width, image.height), &image.pixels)?;
         cache.insert(key, (Arc::downgrade(image), bmp.clone()));
         Ok(bmp)
     }
@@ -2367,6 +2327,7 @@ impl App {
         {
             self.target = None;
             self.bitmaps.borrow_mut().clear();
+            self.canvas_bitmaps.borrow_mut().clear();
             return Ok(());
         }
         result
@@ -2478,6 +2439,10 @@ impl App {
                     scrolls: Some(&self.element_scroll),
                 },
                 &|n| self.media_view(n),
+                &Canvases {
+                    bitmaps: &self.canvas_bitmaps,
+                    frame: &|n| tab.realm.as_ref()?.canvas_frame(n),
+                },
             );
             // Focus ring around the page field that receives typing.
             if let Some(field) = self.form_focus
@@ -2536,8 +2501,10 @@ impl App {
         colors: &ContentColors,
         view: &sinter_render::View<'_>,
         videos: &dyn Fn(sinter_render::NodeId) -> MediaView,
+        canvases: &Canvases<'_>,
     ) -> Result<()> {
         let t = theme;
+        canvases.forget_others(list);
         {
             let ox = 0.0;
             let dys = list.offsets(view);
@@ -2645,6 +2612,15 @@ impl App {
                                 continue;
                             }
                             p.image(bitmaps, image, dst)?;
+                        }
+                        DisplayItem::Canvas { rect: r, node } => {
+                            if oy + r.y > c.bottom() || oy + r.y + r.height < c.y {
+                                continue;
+                            }
+                            // Without a bitmap the box stays empty.
+                            if let Some(bmp) = canvases.bitmap(p.target, *node) {
+                                p.bitmap(&bmp, R::new(ox + r.x, oy + r.y, r.width, r.height));
+                            }
                         }
                         DisplayItem::Video {
                             rect: r,
@@ -3219,8 +3195,157 @@ use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
 
 type BitmapCache = RefCell<HashMap<usize, (Weak<sinter_render::DecodedImage>, ID2D1Bitmap)>>;
 
+/// Copies premultiplied BGRA8 pixels into a new bitmap of `target`.
+fn create_bitmap(
+    target: &ID2D1RenderTarget,
+    (width, height): (u32, u32),
+    pixels: &[u8],
+) -> Result<ID2D1Bitmap> {
+    if pixels.len() as u64 != u64::from(width) * u64::from(height) * 4 {
+        return Err(windows::Win32::Foundation::E_INVALIDARG.into());
+    }
+    let props = D2D1_BITMAP_PROPERTIES {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+    };
+    // SAFETY: `pixels` holds `height` rows of `width * 4` bytes, checked above; Direct2D
+    // copies them during the call.
+    unsafe {
+        target.CreateBitmap(
+            D2D_SIZE_U { width, height },
+            Some(pixels.as_ptr().cast::<c_void>()),
+            width * 4,
+            &props,
+        )
+    }
+}
+
+/// Direct2D bitmaps of canvases with the version of their pixels.
+type CanvasBitmaps = RefCell<HashMap<sinter_render::NodeId, (u64, ID2D1Bitmap)>>;
+
+/// The canvases of the page being painted.
+struct Canvases<'a> {
+    bitmaps: &'a CanvasBitmaps,
+    frame: &'a dyn Fn(sinter_render::NodeId) -> Option<sinter_js::CanvasFrame>,
+}
+
+impl Canvases<'_> {
+    /// Drops the bitmaps of canvases that are not in `list`.
+    fn forget_others(&self, list: &DisplayList) {
+        let mut bitmaps = self.bitmaps.borrow_mut();
+        if bitmaps.is_empty() {
+            return;
+        }
+        let shown: std::collections::HashSet<_> = (list.items.iter())
+            .filter_map(|i| match i {
+                DisplayItem::Canvas { node, .. } => Some(*node),
+                _ => None,
+            })
+            .collect();
+        bitmaps.retain(|n, _| shown.contains(n));
+    }
+
+    /// The canvas as it is now, converted only if it changed since the last time.
+    /// `None` if it is blank or Direct2D cannot hold it.
+    fn bitmap(
+        &self,
+        target: &ID2D1RenderTarget,
+        node: sinter_render::NodeId,
+    ) -> Option<ID2D1Bitmap> {
+        let frame = (self.frame)(node)?;
+        let mut bitmaps = self.bitmaps.borrow_mut();
+        if let Some((version, bmp)) = bitmaps.get(&node)
+            && *version == frame.version
+        {
+            return Some(bmp.clone());
+        }
+        let mut pixels = frame.image.premultiplied_pixels().to_vec();
+        for p in pixels.chunks_exact_mut(4) {
+            p.swap(0, 2);
+        }
+        let size = (frame.image.width(), frame.image.height());
+        let bmp = create_bitmap(target, size, &pixels).ok()?;
+        bitmaps.insert(node, (frame.version, bmp.clone()));
+        Some(bmp)
+    }
+}
+
+/// A resource of a page to load.
+enum Wanted {
+    Image(sinter_js::ImageRequest),
+    Font(String),
+}
+
+/// A resource of a page that was loaded, or failed.
+enum Resource {
+    Image(sinter_render::ImageKey, Option<crate::loader::LoadedImage>),
+    Font(String, Option<Vec<u8>>),
+}
+
+/// What the page and its scripts want loaded and have not asked for yet.
+fn wanted_resources(
+    page: &mut sinter_render::Page,
+    for_scripts: Vec<sinter_js::ImageRequest>,
+) -> Vec<Wanted> {
+    let of_page = page.take_image_requests().into_iter();
+    of_page
+        .map(|key| sinter_js::ImageRequest { key, data: None })
+        .chain(for_scripts)
+        .map(Wanted::Image)
+        .chain(page.take_font_requests().into_iter().map(Wanted::Font))
+        .collect()
+}
+
+/// Loads `wanted` for a page of `origin` on worker threads, which call `done`.
+fn fetch_resources(
+    wanted: Vec<Wanted>,
+    origin: &str,
+    done: impl Fn(Resource) + Clone + Send + 'static,
+) {
+    let workers = wanted.len().min(IMAGE_WORKERS);
+    let queue = Arc::new(std::sync::Mutex::new(wanted));
+    for _ in 0..workers {
+        let (queue, origin, done) = (Arc::clone(&queue), origin.to_owned(), done.clone());
+        std::thread::spawn(move || {
+            loop {
+                let next = queue.lock().ok().and_then(|mut q| q.pop());
+                let Some(next) = next else { break };
+                done(fetch_resource(next, &origin));
+            }
+        });
+    }
+}
+
+fn fetch_resource(wanted: Wanted, origin: &str) -> Resource {
+    match wanted {
+        Wanted::Font(url) => {
+            let font = crate::loader::fetch_font(&url)
+                .inspect_err(|e| eprintln!("[font] {url}: {e}"))
+                .ok();
+            Resource::Font(url, font)
+        }
+        Wanted::Image(sinter_js::ImageRequest { key, data }) => {
+            let image = match data {
+                Some(bytes) => crate::loader::own_image(&bytes),
+                None => crate::loader::fetch_image(&key, origin),
+            };
+            let image = image
+                .inspect_err(|e| {
+                    let url: String = key.url.chars().take(200).collect();
+                    eprintln!("[image] {url}: {e}");
+                })
+                .ok();
+            Resource::Image(key, image)
+        }
+    }
+}
+
 /// Fetches the images and web fonts a page refers to (headless rendering).
-fn load_resources(page: &mut sinter_render::Page) {
+fn load_resources(page: &mut sinter_render::Page, origin: &str) {
     let wanted = page.take_image_requests();
     let fetched: Vec<_> = std::thread::scope(|s| {
         let jobs: Vec<_> = wanted
@@ -3229,7 +3354,7 @@ fn load_resources(page: &mut sinter_render::Page) {
                 s.spawn(move || {
                     chunk
                         .iter()
-                        .map(|u| (u.clone(), crate::loader::fetch_image(u).ok()))
+                        .map(|k| (k.clone(), crate::loader::fetch_image(k, origin).ok()))
                         .collect::<Vec<_>>()
                 })
             })
@@ -3238,8 +3363,9 @@ fn load_resources(page: &mut sinter_render::Page) {
             .flat_map(|j| j.join().unwrap_or_default())
             .collect()
     });
-    for (u, img) in fetched {
-        page.set_image(&u, img);
+    for (key, loaded) in fetched {
+        let clean = loaded.as_ref().is_some_and(|l| l.clean);
+        page.set_image(&key, loaded.map(|l| l.image), clean);
     }
     let fonts: Vec<_> = std::thread::scope(|s| {
         let jobs: Vec<_> = page
@@ -3301,7 +3427,11 @@ fn run_scripts_headless(
     enum Answer {
         Fetched(u32, std::result::Result<sinter_js::FetchResponse, String>),
         Media(media::MediaMsg),
+        Resource(Resource),
     }
+    let origin = browser::origin_of(url);
+    let mut images = std::collections::HashSet::new();
+    let mut images_changed = false;
     let window = Duration::from_millis(250);
     let quiet = Duration::from_secs(2);
     let end = Instant::now() + Duration::from_secs(45);
@@ -3345,14 +3475,26 @@ fn run_scripts_headless(
             });
         }
         let start = Instant::now();
+        // The sizes of images matter once all are there; one layout does for them.
+        let resized = fetching == 0 && std::mem::take(&mut images_changed);
         if let Some(page) = lent.as_mut()
-            && page.refresh()
+            && (page.refresh() || resized)
         {
             let list = page.layout(viewport.0, &**fonts);
             realm.set_layout(list.boxes.clone(), (0.0, 0.0), (viewport.0, list.height));
             update = start.elapsed();
             changed = Instant::now();
             busy = Duration::ZERO;
+        }
+        if let Some(page) = lent.as_mut() {
+            let mut wanted = wanted_resources(page, realm.take_image_requests());
+            wanted.retain(|w| match w {
+                Wanted::Image(i) => images.insert(i.key.clone()),
+                Wanted::Font(_) => true,
+            });
+            fetching += u32::try_from(wanted.len()).unwrap_or(u32::MAX);
+            let tx = tx.clone();
+            fetch_resources(wanted, &origin, move |r| drop(tx.send(Answer::Resource(r))));
         }
         // Wait for whatever comes first, a timer or an answer.
         let next = realm
@@ -3386,6 +3528,28 @@ fn run_scripts_headless(
                     realm.finish_fetch(doc, id, result);
                 });
             }
+            Some(Answer::Resource(what)) => {
+                fetching -= 1;
+                changed = Instant::now();
+                match what {
+                    Resource::Image(key, image) => {
+                        images.remove(&key);
+                        let measurer = measurer.as_ref();
+                        images_changed |= browser::deliver_image(
+                            &mut lent,
+                            Some(&mut realm),
+                            measurer,
+                            &key,
+                            image,
+                        );
+                    }
+                    Resource::Font(url, font) => {
+                        if let Some(page) = lent.as_mut() {
+                            page.set_font(&url, font);
+                        }
+                    }
+                }
+            }
             Some(Answer::Media(msg)) => {
                 use sinter_media::player::PlayerEvent;
                 changed = Instant::now();
@@ -3397,6 +3561,12 @@ fn run_scripts_headless(
                 }
                 let (node, load) = (msg.node, msg.load);
                 if let Some(reaction) = players.event(msg) {
+                    if reaction.repaint
+                        && let Some(frame) = players.shown(0, node)
+                    {
+                        let frame = browser::picture(frame.image.0, true);
+                        realm.set_video_frame(node, load, Some(frame));
+                    }
                     if reaction.size.is_some()
                         && let Some(page) = lent.as_mut()
                     {
@@ -3487,7 +3657,8 @@ pub fn screenshot(
     };
     let mut page = loaded.page;
     page.set_base_url(&loaded.location);
-    load_resources(&mut page);
+    let origin = browser::origin_of(&loaded.location);
+    load_resources(&mut page, &origin);
     // SAFETY: COM initialization and factory creation on this thread; every COM
     // object below lives until the end of this block.
     unsafe {
@@ -3519,7 +3690,7 @@ pub fn screenshot(
             );
             (page, players, realm) = (ran.0, ran.1, Some(ran.2));
             // Scripts add images of their own.
-            load_resources(&mut page);
+            load_resources(&mut page, &origin);
             fonts.set_page_fonts(&page);
         }
         let list = page.layout(width, &*fonts);
@@ -3550,6 +3721,7 @@ pub fn screenshot(
         let colors = ContentColors::for_page(Some(&page), &theme);
         let brush = target.CreateSolidColorBrush(&theme.foreground, None)?;
         let bitmaps: BitmapCache = RefCell::new(HashMap::new());
+        let canvas_bitmaps = CanvasBitmaps::default();
         target.BeginDraw();
         target.Clear(Some(&colors.canvas.unwrap_or(theme.background)));
         let p = Painter {
@@ -3573,6 +3745,10 @@ pub fn screenshot(
                 let state = realm.as_ref().map(|r| r.media_state(n));
                 let sound = players.has_sound(0, n);
                 MediaView::untouched(&page, n, players.shown(0, n), sound, state)
+            },
+            &Canvases {
+                bitmaps: &canvas_bitmaps,
+                frame: &|n| realm.as_ref()?.canvas_frame(n),
             },
         );
         if let Some(query) = find {
@@ -3729,18 +3905,22 @@ impl Painter<'_> {
 
     /// Draws `image` scaled into `dst`.
     fn image(&self, bitmaps: &BitmapCache, image: &sinter_render::ImageRef, dst: R) -> Result<()> {
-        let bmp = App::bitmap(bitmaps, self.target, &image.0)?;
+        self.bitmap(&App::bitmap(bitmaps, self.target, &image.0)?, dst);
+        Ok(())
+    }
+
+    /// Draws a bitmap of this target scaled into `dst`.
+    fn bitmap(&self, bmp: &ID2D1Bitmap, dst: R) {
         // SAFETY: `bmp` was created by this render target; the rectangle is a local.
         unsafe {
             self.target.DrawBitmap(
-                &bmp,
+                bmp,
                 Some(&d2d_rect(dst)),
                 1.0,
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                 None,
             );
         }
-        Ok(())
     }
 
     fn stroke_rect(&self, r: R, radius: f32, color: D2D1_COLOR_F) {
@@ -4367,6 +4547,7 @@ fn create(
             target: None,
             cache: None,
             bitmaps: RefCell::new(HashMap::new()),
+            canvas_bitmaps: RefCell::default(),
             players: media::Players::audible(),
             media: MediaUi::default(),
             viewport_h: 0.0,

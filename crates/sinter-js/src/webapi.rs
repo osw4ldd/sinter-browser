@@ -88,6 +88,10 @@ fn btoa(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
         };
         bytes.push(b);
     }
+    Ok(js_str(&base64_encode(&bytes)))
+}
+
+pub(crate) fn base64_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let n = (u32::from(chunk[0]) << 16)
@@ -106,7 +110,7 @@ fn btoa(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
             '='
         });
     }
-    Ok(js_str(&out))
+    out
 }
 
 /// Forgiving base64 decode (HTML §8.3); `None` when the input is invalid.

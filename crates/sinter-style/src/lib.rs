@@ -633,7 +633,6 @@ impl Resolver<'_> {
                 "img"
                     | "svg"
                     | "video"
-                    | "canvas"
                     | "iframe"
                     | "embed"
                     | "object"

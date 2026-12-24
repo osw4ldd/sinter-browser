@@ -4,7 +4,7 @@
 //! element, not its pixels: the embedder looks up the current frame when it paints,
 //! so a new frame needs a repaint but no layout.
 
-use sinter_dom::NodeId;
+use sinter_dom::{ImageKey, NodeId};
 use sinter_layout::Rect;
 
 use crate::{ImageRef, Page};
@@ -52,7 +52,7 @@ impl Page {
         if self.is_audio(node) {
             return None;
         }
-        self.ready_image(&self.poster_url(node)?)
+        self.ready_image(&ImageKey::plain(self.poster_url(node)?))
     }
 
     /// Natural size of a video box: the video's own, else the poster's, else 300×150.
@@ -86,6 +86,7 @@ impl Page {
 mod tests {
     use std::sync::Arc;
 
+    use sinter_dom::ImageKey;
     use sinter_image::DecodedImage;
     use sinter_layout::{ApproxMeasurer, Rect};
 
@@ -147,14 +148,15 @@ mod tests {
     #[test]
     fn poster_is_requested_and_sizes_the_box() {
         let mut p = page("<video poster=p.png></video>");
-        assert_eq!(p.take_image_requests(), ["https://example.org/p.png"]);
+        let key = ImageKey::plain("https://example.org/p.png");
+        assert_eq!(p.take_image_requests(), [key.clone()]);
         let img = DecodedImage {
             width: 40,
             height: 20,
             pixels: vec![0; 40 * 20 * 4],
             density: 1,
         };
-        assert!(p.set_image("https://example.org/p.png", Some(Arc::new(img))));
+        assert!(p.set_image(&key, Some(Arc::new(img)), false));
         assert_eq!(video(&p), Some((rect(0.0, 0.0, 40.0, 20.0), Some(40))));
     }
 

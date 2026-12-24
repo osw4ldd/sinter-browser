@@ -314,7 +314,6 @@ const PLACES: &[(&[&str], &[&str])] = &[
     ),
     (&["currentSrc"], &["HTMLImageElement", "HTMLMediaElement"]),
     (&["sheet"], &["HTMLStyleElement", "HTMLLinkElement"]),
-    (&["getContext"], &["HTMLCanvasElement"]),
     (&["content"], &["HTMLTemplateElement"]),
     (
         &["name"],
