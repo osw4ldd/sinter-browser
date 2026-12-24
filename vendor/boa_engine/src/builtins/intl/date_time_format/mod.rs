@@ -39,22 +39,25 @@ use crate::{
 };
 
 use boa_gc::{Finalize, Trace};
-use icu_calendar::{Iso, preferences::CalendarAlgorithm};
+use icu_calendar::{Gregorian, Iso, preferences::CalendarAlgorithm};
 use icu_datetime::{
     DateTimeFormatter, DateTimeFormatterPreferences,
     fieldsets::{
         builder::{DateFields, FieldSetBuilder, ZoneStyle},
-        enums::CompositeFieldSet,
+        enums::{CompositeFieldSet, DateFieldSet},
     },
     input::{Date, DateTime, Time, TimeZone, UtcOffset},
     options::{Length, TimePrecision, YearStyle},
+    pattern::{DateTimePattern, FixedCalendarDateTimeNames, MonthNameLength, WeekdayNameLength},
     preferences::HourCycle as IcuHourCycle,
 };
 use icu_decimal::preferences::NumberingSystem;
 use icu_decimal::provider::DecimalSymbolsV1;
 use icu_locale::{Locale, extensions::unicode::Value};
+use icu_provider::buf::AsDeserializingBufferProvider;
 use icu_time::{ZonedDateTime, zone::IanaParser};
 use timezone_provider::provider::TimeZoneId;
+use writeable::TryWriteable;
 
 mod options;
 
@@ -1050,6 +1053,22 @@ fn format_timestamp_to_parts(
         }
     }
 
+    let asked_as = |property, width| dtf.components.contains(&(property, width));
+    if matches!(
+        dtf.calendar_algorithm,
+        None | Some(CalendarAlgorithm::Gregory | CalendarAlgorithm::Iso8601)
+    ) {
+        let date = zdt.date.to_calendar(Gregorian);
+        for (kind, value) in &mut parts {
+            if matches!(*kind, "month" | "weekday")
+                && asked_as(*kind, "narrow")
+                && let Some(name) = narrow_name(dtf, kind, &date, context)
+            {
+                *value = name;
+            }
+        }
+    }
+
     pad_numeric_date(&dtf.locale, &dtf.components, &mut parts);
 
     // ICU4X has one length for all numbers; a width asked for is applied to the part.
@@ -1063,6 +1082,46 @@ fn format_timestamp_to_parts(
         }
     }
     Ok(parts)
+}
+
+/// The narrow name of the date's month or weekday.
+fn narrow_name(
+    dtf: &DateTimeFormat,
+    kind: &str,
+    date: &Date<Gregorian>,
+    context: &mut Context,
+) -> Option<String> {
+    let provider = context.intl_provider().erased_provider();
+    let preferences = DateTimeFormatterPreferences::from(&dtf.locale);
+    // Some languages capitalise a name that stands on its own.
+    let alone = dtf.components.len() == 1;
+    let mut names =
+        FixedCalendarDateTimeNames::<Gregorian, DateFieldSet>::try_new_with_buffer_provider(
+            provider,
+            preferences,
+        )
+        .ok()?;
+    let data = provider.as_deserializing();
+    let pattern = if kind == "month" {
+        let (length, pattern) = if alone {
+            (MonthNameLength::StandaloneNarrow, "LLLLL")
+        } else {
+            (MonthNameLength::Narrow, "MMMMM")
+        };
+        names.load_month_names(&data, length).ok()?;
+        pattern
+    } else {
+        let (length, pattern) = if alone {
+            (WeekdayNameLength::StandaloneNarrow, "ccccc")
+        } else {
+            (WeekdayNameLength::Narrow, "EEEEE")
+        };
+        names.load_weekday_names(&data, length).ok()?;
+        pattern
+    };
+    let pattern = DateTimePattern::try_from_pattern_str(pattern).ok()?;
+    let name = names.with_pattern_unchecked(&pattern).format(date);
+    Some(name.try_write_to_string().ok()?.into_owned())
 }
 
 /// ICU4X's short pattern stands in for CLDR's numeric date skeletons (`yMd`, `Md`, `yM`), which

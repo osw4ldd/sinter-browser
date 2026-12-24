@@ -80,7 +80,8 @@ ICU4X has no CLDR date skeletons, so numeric dates are its short patterns with t
 padding corrected by a table (`pad_numeric_date`). `yMd`: `tr`, `de`, `nl`, `ja`, `cs`, `da`,
 `nb`, `et`, `id`, `vi`, `sl`, `ka`, `pl`, `lv`, `ms`, `fr-BE`, `es-MX`, `es-CO`, `es-PE`,
 `en-IN`, `en-IE`, `en-BE`; without a year only `tr`, `de`, `sv`. The expectations come from
-CLDR 48 as shipped in Node; other locales may still differ. `month: 'short'` with a day and year is still
+CLDR 48 as shipped in Node; other locales may still differ. Narrow month and weekday names are
+written over the long ones (Gregorian only). `month: 'short'` with a day and year is still
 numeric in `de-DE`.
 `resolvedOptions` reports `gregory` and `latn` for locales with another calendar or other digits
 (`th-TH`, `ar-EG`), though they are used in the text.

@@ -286,7 +286,14 @@ impl FormatOptions {
             }
         }
         [
-            ("weekday", self.week_day.map(|v| text(v.to_length()))),
+            (
+                "weekday",
+                self.week_day.map(|v| match v {
+                    WeekDay::Long => "long",
+                    WeekDay::Short => "short",
+                    WeekDay::Narrow => "narrow",
+                }),
+            ),
             ("era", self.era.map(|v| text(v.to_length()))),
             (
                 "year",
@@ -405,9 +412,9 @@ impl OptionType for WeekDay {
 impl WeekDay {
     pub(crate) fn to_length(self) -> Length {
         match self {
-            Self::Long => Length::Long,
+            // The narrow name replaces the long one after formatting.
+            Self::Long | Self::Narrow => Length::Long,
             Self::Short => Length::Medium,
-            Self::Narrow => Length::Short,
         }
     }
 }
@@ -467,10 +474,10 @@ pub(crate) enum Month {
 
 impl Month {
     pub(crate) fn to_length(self) -> Length {
-        // NOTE (nekevss): after a brief glance, narrow does not appear to be
-        // currently supported by ICU4X ... TBD
+        // ICU4X's field sets have no narrow length: the name replaces the long one after
+        // formatting, whose pattern always writes the month as a word.
         match self {
-            Self::Long => Length::Long,
+            Self::Long | Self::Narrow => Length::Long,
             Self::Short => Length::Medium,
             _ => Length::Short,
         }

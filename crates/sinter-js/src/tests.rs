@@ -2173,6 +2173,32 @@ fn intl_numeric_dates_follow_cldr() {
 }
 
 #[test]
+fn intl_narrow_names() {
+    expect(&[
+        (
+            "['en', 'tr', 'de', 'fr'].map(l => date(l, { month: 'narrow' }) + \
+             date(l, { weekday: 'narrow' })).join(' ')",
+            "JF OC JF JV",
+        ),
+        ("date('ja', { weekday: 'narrow' })", "\u{91d1}"),
+        (
+            "date('pl', { month: 'narrow' }) + date('pl', { weekday: 'narrow' })",
+            "SP",
+        ),
+        (
+            "['en', 'de'].map(l => date(l, { month: 'narrow', day: 'numeric', year: 'numeric' }))\
+             .join(' | ')",
+            "J 5, 2024 | 5. J 2024",
+        ),
+        (
+            "var f = new Intl.DateTimeFormat('en', { weekday: 'narrow', timeZone: 'UTC' }); \
+             f.resolvedOptions().weekday + ' ' + types(f.formatToParts(d))",
+            "narrow weekday=F",
+        ),
+    ]);
+}
+
+#[test]
 fn intl_relative_times() {
     expect(&[
         ("rel('en-US').format(-1, 'day')", "1 day ago"),
