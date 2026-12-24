@@ -492,7 +492,8 @@ fn to_blob(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsVa
     };
     let task = NativeFunction::from_copy_closure_with_captures(
         |_, _, (callback, result), ctx| {
-            call_reporting(ctx, callback, &JsValue::undefined(), &[result.clone()]);
+            let args = std::slice::from_ref(result);
+            call_reporting(ctx, callback, &JsValue::undefined(), args);
             Ok(JsValue::undefined())
         },
         (callback, result),

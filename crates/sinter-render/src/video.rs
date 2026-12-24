@@ -149,7 +149,7 @@ mod tests {
     fn poster_is_requested_and_sizes_the_box() {
         let mut p = page("<video poster=p.png></video>");
         let key = ImageKey::plain("https://example.org/p.png");
-        assert_eq!(p.take_image_requests(), [key.clone()]);
+        assert_eq!(p.take_image_requests(), std::slice::from_ref(&key));
         let img = DecodedImage {
             width: 40,
             height: 20,

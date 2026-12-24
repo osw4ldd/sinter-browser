@@ -2438,8 +2438,8 @@ impl App {
                     height: c.h / z,
                     scrolls: Some(&self.element_scroll),
                 },
-                &|n| self.media_view(n),
-                &Canvases {
+                &Live {
+                    video: &|n| self.media_view(n),
                     bitmaps: &self.canvas_bitmaps,
                     frame: &|n| tab.realm.as_ref()?.canvas_frame(n),
                 },
@@ -2500,11 +2500,10 @@ impl App {
         list: &DisplayList,
         colors: &ContentColors,
         view: &sinter_render::View<'_>,
-        videos: &dyn Fn(sinter_render::NodeId) -> MediaView,
-        canvases: &Canvases<'_>,
+        live: &Live<'_>,
     ) -> Result<()> {
         let t = theme;
-        canvases.forget_others(list);
+        live.forget_other_canvases(list);
         {
             let ox = 0.0;
             let dys = list.offsets(view);
@@ -2618,7 +2617,7 @@ impl App {
                                 continue;
                             }
                             // Without a bitmap the box stays empty.
-                            if let Some(bmp) = canvases.bitmap(p.target, *node) {
+                            if let Some(bmp) = live.canvas(p.target, *node) {
                                 p.bitmap(&bmp, R::new(ox + r.x, oy + r.y, r.width, r.height));
                             }
                         }
@@ -2638,7 +2637,7 @@ impl App {
                                 p,
                                 dst,
                                 poster.as_ref(),
-                                &videos(*node),
+                                &(live.video)(*node),
                             )?;
                         }
                         DisplayItem::Text {
@@ -3227,15 +3226,16 @@ fn create_bitmap(
 /// Direct2D bitmaps of canvases with the version of their pixels.
 type CanvasBitmaps = RefCell<HashMap<sinter_render::NodeId, (u64, ID2D1Bitmap)>>;
 
-/// The canvases of the page being painted.
-struct Canvases<'a> {
+/// The videos and canvases of the page being painted, as they are now.
+struct Live<'a> {
+    video: &'a dyn Fn(sinter_render::NodeId) -> MediaView,
     bitmaps: &'a CanvasBitmaps,
     frame: &'a dyn Fn(sinter_render::NodeId) -> Option<sinter_js::CanvasFrame>,
 }
 
-impl Canvases<'_> {
+impl Live<'_> {
     /// Drops the bitmaps of canvases that are not in `list`.
-    fn forget_others(&self, list: &DisplayList) {
+    fn forget_other_canvases(&self, list: &DisplayList) {
         let mut bitmaps = self.bitmaps.borrow_mut();
         if bitmaps.is_empty() {
             return;
@@ -3251,7 +3251,7 @@ impl Canvases<'_> {
 
     /// The canvas as it is now, converted only if it changed since the last time.
     /// `None` if it is blank or Direct2D cannot hold it.
-    fn bitmap(
+    fn canvas(
         &self,
         target: &ID2D1RenderTarget,
         node: sinter_render::NodeId,
@@ -3264,7 +3264,7 @@ impl Canvases<'_> {
             return Some(bmp.clone());
         }
         let mut pixels = frame.image.premultiplied_pixels().to_vec();
-        for p in pixels.chunks_exact_mut(4) {
+        for p in pixels.as_chunks_mut::<4>().0 {
             p.swap(0, 2);
         }
         let size = (frame.image.width(), frame.image.height());
@@ -3741,12 +3741,12 @@ pub fn screenshot(
                 height,
                 scrolls: None,
             },
-            &|n| {
-                let state = realm.as_ref().map(|r| r.media_state(n));
-                let sound = players.has_sound(0, n);
-                MediaView::untouched(&page, n, players.shown(0, n), sound, state)
-            },
-            &Canvases {
+            &Live {
+                video: &|n| {
+                    let state = realm.as_ref().map(|r| r.media_state(n));
+                    let sound = players.has_sound(0, n);
+                    MediaView::untouched(&page, n, players.shown(0, n), sound, state)
+                },
                 bitmaps: &canvas_bitmaps,
                 frame: &|n| realm.as_ref()?.canvas_frame(n),
             },

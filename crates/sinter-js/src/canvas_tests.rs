@@ -705,7 +705,7 @@ fn animation_frames_draw() {
     ev(
         &mut r,
         &mut d,
-        "var n = 0; (function step() { ctx.clearRect(0, 0, 9, 9); ctx.fillRect(n++, 0, 1, 1);
+        "var n = 0, times = []; (function step(t) { times.push(t); ctx.clearRect(0, 0, 9, 9); ctx.fillRect(n++, 0, 1, 1);
          if (n < 5) requestAnimationFrame(step); })()",
     );
     let c = d.element_by_id("c").unwrap();
@@ -715,4 +715,11 @@ fn animation_frames_draw() {
         r.run_timers(&mut d, next);
     }
     assert_eq!(ev(&mut r, &mut d, "[n, px(4, 0)].join('|')"), "5|0,0,0,255");
+    let in_order =
+        "times.slice(1).every((t, i) => t > 0 && t <= performance.now() && !(t < times[i]))";
+    assert_eq!(ev(&mut r, &mut d, in_order), "true");
+    assert_eq!(
+        ev(&mut r, &mut d, "err(() => requestAnimationFrame())"),
+        "TypeError"
+    );
 }
